@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { marked, type Tokens } from "marked";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { composeMessageWithAttachments } from "../web/src/Composer.tsx";
 import { parseBlockquoteAlert } from "../web/src/markdown-alerts.ts";
 import { formatFullTimestamp, formatRelativeTime } from "../web/src/time-format.ts";
+import { MessageFooter } from "../web/src/Timeline.tsx";
 
 function firstBlockquoteTokens(md: string) {
   const tokens = marked.lexer(md, { gfm: true, breaks: false });
@@ -90,5 +93,47 @@ describe("composeMessageWithAttachments", () => {
     );
     expect(composeMessageWithAttachments("Plain text", [])).toBe("Plain text");
     expect(composeMessageWithAttachments("  ", [])).toBe("");
+  });
+});
+
+describe("MessageFooter timestamp guard", () => {
+  const now = 1_798_790_400_000;
+
+  it("renders ISO dateTime for valid timestamps and avoids RangeError on out-of-range numeric timestamps", () => {
+    const validHtml = renderToStaticMarkup(
+      React.createElement(MessageFooter, {
+        at: now,
+        nowMs: now,
+        copyText: "hello",
+        align: "left",
+        copyTitle: "Copy",
+      }),
+    );
+    expect(validHtml).toContain(`dateTime="${new Date(now).toISOString()}"`);
+    expect(validHtml).toContain("just now");
+
+    const outOfRangeHtml = renderToStaticMarkup(
+      React.createElement(MessageFooter, {
+        at: 1e20,
+        nowMs: now,
+        copyText: "hello",
+        align: "right",
+        copyTitle: "Copy",
+      }),
+    );
+    expect(outOfRangeHtml).toContain("just now");
+    expect(outOfRangeHtml).not.toContain("dateTime=");
+    expect(outOfRangeHtml).not.toContain("Invalid Date");
+
+    const nullHtml = renderToStaticMarkup(
+      React.createElement(MessageFooter, {
+        at: null,
+        nowMs: now,
+        copyText: "hello",
+        align: "left",
+        copyTitle: "Copy",
+      }),
+    );
+    expect(nullHtml).not.toContain("<time");
   });
 });

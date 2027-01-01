@@ -15,7 +15,7 @@ import {
   windowTimelineBlocks,
 } from "./work-groups.ts";
 
-function MessageFooter({
+export function MessageFooter({
   at,
   nowMs,
   copyText,
@@ -71,7 +71,11 @@ function MessageFooter({
   );
 
   const timeEl = relTime ? (
-    <time className="msg-time" dateTime={new Date(at!).toISOString()} title={fullTime || undefined}>
+    <time
+      className="msg-time"
+      dateTime={fullTime ? new Date(at!).toISOString() : undefined}
+      title={fullTime || undefined}
+    >
       {relTime}
     </time>
   ) : null;

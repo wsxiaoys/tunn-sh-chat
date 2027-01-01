@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
 import { ChatService, MAX_UPLOAD_BYTES } from "../src/chat-service.ts";
 import { createPaneWatcherHub, startServer } from "../src/server.ts";
@@ -626,8 +626,11 @@ describe("HTTP & SSE Server", () => {
     };
 
     const { MuxerClient } = await import("../src/muxer-client.ts");
+    const fixedNow = new Date(2027, 0, 5, 9, 8, 7);
+    const expectedDatedDir = join(uploadRoot, "2027-01-05");
     const service = new ChatService(new MuxerClient({ sockPath }), {
       uploadRootDir: uploadRoot,
+      now: () => fixedNow,
       resolveAgent: (tab) =>
         tab.id === "u-custom"
           ? { info: { id: "custom", name: "Custom" }, agent: customAgent }
@@ -680,11 +683,27 @@ describe("HTTP & SSE Server", () => {
       };
       expect(okJson.name).toBe("my screenshot.png");
       expect(okJson.size).toBe(payload.byteLength);
-      expect(okJson.path.startsWith(uploadRoot)).toBe(true);
+      expect(okJson.path).toBe(join(expectedDatedDir, "my screenshot.png"));
       expect(okJson.reference).toBe(`@"${okJson.path}"`);
       expect(readFileSync(okJson.path)).toEqual(Buffer.from(payload));
       expect(statSync(okJson.path).mode & 0o777).toBe(0o600);
-      expect(statSync(uploadRoot).mode & 0o777).toBe(0o700);
+      expect(statSync(dirname(okJson.path)).mode & 0o777).toBe(0o700);
+
+      // Second upload with same name resolves collision with -HHMMSS suffix preserving extension
+      const dupPayload = new TextEncoder().encode("SECOND-PNG");
+      const dupRes = await fetch(
+        `${srv.url}/api/panes/u-claude/upload?name=${encodeURIComponent("my screenshot.png")}`,
+        {
+          method: "POST",
+          body: dupPayload,
+        },
+      );
+      expect(dupRes.status).toBe(200);
+      const dupJson = (await dupRes.json()) as { path: string; name: string };
+      expect(dupJson.name).toBe("my screenshot-090807.png");
+      expect(dupJson.path).toBe(join(expectedDatedDir, "my screenshot-090807.png"));
+      expect(readFileSync(dupJson.path)).toEqual(Buffer.from(dupPayload));
+      expect(readFileSync(okJson.path)).toEqual(Buffer.from(payload));
 
       // Agent-specific names() formatter
       const customRes = await fetch(`${srv.url}/api/panes/u-custom/upload?name=spec.txt`, {
@@ -693,9 +712,10 @@ describe("HTTP & SSE Server", () => {
       });
       expect(customRes.status).toBe(200);
       const customJson = (await customRes.json()) as { path: string; reference: string };
+      expect(customJson.path).toBe(join(expectedDatedDir, "spec.txt"));
       expect(customJson.reference).toBe(`FILE:${customJson.path}`);
 
-      // Path traversal filenames are neutralized strictly inside uploadRoot
+      // Path traversal filenames are neutralized strictly inside dated upload directory
       const traversalRes = await fetch(
         `${srv.url}/api/panes/u-claude/upload?name=${encodeURIComponent("../../etc/passwd")}`,
         {
@@ -706,7 +726,8 @@ describe("HTTP & SSE Server", () => {
       expect(traversalRes.status).toBe(200);
       const traversalJson = (await traversalRes.json()) as { path: string; name: string };
       expect(traversalJson.name).toBe("passwd");
-      expect(traversalJson.path.startsWith(join(uploadRoot, "u-claude") + "/")).toBe(true);
+      expect(traversalJson.path).toBe(join(expectedDatedDir, "passwd"));
+      expect(traversalJson.path.startsWith(expectedDatedDir + "/")).toBe(true);
       expect(traversalJson.path).not.toContain("..");
 
       const dotDotRes = await fetch(
@@ -719,7 +740,80 @@ describe("HTTP & SSE Server", () => {
       expect(dotDotRes.status).toBe(200);
       const dotDotJson = (await dotDotRes.json()) as { path: string; name: string };
       expect(dotDotJson.name).toBe("attachment");
-      expect(dotDotJson.path.startsWith(join(uploadRoot, "u-claude") + "/")).toBe(true);
+      expect(dotDotJson.path).toBe(join(expectedDatedDir, "attachment"));
+      expect(dotDotJson.path.startsWith(expectedDatedDir + "/")).toBe(true);
+    } finally {
+      srv.stop();
+      fakeDaemon.stop(true);
+    }
+  });
+
+  it("rejects chunked ReadableStream oversize upload with 413 when Content-Length is omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-upload-stream-"));
+    cleanupDirs.push(dir);
+    const sockPath = join(dir, "daemon.sock");
+    const uploadRoot = join(dir, "uploads");
+
+    const tabs: MuxerTab[] = [
+      {
+        id: "u-stream",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: dir,
+        cwd_label: "demo",
+        active: true,
+        status: { state: "idle" },
+        foreground: { pid: 405, name: "claude", argv: ["claude"], cwd: dir },
+      },
+    ];
+
+    const fakeDaemon = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/muxer/tabs") {
+          return Response.json({ muxer: "fake-mux", tabs });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    const { MuxerClient } = await import("../src/muxer-client.ts");
+    const service = new ChatService(new MuxerClient({ sockPath }), {
+      uploadRootDir: uploadRoot,
+    });
+    const srv = startServer({ port: 0, service });
+
+    try {
+      const chunkSize = 1024 * 1024;
+      const chunk = new Uint8Array(chunkSize);
+      const totalChunks = Math.ceil(MAX_UPLOAD_BYTES / chunkSize) + 2;
+      let emitted = 0;
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (emitted >= totalChunks) {
+            controller.close();
+            return;
+          }
+          emitted++;
+          controller.enqueue(chunk);
+        },
+      });
+
+      const req = new Request(`${srv.url}/api/panes/u-stream/upload?name=streamed.bin`, {
+        method: "POST",
+        body: stream,
+      });
+      expect(req.headers.get("content-length")).toBeNull();
+
+      const res = await fetch(req);
+      expect(res.status).toBe(413);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain("limit");
+      expect(existsSync(uploadRoot)).toBe(false);
     } finally {
       srv.stop();
       fakeDaemon.stop(true);
