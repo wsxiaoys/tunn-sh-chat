@@ -14,10 +14,12 @@ export interface ParsedRoute {
   paneId: string | null;
   embed: boolean;
   themeParam: Theme | null;
+  tabCount: number | null;
   palette: PaletteOverrides;
 }
 
 const PANE_ROUTE_RE = /^\/pane\/([^/]+)$/;
+const TAB_COUNT_RE = /^\d+$/;
 
 function decodePaneSegment(segment: string): string {
   try {
@@ -29,6 +31,13 @@ function decodePaneSegment(segment: string): string {
 
 function parseThemeParam(raw: string | null): Theme | null {
   return raw === "dark" || raw === "light" ? raw : null;
+}
+
+function parseTabCountParam(raw: string | null): number | null {
+  if (!raw || !TAB_COUNT_RE.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
 }
 
 function splitHash(hash: string): { path: string; query: string } {
@@ -57,6 +66,10 @@ export function parseRouteFromLocation(loc: RouteLocation): ParsedRoute {
     parseThemeParam(hashParams?.get("theme") ?? null) ??
     parseThemeParam(searchParams.get("theme"));
 
+  const tabCount = hashParams?.has("tabs")
+    ? parseTabCountParam(hashParams.get("tabs"))
+    : parseTabCountParam(searchParams.get("tabs"));
+
   const palette = parsePaletteParams(hashParams, searchParams);
 
   const hashMatch = PANE_ROUTE_RE.exec(hashPath);
@@ -64,7 +77,7 @@ export function parseRouteFromLocation(loc: RouteLocation): ParsedRoute {
   const rawSegment = hashMatch?.[1] ?? pathMatch?.[1] ?? null;
   const paneId = rawSegment ? decodePaneSegment(rawSegment) : null;
 
-  return { paneId, embed, themeParam, palette };
+  return { paneId, embed, themeParam, tabCount, palette };
 }
 
 /**
@@ -78,7 +91,7 @@ export function isHashRoute(hash: string): boolean {
 
 /**
  * Builds the next hash string (`#/pane/:encodedId[?existingHashQuery]`)
- * while preserving any existing hash query parameters (such as `?theme=dark&bg=...`).
+ * while preserving any existing hash query parameters (such as `?theme=dark&bg=...&tabs=3`).
  */
 export function buildHashPaneRoute(paneId: string, currentHash: string): string {
   const { query } = splitHash(currentHash);

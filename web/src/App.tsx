@@ -83,6 +83,20 @@ function parseRoute(): ParsedRoute {
   });
 }
 
+export function reconcileRouteUpdate(prev: ParsedRoute, next: ParsedRoute): ParsedRoute {
+  const samePalette = palettesEqual(prev.palette, next.palette);
+  if (
+    prev.paneId === next.paneId &&
+    prev.embed === next.embed &&
+    prev.themeParam === next.themeParam &&
+    prev.tabCount === next.tabCount &&
+    samePalette
+  ) {
+    return prev;
+  }
+  return samePalette ? { ...next, palette: prev.palette } : next;
+}
+
 function initialTheme(param: Theme | null): Theme {
   if (param) return param;
   const fromDom = document.documentElement.dataset.theme;
@@ -324,18 +338,7 @@ export function App() {
 
   const syncRoute = useCallback(() => {
     const next = parseRoute();
-    setRoute((prev) => {
-      const samePalette = palettesEqual(prev.palette, next.palette);
-      if (
-        prev.paneId === next.paneId &&
-        prev.embed === next.embed &&
-        prev.themeParam === next.themeParam &&
-        samePalette
-      ) {
-        return prev;
-      }
-      return samePalette ? { ...next, palette: prev.palette } : next;
-    });
+    setRoute((prev) => reconcileRouteUpdate(prev, next));
   }, []);
 
   // Listen to both browser history navigation and hash navigation
@@ -1270,6 +1273,7 @@ export function App() {
               actionBusy={actionBusy}
               sendError={actionError}
               embed={route.embed}
+              tabCount={route.tabCount}
               onChangeDraft={handleDraftChange}
               onSend={handleSend}
               onInterrupt={() => void handleAction({ interrupt: true })}

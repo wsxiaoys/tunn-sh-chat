@@ -3,6 +3,7 @@ import {
   buildHashPaneRoute,
   isHashRoute,
   parseRouteFromLocation,
+  reconcileRouteUpdate,
 } from "../web/src/App.tsx";
 import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "../web/src/pane-cache.ts";
 
@@ -18,6 +19,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t177",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
   });
@@ -33,6 +35,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t177",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {
         bg: "#1e1e2e",
         panel: "#181825",
@@ -55,6 +58,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "my pane/1",
       embed: true,
       themeParam: "light",
+      tabCount: null,
       palette: {},
     });
   });
@@ -70,6 +74,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: true,
       themeParam: "light",
+      tabCount: null,
       palette: {},
     });
 
@@ -83,6 +88,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t2",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
 
@@ -96,6 +102,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t3",
       embed: false,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
   });
@@ -111,6 +118,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
 
@@ -124,6 +132,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: false,
       themeParam: null,
+      tabCount: null,
       palette: {},
     });
   });
@@ -139,6 +148,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t9g",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
 
@@ -152,6 +162,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t9g",
       embed: false,
       themeParam: null,
+      tabCount: null,
       palette: {},
     });
 
@@ -165,6 +176,7 @@ describe("parseRouteFromLocation", () => {
       paneId: null,
       embed: false,
       themeParam: null,
+      tabCount: null,
       palette: {},
     });
 
@@ -178,6 +190,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "my pane/2",
       embed: true,
       themeParam: "light",
+      tabCount: null,
       palette: {},
     });
   });
@@ -193,6 +206,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "%E0%A4%A",
       embed: true,
       themeParam: "dark",
+      tabCount: null,
       palette: {},
     });
 
@@ -206,6 +220,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "%ZZ",
       embed: false,
       themeParam: null,
+      tabCount: null,
       palette: {},
     });
 
@@ -219,6 +234,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "new-pane",
       embed: false,
       themeParam: "light",
+      tabCount: null,
       palette: {},
     });
 
@@ -232,8 +248,63 @@ describe("parseRouteFromLocation", () => {
       paneId: null,
       embed: false,
       themeParam: null,
+      tabCount: null,
       palette: {},
     });
+  });
+
+  it("parses valid non-negative integer tabs param from hash and rejects invalid values", () => {
+    for (const [raw, expected] of [
+      ["0", 0],
+      ["1", 1],
+      ["3", 3],
+      ["12", 12],
+      ["03", 3],
+    ] as const) {
+      expect(
+        parseRouteFromLocation({
+          pathname: "/",
+          search: "?embed=1",
+          hash: `#/pane/t9g?theme=dark&tabs=${raw}`,
+        }).tabCount,
+      ).toBe(expected);
+    }
+
+    for (const invalid of ["", "-1", "abc", "3.5", "3px", "+3", " 3", "3 ", "99999999999999999999"]) {
+      expect(
+        parseRouteFromLocation({
+          pathname: "/",
+          search: "?embed=1",
+          hash: `#/pane/t9g?theme=dark&tabs=${encodeURIComponent(invalid)}`,
+        }).tabCount,
+      ).toBeNull();
+    }
+
+    // Legacy search fallback when hash omits tabs
+    expect(
+      parseRouteFromLocation({
+        pathname: "/pane/t9g",
+        search: "?embed=1&tabs=4",
+        hash: "",
+      }).tabCount,
+    ).toBe(4);
+
+    // Hash tabs overrides search tabs (including explicit clear/invalid)
+    expect(
+      parseRouteFromLocation({
+        pathname: "/",
+        search: "?embed=1&tabs=4",
+        hash: "#/pane/t9g?tabs=7",
+      }).tabCount,
+    ).toBe(7);
+
+    expect(
+      parseRouteFromLocation({
+        pathname: "/",
+        search: "?embed=1&tabs=4",
+        hash: "#/pane/t9g?tabs=",
+      }).tabCount,
+    ).toBeNull();
   });
 });
 
@@ -253,6 +324,9 @@ describe("isHashRoute & buildHashPaneRoute", () => {
     expect(
       buildHashPaneRoute("t2", "#/pane/t1?theme=dark&bg=1e1e2e&fg=cdd6f4"),
     ).toBe("#/pane/t2?theme=dark&bg=1e1e2e&fg=cdd6f4");
+    expect(
+      buildHashPaneRoute("t2", "#/pane/t1?theme=dark&bg=1e1e2e&tabs=3"),
+    ).toBe("#/pane/t2?theme=dark&bg=1e1e2e&tabs=3");
     expect(buildHashPaneRoute("my pane/1", "#/pane/t1?embed=1&theme=light")).toBe(
       "#/pane/my%20pane%2F1?embed=1&theme=light",
     );
@@ -306,5 +380,71 @@ describe("BoundedLruCache", () => {
     expect(cache.size).toBe(2);
     cache.clear();
     expect(cache.size).toBe(0);
+  });
+});
+
+
+describe("reconcileRouteUpdate (App hash update stability)", () => {
+  it("returns prev reference unchanged when all route fields including tabCount match", () => {
+    const prev = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark&bg=1e1e2e&tabs=3",
+    });
+    const next = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark&bg=1e1e2e&tabs=3",
+    });
+
+    expect(reconcileRouteUpdate(prev, next)).toBe(prev);
+  });
+
+  it("updates tabCount in-place while preserving paneId and palette reference", () => {
+    const prev = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark&bg=1e1e2e&tabs=3",
+    });
+    const next = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark&bg=1e1e2e&tabs=5",
+    });
+
+    const merged = reconcileRouteUpdate(prev, next);
+    expect(merged).not.toBe(prev);
+    expect(merged.tabCount).toBe(5);
+    expect(merged.paneId).toBe(prev.paneId);
+    expect(merged.embed).toBe(true);
+    expect(merged.themeParam).toBe("dark");
+    // Palette object reference stays stable so palette effect does not churn
+    expect(merged.palette).toBe(prev.palette);
+  });
+
+  it("detects clearing tabCount (3 -> null) and adding tabCount (null -> 2)", () => {
+    const withTabs = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark&tabs=3",
+    });
+    const withoutTabs = parseRouteFromLocation({
+      pathname: "/",
+      search: "?embed=1",
+      hash: "#/pane/t9g?theme=dark",
+    });
+
+    const cleared = reconcileRouteUpdate(withTabs, withoutTabs);
+    expect(cleared).not.toBe(withTabs);
+    expect(cleared.tabCount).toBeNull();
+    expect(cleared.paneId).toBe("t9g");
+
+    const added = reconcileRouteUpdate(withoutTabs, {
+      ...withoutTabs,
+      tabCount: 2,
+    });
+    expect(added).not.toBe(withoutTabs);
+    expect(added.tabCount).toBe(2);
+    expect(added.paneId).toBe("t9g");
   });
 });
