@@ -43,6 +43,20 @@ export function ChevronIcon({
   );
 }
 
+export function ChevronDownIcon({
+  open = false,
+  size = 12,
+  className,
+  ...rest
+}: IconProps & { open?: boolean }) {
+  const cls = ["ico-chevron-down", open ? "open" : "", className ?? ""].filter(Boolean).join(" ");
+  return (
+    <Svg size={size} className={cls} {...rest}>
+      <path d="M4 6.25 8 10.25 12 6.25" />
+    </Svg>
+  );
+}
+
 export function CheckIcon(props: IconProps) {
   return (
     <Svg {...props}>

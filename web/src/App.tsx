@@ -4,6 +4,9 @@ import type {
   ChatResponse,
   ChatTask,
   CommandsResponse,
+  ModelChangeRequest,
+  ModelChangeResponse,
+  ModelsResponse,
   PanesResponse,
   PaneSummary,
   SlashCommand,
@@ -110,6 +113,9 @@ export function App() {
   const [chat, setChat] = useState<ChatResponse | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
+  const [modelsInfo, setModelsInfo] = useState<ModelsResponse>({ supported: false, models: [] });
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelError, setModelError] = useState<string | null>(null);
   const [sseState, setSseState] = useState<"connecting" | "open" | "reconnecting">("connecting");
 
   const draftsRef = useRef<Map<string, string>>(new Map());
@@ -130,24 +136,27 @@ export function App() {
   const [showJump, setShowJump] = useState(false);
   const [hasNewOutput, setHasNewOutput] = useState(false);
 
-  // Track visualViewport height for mobile/WebView soft-keyboard ergonomics
+  // Track visualViewport height and offsetTop for mobile/WebView soft-keyboard ergonomics
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
     const root = document.documentElement;
-    const syncHeight = () => {
+    const syncViewport = () => {
       const h = Math.round(vv.height);
+      const top = Math.max(0, Math.round(vv.offsetTop));
       if (h > 0) {
         root.style.setProperty("--app-height", `${h}px`);
       }
+      root.style.setProperty("--app-top", `${top}px`);
     };
-    syncHeight();
-    vv.addEventListener("resize", syncHeight);
-    vv.addEventListener("scroll", syncHeight);
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
     return () => {
-      vv.removeEventListener("resize", syncHeight);
-      vv.removeEventListener("scroll", syncHeight);
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
       root.style.removeProperty("--app-height");
+      root.style.removeProperty("--app-top");
     };
   }, []);
 
@@ -192,6 +201,7 @@ export function App() {
   useEffect(() => {
     setActiveHelper(null);
     setActionError(null);
+    setModelError(null);
     setHasNewOutput(false);
     lastSigRef.current = { paneId: route.paneId, sig: "" };
     if (route.paneId) {
@@ -275,6 +285,43 @@ export function App() {
         }
       } catch {
         // silent fallback to []
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [route.paneId]);
+
+  // Lazily fetch available models once per active pane
+  useEffect(() => {
+    if (!route.paneId) {
+      setModelsInfo({ supported: false, models: [] });
+      setModelError(null);
+      return;
+    }
+    const currentPaneId = route.paneId;
+    const controller = new AbortController();
+    setModelsInfo({ supported: false, models: [] });
+    setModelError(null);
+
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/panes/${encodeURIComponent(currentPaneId)}/models`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as ModelsResponse;
+        if (!controller.signal.aborted && Array.isArray(data.models)) {
+          setModelsInfo({
+            supported: Boolean(data.supported),
+            models: data.models,
+            ...(data.keeps ? { keeps: true } : {}),
+          });
+        }
+      } catch {
+        // silent fallback to unsupported/empty
       }
     })();
 
@@ -512,6 +559,42 @@ export function App() {
       setActionBusy(false);
     }
   };
+
+  const handleChangeModel = useCallback(
+    async (req: ModelChangeRequest): Promise<boolean> => {
+      if (!route.paneId || modelBusy) return false;
+      const targetPaneId = route.paneId;
+      setModelBusy(true);
+      setModelError(null);
+      try {
+        const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/model`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(req),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setModelError(err.error ?? `Failed to switch model (${res.status})`);
+          return false;
+        }
+        const data = (await res.json()) as ModelChangeResponse;
+        if (data.runs) {
+          setChat((prev) =>
+            prev && prev.pane.id === targetPaneId
+              ? { ...prev, runs: { ...prev.runs, ...data.runs } }
+              : prev,
+          );
+        }
+        return true;
+      } catch (error) {
+        setModelError(error instanceof Error ? error.message : "Failed to switch model");
+        return false;
+      } finally {
+        setModelBusy(false);
+      }
+    },
+    [route.paneId, modelBusy],
+  );
 
   const handleQuestionSubmitText = async (text: string): Promise<boolean> => {
     const otherOpt = chat?.question?.options.find((opt) =>
@@ -793,6 +876,10 @@ export function App() {
               status={activePane?.status ?? null}
               runs={chat?.runs}
               commands={slashCommands}
+              models={modelsInfo.models}
+              modelsKeeps={Boolean(modelsInfo.keeps)}
+              modelBusy={modelBusy}
+              modelError={modelError}
               sending={false}
               actionBusy={actionBusy}
               sendError={actionError}
@@ -800,6 +887,9 @@ export function App() {
               onChangeDraft={handleDraftChange}
               onSend={handleSend}
               onInterrupt={() => void handleAction({ interrupt: true })}
+              onSelectModel={(model) => handleChangeModel({ model })}
+              onSelectEffort={(effort) => handleChangeModel({ effort })}
+              onClearModelError={() => setModelError(null)}
             />
           </>
         )}

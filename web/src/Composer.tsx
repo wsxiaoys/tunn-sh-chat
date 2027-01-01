@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ChatRuns, PaneStatus, SlashCommand } from "../../src/types.ts";
-import { ArrowUpIcon, StopIcon } from "./Icons.tsx";
+import type { ChatRuns, ModelChoiceItem, PaneStatus, SlashCommand } from "../../src/types.ts";
+import { ArrowUpIcon, ChevronDownIcon, SpinnerIcon, StopIcon } from "./Icons.tsx";
+import { formatEffortLabel } from "./model-picker.ts";
+import { ModelPicker } from "./ModelPicker.tsx";
 import { extractSlashQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
 import { formatTokens } from "./work-groups.ts";
@@ -11,18 +13,29 @@ export function Composer({
   status,
   runs,
   commands = [],
+  models = [],
+  modelsKeeps = false,
+  modelBusy = false,
+  modelError = null,
   sending,
   actionBusy,
   sendError,
   onChangeDraft,
   onSend,
   onInterrupt,
+  onSelectModel,
+  onSelectEffort,
+  onClearModelError,
 }: {
   paneId: string | null;
   draft: string;
   status: PaneStatus | null;
   runs?: ChatRuns;
   commands?: readonly SlashCommand[];
+  models?: readonly ModelChoiceItem[];
+  modelsKeeps?: boolean;
+  modelBusy?: boolean;
+  modelError?: string | null;
   sending: boolean;
   actionBusy: boolean;
   sendError: string | null;
@@ -30,11 +43,21 @@ export function Composer({
   onChangeDraft: (next: string) => void;
   onSend: () => void;
   onInterrupt: () => void;
+  onSelectModel?: (modelId: string) => Promise<boolean> | void;
+  onSelectEffort?: (effort: string) => Promise<boolean> | void;
+  onClearModelError?: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+
+  const isWorking = status === "working" || status === "blocked";
+  const hasDraft = draft.trim().length > 0;
+  const hasModels = models.length > 0;
 
   const slashQuery = useMemo(() => extractSlashQuery(draft), [draft]);
   const slashMatches = useMemo(() => {
@@ -42,7 +65,8 @@ export function Composer({
     return filterSlashCommands(commands, slashQuery);
   }, [commands, slashQuery, dismissedDraft, draft]);
 
-  const menuOpen = slashQuery !== null && dismissedDraft !== draft && slashMatches.length > 0;
+  const menuOpen =
+    !modelMenuOpen && slashQuery !== null && dismissedDraft !== draft && slashMatches.length > 0;
   const safeIndex =
     slashMatches.length > 0 ? Math.min(activeIndex, slashMatches.length - 1) : 0;
 
@@ -53,7 +77,39 @@ export function Composer({
 
   useEffect(() => {
     setDismissedDraft(null);
+    setModelMenuOpen(false);
   }, [paneId]);
+
+  // Close ModelPicker if agent becomes busy or model list disappears
+  useEffect(() => {
+    if ((isWorking || !hasModels) && modelMenuOpen) {
+      setModelMenuOpen(false);
+    }
+  }, [isWorking, hasModels, modelMenuOpen]);
+
+  // Escape and outside-click dismiss for ModelPicker
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        setModelMenuOpen(false);
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (modelMenuRef.current?.contains(target)) return;
+      if (modelTriggerRef.current?.contains(target)) return;
+      setModelMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [modelMenuOpen]);
 
   // Auto-resize composer textarea comfortably between 1 and ~8 lines
   useEffect(() => {
@@ -88,11 +144,45 @@ export function Composer({
     });
   };
 
+  const toggleModelMenu = () => {
+    if (isWorking || !hasModels) return;
+    onClearModelError?.();
+    setModelMenuOpen((prev) => {
+      const next = !prev;
+      if (next && slashQuery !== null) {
+        setDismissedDraft(draft);
+      }
+      return next;
+    });
+  };
+
+  const handleChooseModel = async (modelId: string) => {
+    if (!onSelectModel || modelBusy) return;
+    const ok = await onSelectModel(modelId);
+    if (ok !== false) {
+      setModelMenuOpen(false);
+    }
+  };
+
+  const handleChooseEffort = async (effort: string) => {
+    if (!onSelectEffort || modelBusy) return;
+    const ok = await onSelectEffort(effort);
+    if (ok !== false) {
+      setModelMenuOpen(false);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
     const isIme =
       composingRef.current || native.isComposing || native.keyCode === 229 || e.key === "Process";
     if (isIme) return;
+
+    if (modelMenuOpen && e.key === "Escape") {
+      e.preventDefault();
+      setModelMenuOpen(false);
+      return;
+    }
 
     if (menuOpen) {
       if (e.key === "ArrowDown") {
@@ -135,16 +225,13 @@ export function Composer({
     }
   };
 
-  const isWorking = status === "working" || status === "blocked";
-  const hasDraft = draft.trim().length > 0;
-
   // Build borderless inline metadata parts inside the card bottom row
   const textParts: string[] = [];
   if (runs?.model?.name) {
     textParts.push(runs.model.name);
   }
   if (runs?.effort) {
-    textParts.push(runs.effort);
+    textParts.push(formatEffortLabel(runs.effort).toLowerCase() === "xhigh" ? "XHigh" : runs.effort);
   }
 
   let contextLabel: string | null = null;
@@ -169,6 +256,19 @@ export function Composer({
           />
         )}
 
+        {modelMenuOpen && hasModels && (
+          <ModelPicker
+            menuRef={modelMenuRef}
+            models={models}
+            runs={runs}
+            keeps={modelsKeeps}
+            busy={modelBusy}
+            error={modelError}
+            onSelectModel={(id) => void handleChooseModel(id)}
+            onSelectEffort={(effort) => void handleChooseEffort(effort)}
+          />
+        )}
+
         <div className="composer-card">
           <textarea
             ref={textareaRef}
@@ -190,6 +290,9 @@ export function Composer({
             }}
             onChange={(e) => {
               setDismissedDraft(null);
+              if (modelMenuOpen && extractSlashQuery(e.target.value) !== null) {
+                setModelMenuOpen(false);
+              }
               onChangeDraft(e.target.value);
             }}
             onKeyDown={handleKeyDown}
@@ -197,16 +300,58 @@ export function Composer({
 
           <div className="composer-bar">
             <div className="composer-meta-inline">
-              {(metaLead || contextLabel) && (
-                <span className="composer-meta-text">
-                  {metaLead}
-                  {metaLead && contextLabel ? " · " : ""}
+              {hasModels ? (
+                <>
+                  <button
+                    ref={modelTriggerRef}
+                    type="button"
+                    className={`model-trigger${modelMenuOpen ? " open" : ""}`}
+                    disabled={isWorking || modelBusy}
+                    aria-haspopup="dialog"
+                    aria-expanded={modelMenuOpen}
+                    title={
+                      isWorking
+                        ? "Wait for turn to finish to switch model"
+                        : "Switch model or effort"
+                    }
+                    onClick={toggleModelMenu}
+                  >
+                    <span className="model-trigger-label">{metaLead || "Model"}</span>
+                    {modelBusy ? (
+                      <SpinnerIcon size={11} className="model-trigger-spinner" />
+                    ) : (
+                      <ChevronDownIcon
+                        size={12}
+                        open={modelMenuOpen}
+                        className="model-trigger-chevron"
+                      />
+                    )}
+                  </button>
                   {contextLabel && (
-                    <span className={contextWarn ? "composer-meta-warn" : undefined}>
-                      {contextLabel}
-                    </span>
+                    <>
+                      <span className="composer-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
+                      <span
+                        className={`composer-meta-ctx${contextWarn ? " composer-meta-warn" : ""}`}
+                      >
+                        {contextLabel}
+                      </span>
+                    </>
                   )}
-                </span>
+                </>
+              ) : (
+                (metaLead || contextLabel) && (
+                  <span className="composer-meta-text">
+                    {metaLead}
+                    {metaLead && contextLabel ? " · " : ""}
+                    {contextLabel && (
+                      <span className={contextWarn ? "composer-meta-warn" : undefined}>
+                        {contextLabel}
+                      </span>
+                    )}
+                  </span>
+                )
               )}
               {runs?.plans && <span className="composer-plan-tag">Plan</span>}
             </div>

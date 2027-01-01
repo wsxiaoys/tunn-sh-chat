@@ -36,4 +36,5 @@ Before opening or updating any PR:
    - Desktop Light (`1280×800`)
    - Mobile Embed Dark (`390×844`, `/pane/:id?embed=1&theme=dark`)
    - Mobile Embed Light (`390×844`, `/pane/:id?embed=1&theme=light`)
+   - **Mobile Input-Mode verification (`390×844` + simulated keyboard-open `390×460`, `hasTouch: true, isMobile: true`)**: tap the composer `<textarea>` and type text (including a long unbroken token and `/`), assert computed `fontSize >= 16` on editable inputs (`.composer-card textarea`, `.question-write-input`) to prevent iOS auto-zoom, assert `document.documentElement.scrollWidth <= window.innerWidth` and `document.body.scrollWidth <= window.innerWidth`, assert visible composer/button/popover/topbar bounding rects stay within `[0, window.innerWidth]`, and include a focused mobile input-mode screenshot in the PR Gist.
 3. Never commit PNG binaries or scratch artifacts into the repository. Host before/after PR screenshots on a secret GitHub Gist and embed them in the PR description.

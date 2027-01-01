@@ -1,7 +1,7 @@
 import { type AssetResolver, createAssetResolver } from "./assets.ts";
 import { ChatService, ChatServiceError } from "./chat-service.ts";
 import { MuxerClient, type MuxerClientLike } from "./muxer-client.ts";
-import type { ActionRequest } from "./types.ts";
+import type { ActionRequest, ModelChangeRequest } from "./types.ts";
 
 export interface ServerOptions {
   host?: string;
@@ -290,7 +290,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         return jsonResponse(await service.getHelperChat(tabId, taskId));
       }
 
-      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|commands)$/.exec(pathname);
+      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|commands|models|model)$/.exec(pathname);
       if (paneMatch) {
         let tabId: string;
         try {
@@ -323,6 +323,15 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         if (action === "commands") {
           if (req.method !== "GET") return methodNotAllowed("GET");
           return jsonResponse(await service.listCommands(tabId));
+        }
+        if (action === "models") {
+          if (req.method !== "GET") return methodNotAllowed("GET");
+          return jsonResponse(await service.listModels(tabId));
+        }
+        if (action === "model") {
+          if (req.method !== "POST") return methodNotAllowed("POST");
+          const body = await readJsonBody<ModelChangeRequest>(req);
+          return jsonResponse(await service.changeModel(tabId, body));
         }
         if (action === "action") {
           if (req.method !== "POST") return methodNotAllowed("POST");
