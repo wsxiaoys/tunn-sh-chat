@@ -113,13 +113,13 @@ export function buildPaletteCssVars(
   if (panel) {
     vars["--panel"] = panel;
     vars["--input"] = panel;
-    vars["--code"] = panel;
+    vars["--code"] = fg ? `color-mix(in srgb, ${panel} 93%, ${fg})` : panel;
   }
 
   if (raised) {
     vars["--raised"] = raised;
-    vars["--bubble"] = raised;
-    vars["--code-word"] = raised;
+    vars["--bubble"] = fg ? `color-mix(in srgb, ${bg ?? raised} 93%, ${fg})` : raised;
+    vars["--code-word"] = fg ? `color-mix(in srgb, ${bg ?? raised} 91%, ${fg})` : raised;
   }
 
   if (line) {

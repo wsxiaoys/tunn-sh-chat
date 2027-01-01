@@ -1,12 +1,14 @@
-import { useEffect, useRef } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import type { SlashCommand } from "../../src/types.ts";
 
 export function SlashMenu({
+  menuRef,
   commands,
   activeIndex,
   onHover,
   onSelect,
 }: {
+  menuRef?: RefObject<HTMLDivElement | null>;
   commands: readonly SlashCommand[];
   activeIndex: number;
   onHover: (index: number) => void;
@@ -24,7 +26,7 @@ export function SlashMenu({
   if (commands.length === 0) return null;
 
   return (
-    <div className="slash-menu" role="listbox" aria-label="Commands">
+    <div ref={menuRef} className="slash-menu" role="listbox" aria-label="Commands">
       {commands.map((cmd, idx) => {
         const selected = idx === activeIndex;
         const prefix = cmd.sign ?? "/";

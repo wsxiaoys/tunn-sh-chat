@@ -319,12 +319,6 @@ export function App() {
     setModelError(null);
     setShowJump(false);
     setHasNewOutput(false);
-    setPendingMessages((prev) => {
-      if (prev.length === 0) return prev;
-      if (!nextId) return [];
-      const kept = prev.filter((m) => m.paneId === nextId);
-      return kept.length === prev.length ? prev : kept;
-    });
     setDraft(nextId ? readStoredDraft(nextId, draftsRef.current) : "");
   }
 
@@ -1148,11 +1142,10 @@ export function App() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (activePaneIdRef.current !== paneId) return;
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as Partial<ApiErrorResponse>;
           const errMsg = err.error ?? `Failed to send (${res.status})`;
-          if (err.code === "draft") {
+          if (err.code === "draft" && activePaneIdRef.current === paneId) {
             setDraftConflict({
               pendingId,
               text,
@@ -1165,7 +1158,6 @@ export function App() {
         setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
         setPendingMessages((prev) => markPendingQueued(prev, pendingId));
       } catch (error) {
-        if (activePaneIdRef.current !== paneId) return;
         const message = error instanceof Error ? error.message : "Failed to send";
         setPendingMessages((prev) => markPendingFailed(prev, pendingId, message));
       }

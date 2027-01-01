@@ -1471,7 +1471,7 @@ export class ChatService {
       this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
 
     if (!info) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1493,7 +1493,7 @@ export class ChatService {
     }
 
     if (isRemoteTab(agent, tab)) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1521,7 +1521,7 @@ export class ChatService {
     }
 
     if (!agent?.records) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1550,7 +1550,7 @@ export class ChatService {
 
     const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
     if (resolved.kind === "fresh") {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1577,7 +1577,7 @@ export class ChatService {
     }
 
     if (resolved.kind === "none") {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1627,7 +1627,7 @@ export class ChatService {
     }
 
     if (!parsed) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1674,6 +1674,7 @@ export class ChatService {
     });
 
     const question = await this.#readAndHydrateQuestion(
+      tab,
       agent,
       screen,
       recordPath,
@@ -1753,7 +1754,7 @@ export class ChatService {
       this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
 
     if (!info || isRemoteTab(agent, tab) || !agent?.records) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = info ? this.#extractScreenMeta(agent, screen, {}) : {};
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1795,7 +1796,7 @@ export class ChatService {
 
     const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
     if (resolved.kind !== "record") {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1846,6 +1847,7 @@ export class ChatService {
         this.#setRecordMeta(recordPath, { ...cachedMeta, work: workData });
       }
       const question = await this.#readAndHydrateQuestion(
+        tab,
         agent,
         screen,
         recordPath,
@@ -1910,7 +1912,7 @@ export class ChatService {
     }
 
     if (!parsed) {
-      const question = this.#readQuestion(agent, screen, nowMs);
+      const question = this.#readQuestion(tab, agent, screen, nowMs);
       const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
@@ -1964,6 +1966,7 @@ export class ChatService {
     });
 
     const question = await this.#readAndHydrateQuestion(
+      tab,
       agent,
       screen,
       recordPath,
@@ -3218,24 +3221,60 @@ export class ChatService {
     };
   }
 
+  #blockedUnreadableFallback(
+    tab: MuxerTab,
+    agent: Agent | undefined,
+    screen: string,
+  ): PendingQuestion | null {
+    if (normalizeStatus(tab.status?.state) !== "blocked") return null;
+    if (!agent?.input || !screen.trim()) return null;
+    let inputState: "empty" | "draft" | null = null;
+    try {
+      inputState = agent.input(screen);
+    } catch {
+      return null;
+    }
+    if (inputState !== null) return null;
+    const snippet = buildScreenSnippet(screen);
+    if (!snippet) return null;
+    const topic = liveStatusMsg(tab)?.trim() || "Terminal dialog";
+    return {
+      text: "",
+      about: null,
+      topic,
+      many: false,
+      write: false,
+      unreadable: true,
+      screen_snippet: snippet,
+      keys: [...KEYS],
+      options: [],
+    };
+  }
+
   #readQuestion(
+    tab: MuxerTab,
     agent: Agent | undefined,
     screen: string,
     nowMs = this.#now().getTime(),
   ): PendingQuestion | null {
-    if (!agent?.question || !screen) return null;
-    try {
-      const asked = agent.question(screen);
-      if (asked && typeof asked === "object") {
-        return toPendingQuestion(asked, agent, screen, nowMs);
+    if (!screen) return null;
+    let asked: Asked | null | false = null;
+    if (agent?.question) {
+      try {
+        asked = agent.question(screen);
+      } catch {
+        asked = null;
       }
-    } catch {
-      // ignore screen question parse error
     }
-    return null;
+    if (asked && typeof asked === "object") {
+      return toPendingQuestion(asked, agent!, screen, nowMs);
+    }
+    if (asked === false) return null;
+    return this.#blockedUnreadableFallback(tab, agent, screen);
   }
 
   async #readAndHydrateQuestion(
+    tab: MuxerTab,
     agent: Agent | undefined,
     screen: string,
     recordPath: string | null,
@@ -3243,20 +3282,25 @@ export class ChatService {
     pendingTools: readonly PendingToolRef[],
     nowMs: number,
   ): Promise<PendingQuestion | null> {
-    if (!agent?.question || !screen) return null;
+    if (!screen) return null;
     let asked: Asked | null | false = null;
-    try {
-      asked = agent.question(screen);
-    } catch {
-      return null;
+    if (agent?.question) {
+      try {
+        asked = agent.question(screen);
+      } catch {
+        asked = null;
+      }
     }
-    if (!asked || typeof asked !== "object") return null;
+    if (asked === false) return null;
+    if (!asked || typeof asked !== "object") {
+      return this.#blockedUnreadableFallback(tab, agent, screen);
+    }
 
     if (
       !isUnreadableAsked(asked) &&
       !asked.elsewhere &&
       recordPath &&
-      agent.records?.detail &&
+      agent?.records?.detail &&
       (asked.cut || asked.called || asked.plan) &&
       pendingTools.length > 0
     ) {
@@ -3272,7 +3316,7 @@ export class ChatService {
       }
     }
 
-    return toPendingQuestion(asked, agent, screen, nowMs);
+    return toPendingQuestion(asked, agent!, screen, nowMs);
   }
 
   #updatePendingTools(

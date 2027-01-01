@@ -1189,6 +1189,141 @@ describe("Question / Approval card parity", () => {
     }
     expect((badScreenKeyErr as ChatServiceError).status).toBe(400);
   });
+
+  it("emits unreadable PendingQuestion fallback when tab is blocked on an unrecognized modal covering input", async () => {
+    const trustScreen = [
+      "\x1b[1mAccessing workspace:\x1b[0m",
+      "",
+      "  /home/dev/new-project",
+      "",
+      "Trust this folder?",
+      "  > Yes, I trust this folder",
+      "    No, exit",
+      "",
+      "\x1b[2m↑/↓ navigate · enter confirm\x1b[0m",
+    ].join("\n");
+
+    const recordPath = "/tmp/blocked-unreadable.jsonl";
+    let tabStatus: { state: string; msg?: string } = {
+      state: "blocked",
+      msg: "Trust this folder?",
+    };
+    let questionResult: Asked | null | false = null;
+    let inputResult: "empty" | "draft" | null = null;
+    let hasRecord = false;
+
+    const makeDynamicTab = () =>
+      makeTab("t-trust", {
+        app: "agy",
+        title: "agy",
+        status: tabStatus,
+      });
+
+    const muxer = new ScriptedMuxer([makeDynamicTab()], { "t-trust": trustScreen });
+    const origListTabs = muxer.listTabs.bind(muxer);
+    muxer.listTabs = async () => {
+      const res = await origListTabs();
+      return { ...res, tabs: [makeDynamicTab()] };
+    };
+
+    const agent: Agent = {
+      id: "agy",
+      name: "Antigravity",
+      input: () => inputResult,
+      typed: () => (inputResult === null ? null : ""),
+      question: () => questionResult,
+      records: {
+        of: async () => (hasRecord ? [recordPath] : []),
+        own: async () => (hasRecord ? recordPath : undefined),
+        read: async () => ({
+          entries: [{ type: "user", id: "u1", at: 1000, text: "hi", files: [] }],
+          shown: ["hi"],
+          before: null,
+          after: "end-1",
+        }),
+        detail: async () => null,
+        mark: async () => "m1",
+        about: async () => null,
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent }),
+      sleep: async () => {},
+    });
+
+    // 1. Blocked + question === null + input === null + non-empty screen -> unreadable PendingQuestion (#readQuestion path)
+    const freshChat = await service.getPaneChat("t-trust");
+    expect(freshChat.pane.status).toBe("blocked");
+    expect(freshChat.question).not.toBeNull();
+    expect(freshChat.question?.unreadable).toBe(true);
+    expect(freshChat.question?.topic).toBe("Trust this folder?");
+    expect(freshChat.question?.screen_snippet).toContain("Trust this folder?");
+    expect(freshChat.question?.screen_snippet).not.toContain("\x1b[");
+    expect(freshChat.question?.keys).toEqual([...KEYS]);
+
+    // 2. Also works on hydrated transcript path (#readAndHydrateQuestion) and pollPaneState
+    hasRecord = true;
+    const recordChat = await service.getPaneChat("t-trust");
+    expect(recordChat.question?.unreadable).toBe(true);
+    expect(recordChat.question?.topic).toBe("Trust this folder?");
+    const polled = await service.pollPaneState("t-trust", {
+      recordPath,
+      after: "end-1",
+      mark: "m1",
+    });
+    expect(polled.chat.question?.unreadable).toBe(true);
+    expect(polled.chat.question?.topic).toBe("Trust this folder?");
+
+    // 3. Fallback topic defaults to "Terminal dialog" when tab.status.msg is omitted
+    tabStatus = { state: "blocked" };
+    const noMsgChat = await service.getPaneChat("t-trust");
+    expect(noMsgChat.question?.unreadable).toBe(true);
+    expect(noMsgChat.question?.topic).toBe("Terminal dialog");
+
+    // 4. Explicit `question(screen) === false` must NOT trigger unreadable fallback
+    tabStatus = { state: "blocked", msg: "Trust this folder?" };
+    questionResult = false;
+    const falseChat = await service.getPaneChat("t-trust");
+    expect(falseChat.question).toBeNull();
+
+    // 5. Visible prompt (`input !== null`) must NOT trigger unreadable fallback
+    questionResult = null;
+    inputResult = "empty";
+    const visibleInputChat = await service.getPaneChat("t-trust");
+    expect(visibleInputChat.question).toBeNull();
+
+    // 6. Non-blocked tab status must NOT trigger unreadable fallback
+    inputResult = null;
+    tabStatus = { state: "working", msg: "Thinking" };
+    const workingChat = await service.getPaneChat("t-trust");
+    expect(workingChat.question).toBeNull();
+
+    // 7. Empty / ANSI-only screen must NOT trigger unreadable fallback
+    tabStatus = { state: "blocked", msg: "Trust this folder?" };
+    muxer.screens["t-trust"] = "\x1b[0m   \n  ";
+    const emptyScreenChat = await service.getPaneChat("t-trust");
+    expect(emptyScreenChat.question).toBeNull();
+
+    // 8. Real `agy` agent reproduces lowercased agy 1.6.7 "Trust this folder?" fallback & screen_key enter
+    muxer.screens["t-trust"] = trustScreen;
+    const { agentOf } = await import("../vendor/ovis/packages/agents/index.ts");
+    const realAgy = agentOf("agy")!;
+    expect(realAgy.question!(trustScreen)).toBeNull();
+    expect(realAgy.input!(trustScreen)).toBeNull();
+    const realAgyService = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: realAgy }),
+      sleep: async () => {},
+    });
+    const realAgyChat = await realAgyService.getPaneChat("t-trust");
+    expect(realAgyChat.pane.status).toBe("blocked");
+    expect(realAgyChat.question?.unreadable).toBe(true);
+    expect(realAgyChat.question?.topic).toBe("Trust this folder?");
+    expect(realAgyChat.question?.screen_snippet).toContain("Yes, I trust this folder");
+    muxer.inputs = [];
+    await realAgyService.sendAction("t-trust", { screen_key: "enter" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([{ keys: ["Enter"] }]);
+  });
 });
 
 describe("Interrupt & status/title parity", () => {

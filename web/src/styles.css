@@ -2583,7 +2583,11 @@ a.entry-picture-frame:hover {
 /* Editorial Pending Question / Approval Bar */
 .question-dock {
   min-width: 0;
+  min-height: 0;
   max-width: 100%;
+  max-height: min(65%, calc(var(--app-height, 100dvh) - 120px));
+  display: flex;
+  flex-direction: column;
   padding: 0 24px 8px;
   background: var(--bg);
   flex-shrink: 0;
@@ -2595,8 +2599,10 @@ a.entry-picture-frame:hover {
 
 .question-card {
   min-width: 0;
+  min-height: 0;
   max-width: 780px;
   width: 100%;
+  max-height: min(calc(var(--app-height, 100dvh) * 0.65), calc(var(--app-height, 100dvh) - 120px));
   margin: 0 auto;
   padding: 12px 14px;
   border-radius: var(--radius-md);
@@ -2605,6 +2611,12 @@ a.entry-picture-frame:hover {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.question-card > * {
+  flex-shrink: 0;
 }
 
 .question-head {
@@ -2619,17 +2631,18 @@ a.entry-picture-frame:hover {
 .question-topic {
   font-weight: 600;
   color: var(--strong);
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .question-place {
   color: var(--dim);
   font-weight: 400;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .question-text {
@@ -2649,7 +2662,9 @@ a.entry-picture-frame:hover {
   background: var(--code);
   border: none;
   color: var(--text);
+  max-height: 200px;
   overflow-x: auto;
+  overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

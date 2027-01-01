@@ -47,12 +47,13 @@
         if (panel) {
           s.setProperty("--panel", panel);
           s.setProperty("--input", panel);
-          s.setProperty("--code", panel);
+          s.setProperty("--code", fg ? "color-mix(in srgb, " + panel + " 93%, " + fg + ")" : panel);
         }
         if (raised) {
           s.setProperty("--raised", raised);
-          s.setProperty("--bubble", raised);
-          s.setProperty("--code-word", raised);
+          var pillBase = bg || raised;
+          s.setProperty("--bubble", fg ? "color-mix(in srgb, " + pillBase + " 93%, " + fg + ")" : raised);
+          s.setProperty("--code-word", fg ? "color-mix(in srgb, " + pillBase + " 91%, " + fg + ")" : raised);
         }
         if (line) {
           s.setProperty("--line", line);

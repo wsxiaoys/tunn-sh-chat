@@ -117,6 +117,22 @@ describe("Composer [N] Tabs button and PlusIcon", () => {
     expect(attachInner).not.toContain('viewBox="0 0 24 24"');
     expect(attachInner).not.toContain('M12.25 7.25');
   });
+
+  it("does not masquerade blocked status as working (no Stop button or steer placeholder)", () => {
+    const blockedHtml = renderToStaticMarkup(
+      React.createElement(Composer, baseComposerProps({ status: "blocked" })),
+    );
+    expect(blockedHtml).toContain('placeholder="Message agent…"');
+    expect(blockedHtml).not.toContain("Type to steer or queue next message");
+    expect(blockedHtml).toContain('aria-label="Send message"');
+    expect(blockedHtml).not.toContain('aria-label="Stop agent"');
+
+    const workingHtml = renderToStaticMarkup(
+      React.createElement(Composer, baseComposerProps({ status: "working" })),
+    );
+    expect(workingHtml).toContain('placeholder="Type to steer or queue next message…"');
+    expect(workingHtml).toContain('aria-label="Stop agent"');
+  });
 });
 
 describe("Composer queue strip", () => {
