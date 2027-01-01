@@ -13,6 +13,10 @@ import type {
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
 import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
+import {
+  resolveEmptyStateKind,
+  useDelayedLoadingPlaceholder,
+} from "./loading-placeholder.ts";
 import { applyPaletteOverrides, palettesEqual } from "./palette.ts";
 import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "./pane-cache.ts";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
@@ -47,6 +51,16 @@ import { SubagentView } from "./SubagentView.tsx";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
 
+export {
+  LOADING_PLACEHOLDER_DELAY_MS,
+  isWaitingForInitialChat,
+  resolveEmptyStateKind,
+  scheduleLoadingPlaceholder,
+  shouldShowLoadingPlaceholder,
+  type EmptyStateKind,
+  type LoadingPlaceholderInput,
+  type LoadingPlaceholderTimerApi,
+} from "./loading-placeholder.ts";
 export {
   buildHashPaneRoute,
   isHashRoute,
@@ -988,43 +1002,59 @@ export function App() {
     [chat?.tasks],
   );
 
+  const daemonOffline = Boolean(panesState && !panesState.sock_connected);
+  const showLoadingPlaceholder = useDelayedLoadingPlaceholder({
+    paneId: route.paneId,
+    hasChat: chat !== null,
+    chatError,
+    daemonOffline,
+  });
+
   const hasTimelineContent =
     (chat !== null && chat.entries.length > 0) || activePending.length > 0;
 
   const renderEmptyState = () => {
-    if (chatError) {
-      return (
-        <div className="empty-state">
-          <h2>Unable to load pane</h2>
-          <p>{chatError}</p>
-        </div>
-      );
-    }
-    if (panesState && !panesState.sock_connected) {
-      return (
-        <div className="empty-state">
-          <h2>Daemon socket offline</h2>
-          <p>{panesState.error || "Start tunn.sh daemon to list active panes and chat transcripts."}</p>
-        </div>
-      );
-    }
-    if (!route.paneId) {
-      return (
-        <div className="empty-state">
-          <h2>No pane selected</h2>
-          <p>Select an active pane from the sidebar to view its conversation.</p>
-        </div>
-      );
-    }
-    if (!chat) {
-      return (
-        <div className="empty-state">
-          <p>Loading conversation…</p>
-        </div>
-      );
-    }
-    if (chat.from === "none") {
-      if (chat.reason === "no_agent") {
+    const kind = resolveEmptyStateKind({
+      paneId: route.paneId,
+      chat,
+      chatError,
+      daemonOffline,
+      showLoadingPlaceholder,
+    });
+    switch (kind) {
+      case "error":
+        return (
+          <div className="empty-state">
+            <h2>Unable to load pane</h2>
+            <p>{chatError}</p>
+          </div>
+        );
+      case "daemon-offline":
+        return (
+          <div className="empty-state">
+            <h2>Daemon socket offline</h2>
+            <p>
+              {panesState?.error ||
+                "Start tunn.sh daemon to list active panes and chat transcripts."}
+            </p>
+          </div>
+        );
+      case "no-pane":
+        return (
+          <div className="empty-state">
+            <h2>No pane selected</h2>
+            <p>Select an active pane from the sidebar to view its conversation.</p>
+          </div>
+        );
+      case "loading-hidden":
+        return null;
+      case "loading":
+        return (
+          <div className="empty-state">
+            <p>Loading conversation…</p>
+          </div>
+        );
+      case "no-agent":
         return (
           <div className="empty-state">
             <h2>Plain terminal pane</h2>
@@ -1034,24 +1064,25 @@ export function App() {
             </p>
           </div>
         );
-      }
-      return (
-        <div className="empty-state">
-          <h2>No local transcript yet</h2>
-          <p>
-            {activePane?.agent?.name ?? "This agent"} has no matching local session transcript for{" "}
-            <code>{activePane?.cwd_label || activePane?.cwd || "this folder"}</code> yet. Send a
-            message below to start one.
-          </p>
-        </div>
-      );
+      case "no-transcript":
+        return (
+          <div className="empty-state">
+            <h2>No local transcript yet</h2>
+            <p>
+              {activePane?.agent?.name ?? "This agent"} has no matching local session transcript for{" "}
+              <code>{activePane?.cwd_label || activePane?.cwd || "this folder"}</code> yet. Send a
+              message below to start one.
+            </p>
+          </div>
+        );
+      case "empty-conversation":
+        return (
+          <div className="empty-state">
+            <h2>Conversation is empty</h2>
+            <p>Send a message below to continue.</p>
+          </div>
+        );
     }
-    return (
-      <div className="empty-state">
-        <h2>Conversation is empty</h2>
-        <p>Send a message below to continue.</p>
-      </div>
-    );
   };
 
   return (
