@@ -44,7 +44,7 @@ import {
   type Theme,
 } from "./routing.ts";
 import { SubagentView } from "./SubagentView.tsx";
-import { TasksStrip } from "./TasksStrip.tsx";
+import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
 
 export {
@@ -983,6 +983,11 @@ export function App() {
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
     : null;
 
+  const visibleStripTasks = useMemo(
+    () => (chat?.tasks ? filterVisibleStripTasks(chat.tasks) : []),
+    [chat?.tasks],
+  );
+
   const hasTimelineContent =
     (chat !== null && chat.entries.length > 0) || activePending.length > 0;
 
@@ -1203,9 +1208,9 @@ export function App() {
 
             {chat?.plan && chat.plan.steps.length > 0 && <PlanStrip plan={chat.plan} />}
 
-            {chat?.tasks && chat.tasks.length > 0 && (
+            {visibleStripTasks.length > 0 && (
               <TasksStrip
-                tasks={chat.tasks}
+                tasks={visibleStripTasks}
                 onInspectHelper={(task) => setActiveHelper(task)}
               />
             )}

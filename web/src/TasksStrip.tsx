@@ -3,6 +3,33 @@ import type { ChatTask, ChatTaskKind, ChatTaskState } from "../../src/types.ts";
 import { ChevronIcon, MonitorIcon, SubagentIcon, TerminalIcon, WorkflowIcon } from "./Icons.tsx";
 import { formatDuration } from "./work-groups.ts";
 
+/**
+ * Keep only tasks worth surfacing above the composer:
+ * - actively running tasks (`state === "runs"` — command, monitor, workflow, or subagent), and
+ * - non-cancelled/non-lost inspectable subagents (`talks === true`).
+ *
+ * Drops `cancelled` and `lost` tasks completely, as well as finished non-subagent tasks
+ * (which already appear in the main chat timeline).
+ *
+ * Running tasks are ordered first, followed by finished inspectable subagents,
+ * preserving relative order within each group.
+ */
+export function filterVisibleStripTasks(tasks: readonly ChatTask[]): ChatTask[] {
+  const running: ChatTask[] = [];
+  const finishedHelpers: ChatTask[] = [];
+  for (const task of tasks) {
+    if (task.state === "cancelled" || task.state === "lost") {
+      continue;
+    }
+    if (task.state === "runs") {
+      running.push(task);
+    } else if (task.talks === true) {
+      finishedHelpers.push(task);
+    }
+  }
+  return [...running, ...finishedHelpers];
+}
+
 function KindIcon({ kind, talks }: { kind?: ChatTaskKind; talks?: true }) {
   const effective = kind ?? (talks ? "helper" : "command");
   switch (effective) {
@@ -49,14 +76,17 @@ function taskDurationSec(task: ChatTask, nowMs: number): number | null {
 export function TasksStrip({
   tasks,
   onInspectHelper,
+  defaultOpen = false,
 }: {
   tasks: readonly ChatTask[];
   onInspectHelper: (task: ChatTask) => void;
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const activeTasks = tasks.filter((t) => t.state === "runs");
+  const visibleTasks = filterVisibleStripTasks(tasks);
+  const activeTasks = visibleTasks.filter((t) => t.state === "runs");
   const hasRunning = activeTasks.length > 0;
 
   useEffect(() => {
@@ -66,9 +96,9 @@ export function TasksStrip({
     return () => window.clearInterval(timer);
   }, [hasRunning]);
 
-  if (tasks.length === 0) return null;
+  if (visibleTasks.length === 0) return null;
 
-  const failedCount = tasks.filter((t) => t.state === "failed").length;
+  const failedCount = visibleTasks.filter((t) => t.state === "failed").length;
 
   let earliestActiveBegan: number | null = null;
   for (const t of activeTasks) {
@@ -85,7 +115,9 @@ export function TasksStrip({
     ? activeTasks.length === 1
       ? "1 background task"
       : `${activeTasks.length} background tasks`
-    : `${tasks.length} background ${tasks.length === 1 ? "task" : "tasks"}`;
+    : visibleTasks.length === 1
+      ? "1 subagent"
+      : `${visibleTasks.length} subagents`;
 
   const singleRunningTitle = activeTasks.length === 1 ? activeTasks[0]!.title : null;
 
@@ -101,7 +133,7 @@ export function TasksStrip({
           {hasRunning ? (
             <span className="dot dot-behind" aria-hidden="true" />
           ) : (
-            <span className={`tasks-done-dot${failedCount > 0 ? " fail" : ""}`} aria-hidden="true" />
+            <SubagentIcon size={14} className="tasks-strip-icon" />
           )}
           <span className="tasks-strip-label">{summaryText}</span>
           {!open && singleRunningTitle && (
@@ -120,7 +152,7 @@ export function TasksStrip({
 
         {open && (
           <div className="tasks-list" role="list">
-            {tasks.map((task) => {
+            {visibleTasks.map((task) => {
               const dur = taskDurationSec(task, nowMs);
               const stateText = taskStateLabel(task.state);
               const metaRight = dur !== null ? `${stateText} · ${formatDuration(dur)}` : stateText;
