@@ -320,8 +320,15 @@ export function TimelineList({
     !hasPending && lastBlock?.kind === "work" && lastBlock.active;
   const showWorkingRow = status === "working" && !trailingActiveWork;
 
-  // Keep a stable working start timestamp while working stays active
+  // Keep a stable working start timestamp while working stays active,
+  // and reset immediately when switching panes so elapsed time never leaks across panes.
+  const prevPaneIdRef = useRef<string | null | undefined>(paneId);
   const prevWorkingRef = useRef(false);
+  if (prevPaneIdRef.current !== paneId) {
+    prevPaneIdRef.current = paneId;
+    prevWorkingRef.current = false;
+    workingStartRef.current = Date.now();
+  }
   if (showWorkingRow && !prevWorkingRef.current) {
     const latestPending = pendingMessages.at(-1);
     workingStartRef.current = latestPending?.sentAt ?? Date.now();

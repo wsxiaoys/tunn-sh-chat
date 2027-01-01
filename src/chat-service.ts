@@ -17,11 +17,13 @@ import type {
   ChatResponse,
   ChatRuns,
   ChatTask,
+  CommandsResponse,
   HealthResponse,
   PanesResponse,
   PaneStatus,
   PaneSummary,
   PendingQuestion,
+  SlashCommand,
   ToolDetail,
 } from "./types.ts";
 
@@ -29,9 +31,11 @@ const MAX_CANDIDATES = 8;
 const MAX_TOOL_OUTPUT_CHARS = 6_000;
 const MAX_TOOL_DIFF_CHARS = 6_000;
 const MAX_TOOL_ARGS_CHARS = 2_000;
-const MAX_PRESS_STEPS = 6;
+const MAX_PRESS_STEPS = 16;
 const MAX_TASKS = 20;
 const MAX_HELPER_META_CACHE = 100;
+const COMMANDS_CACHE_TTL_MS = 30_000;
+const MAX_COMMANDS_CACHE = 64;
 
 interface CachedTranscript {
   recordPath: string;
@@ -44,6 +48,37 @@ interface CachedHelperMeta {
   step?: string;
   model?: string;
   tokens?: number;
+}
+
+interface CachedCommands {
+  at: number;
+  commands: SlashCommand[];
+}
+
+function normalizeSlashCommands(
+  raw: readonly { name: string; about?: string; sign?: string }[],
+): SlashCommand[] {
+  const result: SlashCommand[] = [];
+  const byKey = new Map<string, number>();
+
+  for (const item of raw) {
+    if (item.sign !== undefined) continue;
+    const name = item.name.trim().replace(/^\/+/, "");
+    if (!name) continue;
+    const about = (item.about ?? "").trim();
+    const key = name.toLowerCase();
+    const existingIdx = byKey.get(key);
+    if (existingIdx !== undefined) {
+      if (!result[existingIdx]!.about && about) {
+        result[existingIdx] = { ...result[existingIdx]!, about };
+      }
+      continue;
+    }
+    byKey.set(key, result.length);
+    result.push({ name, about });
+  }
+
+  return result;
 }
 
 export class ChatServiceError extends Error {
@@ -393,6 +428,7 @@ export class ChatService {
   readonly #muxer: MuxerClientLike;
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
+  readonly #commandsCache = new Map<string, CachedCommands>();
 
   constructor(muxer: MuxerClientLike) {
     this.#muxer = muxer;
@@ -669,6 +705,60 @@ export class ChatService {
     };
   }
 
+  async listCommands(tabId: string): Promise<CommandsResponse> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = identifyAgent(tab);
+    if (!agent?.commands) {
+      return { commands: [] };
+    }
+
+    const running = runningOf(tab);
+    const cwd = running.folder || "";
+    const cacheKey = `${tab.id}\0${agent.id}\0${cwd}`;
+    const now = Date.now();
+    const cachedCommands = this.#commandsCache.get(cacheKey);
+    if (cachedCommands && now - cachedCommands.at < COMMANDS_CACHE_TTL_MS) {
+      return { commands: cachedCommands.commands };
+    }
+
+    const cachedTranscript = this.#cache.get(tab.id);
+    const recordPath =
+      cachedTranscript &&
+      cachedTranscript.agentId === agent.id &&
+      cachedTranscript.cwd === tab.cwd
+        ? cachedTranscript.recordPath
+        : undefined;
+
+    let rawCommands;
+    try {
+      rawCommands = await agent.commands(cwd, running.processes, recordPath);
+    } catch {
+      return { commands: [] };
+    }
+
+    const commands = normalizeSlashCommands(rawCommands);
+    if (this.#commandsCache.size >= MAX_COMMANDS_CACHE) {
+      const oldestKey = this.#commandsCache.keys().next().value;
+      if (oldestKey !== undefined) this.#commandsCache.delete(oldestKey);
+    }
+    this.#commandsCache.set(cacheKey, { at: now, commands });
+    return { commands };
+  }
+
   async sendMessage(tabId: string, text: string): Promise<{ ok: true }> {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -692,8 +782,13 @@ export class ChatService {
       }
     }
 
-    if (action.option_id) {
-      await this.#answerOption(tabId, action.option_id, action.answer_text ?? null);
+    const answerText =
+      typeof action.answer_text === "string" && action.answer_text.trim().length > 0
+        ? action.answer_text.trim()
+        : null;
+
+    if (action.option_id || answerText) {
+      await this.#answerOption(tabId, action.option_id ?? null, answerText);
       return { ok: true };
     }
 
@@ -859,7 +954,11 @@ export class ChatService {
     };
   }
 
-  async #answerOption(tabId: string, optionId: string, answerText: string | null): Promise<void> {
+  async #answerOption(
+    tabId: string,
+    optionId: string | null,
+    answerText: string | null,
+  ): Promise<void> {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
@@ -879,9 +978,27 @@ export class ChatService {
 
     if (agent?.press && screen) {
       let currentScreen = screen;
+      let didPress = false;
+      let lastPressKey = "";
       for (let step = 0; step < MAX_PRESS_STEPS; step++) {
-        const press = agent.press(currentScreen, { options: [optionId], text: answerText });
+        let press = null;
+        if (answerText) {
+          // Ovis agents expect options: [] with text for single-select free-text answers.
+          press = agent.press(currentScreen, { options: [], text: answerText });
+          if (!press && optionId) {
+            press = agent.press(currentScreen, { options: [optionId], text: answerText });
+          }
+        } else if (optionId) {
+          press = agent.press(currentScreen, { options: [optionId], text: null });
+        }
         if (!press) break;
+
+        const pressKey =
+          "text" in press ? `t:${press.at}:${press.text}` : `k:${press.at}:${press.key}`;
+        if (step > 0 && pressKey === lastPressKey) break;
+        lastPressKey = pressKey;
+        didPress = true;
+
         if ("text" in press) {
           await this.#muxer.sendInput(tabId, { text: press.text }).catch((e) => {
             throw this.#mapMuxerError(e);
@@ -905,10 +1022,20 @@ export class ChatService {
           return;
         }
       }
+      if (didPress) return;
+    }
+
+    // Fallback when agent.press is unavailable or returned null immediately
+    if (answerText) {
+      try {
+        await this.#muxer.sendInput(tabId, { text: answerText, submit: true });
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
       return;
     }
 
-    // Fallback when agent.press is unavailable: treat optionId as literal shortcut or key
+    if (!optionId) return;
     const norm = normalizeMuxerKey(optionId);
     try {
       if (norm) {

@@ -178,6 +178,19 @@ describe("HTTP & SSE Server", () => {
       const helperBadMethod = await fetch(`${srv.url}/api/panes/t15g/tasks/sub_1/chat`, { method: "POST" });
       expect(helperBadMethod.status).toBe(405);
 
+      // GET /api/panes/:id/commands returns slash commands; POST -> 405; unknown -> 404
+      const cmdsRes = await fetch(`${srv.url}/api/panes/t15g/commands`);
+      expect(cmdsRes.status).toBe(200);
+      const cmdsJson = (await cmdsRes.json()) as { commands: Array<{ name: string; about: string }> };
+      expect(cmdsJson.commands.some((c) => c.name === "compact")).toBe(true);
+
+      const cmdsBadMethod = await fetch(`${srv.url}/api/panes/t15g/commands`, { method: "POST" });
+      expect(cmdsBadMethod.status).toBe(405);
+      expect(cmdsBadMethod.headers.get("allow")).toBe("GET");
+
+      const cmdsMissing = await fetch(`${srv.url}/api/panes/unknown/commands`);
+      expect(cmdsMissing.status).toBe(404);
+
       // Unknown pane returns 404
       const missingRes = await fetch(`${srv.url}/api/panes/unknown/chat`);
       expect(missingRes.status).toBe(404);
@@ -270,6 +283,9 @@ describe("HTTP & SSE Server", () => {
       };
       expect(p.sock_connected).toBe(false);
       expect(p.panes).toEqual([]);
+
+      const cmdsOffRes = await fetch(`${srv.url}/api/panes/t1/commands`);
+      expect(cmdsOffRes.status).toBe(503);
     } finally {
       srv.stop();
     }

@@ -3,11 +3,13 @@ import type {
   ChatEntry,
   ChatResponse,
   ChatTask,
+  CommandsResponse,
   PanesResponse,
   PaneSummary,
+  SlashCommand,
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
-import { ArrowDownIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
+import { ArrowDownIcon, MenuIcon, MoonIcon, SpinnerIcon, SunIcon } from "./Icons.tsx";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import {
   createPendingMessage,
@@ -107,6 +109,8 @@ export function App() {
   const [panesState, setPanesState] = useState<PanesResponse | null>(null);
   const [chat, setChat] = useState<ChatResponse | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
+  const [sseState, setSseState] = useState<"connecting" | "open" | "reconnecting">("connecting");
 
   const draftsRef = useRef<Map<string, string>>(new Map());
   const [draft, setDraft] = useState(() =>
@@ -165,6 +169,24 @@ export function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  // Global Escape ergonomics: close drawer or exit SubagentView without clobbering SlashMenu
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (drawerOpen) {
+        e.preventDefault();
+        setDrawerOpen(false);
+        return;
+      }
+      if (activeHelper) {
+        e.preventDefault();
+        setActiveHelper(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen, activeHelper]);
 
   // Restore draft & reset subagent/jump state when switching panes
   useEffect(() => {
@@ -230,17 +252,58 @@ export function App() {
     };
   }, [route.embed, route.paneId]);
 
+  // Lazily fetch slash commands once per active pane
+  useEffect(() => {
+    if (!route.paneId) {
+      setSlashCommands([]);
+      return;
+    }
+    const currentPaneId = route.paneId;
+    const controller = new AbortController();
+    setSlashCommands([]);
+
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/panes/${encodeURIComponent(currentPaneId)}/commands`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as CommandsResponse;
+        if (!controller.signal.aborted && Array.isArray(data.commands)) {
+          setSlashCommands(data.commands);
+        }
+      } catch {
+        // silent fallback to []
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [route.paneId]);
+
   // Subscribe to SSE for the active pane
   useEffect(() => {
     if (!route.paneId) {
       setChat(null);
       setChatError(null);
+      setSseState("connecting");
       return;
     }
 
     const currentPaneId = route.paneId;
     let closed = false;
+    let reconnectTimer: number | null = null;
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
     setChatError(null);
+    setSseState("connecting");
     stickRef.current = true;
     setShowJump(false);
     setHasNewOutput(false);
@@ -248,8 +311,22 @@ export function App() {
     const sseUrl = `/api/panes/${encodeURIComponent(currentPaneId)}/events`;
     const es = new EventSource(sseUrl);
 
+    es.onopen = () => {
+      if (closed) return;
+      clearReconnectTimer();
+      setSseState("open");
+    };
+
+    es.addEventListener("ping", () => {
+      if (closed) return;
+      clearReconnectTimer();
+      setSseState("open");
+    });
+
     es.addEventListener("chat", (evt) => {
       if (closed) return;
+      clearReconnectTimer();
+      setSseState("open");
       try {
         const data = JSON.parse((evt as MessageEvent).data) as ChatResponse;
         const nextSig = entriesSignature(data.entries);
@@ -275,15 +352,27 @@ export function App() {
       if (typeof msgEvt.data === "string" && msgEvt.data) {
         try {
           const parsed = JSON.parse(msgEvt.data) as { error?: string };
-          if (parsed.error) setChatError(parsed.error);
+          if (parsed.error) {
+            clearReconnectTimer();
+            setSseState("open");
+            setChatError(parsed.error);
+            return;
+          }
         } catch {
           // ignore
         }
+      }
+      if (reconnectTimer === null) {
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          if (!closed) setSseState("reconnecting");
+        }, 2_500);
       }
     });
 
     return () => {
       closed = true;
+      clearReconnectTimer();
       es.close();
     };
   }, [route.paneId]);
@@ -394,8 +483,14 @@ export function App() {
     setPendingMessages((prev) => dismissPendingMessage(prev, pendingId));
   }, []);
 
-  const handleAction = async (payload: { option_id?: string; interrupt?: boolean }) => {
-    if (!route.paneId || actionBusy) return;
+  const handleAction = async (payload: {
+    option_id?: string;
+    answer_text?: string;
+    text?: string;
+    submit?: boolean;
+    interrupt?: boolean;
+  }): Promise<boolean> => {
+    if (!route.paneId || actionBusy) return false;
     setActionBusy(true);
     setActionError(null);
     try {
@@ -407,12 +502,25 @@ export function App() {
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         setActionError(err.error ?? `Action failed (${res.status})`);
+        return false;
       }
+      return true;
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Action failed");
+      return false;
     } finally {
       setActionBusy(false);
     }
+  };
+
+  const handleQuestionSubmitText = async (text: string): Promise<boolean> => {
+    const otherOpt = chat?.question?.options.find((opt) =>
+      /\b(?:other|custom|type)\b/i.test(opt.label),
+    );
+    if (otherOpt) {
+      return handleAction({ option_id: otherOpt.id, answer_text: text });
+    }
+    return handleAction({ answer_text: text });
   };
 
   // Group panes by sanitized workspace label
@@ -592,7 +700,10 @@ export function App() {
             </div>
             <div className="topbar-right">
               {activePane && (
-                <div className="topbar-status">
+                <div
+                  className="topbar-status"
+                  title={activePane.status_msg || paneStatusLabel(activePane.status)}
+                >
                   <span className={`dot dot-${activePane.status}`} />
                   <span className="topbar-status-text">
                     {activePane.status_msg || paneStatusLabel(activePane.status)}
@@ -621,6 +732,12 @@ export function App() {
         ) : (
           <>
             <div className="timeline-wrap">
+              {sseState === "reconnecting" && (
+                <div className="sse-pill" role="status" aria-live="polite">
+                  <SpinnerIcon size={12} className="sse-pill-spinner" />
+                  <span>Reconnecting…</span>
+                </div>
+              )}
               <div className="timeline" ref={timelineRef} onScroll={handleScroll}>
                 {hasTimelineContent ? (
                   <TimelineList
@@ -666,6 +783,7 @@ export function App() {
                 question={chat.question}
                 busy={actionBusy}
                 onSelect={(optionId) => void handleAction({ option_id: optionId })}
+                onSubmitText={handleQuestionSubmitText}
               />
             )}
 
@@ -674,6 +792,7 @@ export function App() {
               draft={draft}
               status={activePane?.status ?? null}
               runs={chat?.runs}
+              commands={slashCommands}
               sending={false}
               actionBusy={actionBusy}
               sendError={actionError}

@@ -1,0 +1,51 @@
+import { useEffect, useRef } from "react";
+import type { SlashCommand } from "../../src/types.ts";
+
+export function SlashMenu({
+  commands,
+  activeIndex,
+  onHover,
+  onSelect,
+}: {
+  commands: readonly SlashCommand[];
+  activeIndex: number;
+  onHover: (index: number) => void;
+  onSelect: (cmd: SlashCommand) => void;
+}) {
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    const el = itemRefs.current[activeIndex];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeIndex, commands.length]);
+
+  if (commands.length === 0) return null;
+
+  return (
+    <div className="slash-menu" role="listbox" aria-label="Slash commands">
+      {commands.map((cmd, idx) => {
+        const selected = idx === activeIndex;
+        return (
+          <button
+            key={cmd.name}
+            ref={(node) => {
+              itemRefs.current[idx] = node;
+            }}
+            type="button"
+            role="option"
+            aria-selected={selected}
+            className={`slash-item${selected ? " active" : ""}`}
+            onMouseEnter={() => onHover(idx)}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onSelect(cmd)}
+          >
+            <span className="slash-name">/{cmd.name}</span>
+            {cmd.about && <span className="slash-about">{cmd.about}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}

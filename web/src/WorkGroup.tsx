@@ -51,6 +51,8 @@ function areWorkEntriesEqual(
         x.summary !== y.summary ||
         x.ok !== y.ok ||
         x.detail !== y.detail ||
+        x.tool_detail?.command !== y.tool_detail?.command ||
+        x.tool_detail?.args_preview !== y.tool_detail?.args_preview ||
         x.tool_detail?.output !== y.tool_detail?.output ||
         x.tool_detail?.diff !== y.tool_detail?.diff ||
         x.tool_detail?.path !== y.tool_detail?.path

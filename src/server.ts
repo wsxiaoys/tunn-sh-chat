@@ -290,7 +290,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         return jsonResponse(await service.getHelperChat(tabId, taskId));
       }
 
-      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action)$/.exec(pathname);
+      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|commands)$/.exec(pathname);
       if (paneMatch) {
         let tabId: string;
         try {
@@ -319,6 +319,10 @@ export function startServer(options: ServerOptions = {}): RunningServer {
             return jsonResponse({ error: "Field `text` must be a string" }, 400);
           }
           return jsonResponse(await service.sendMessage(tabId, body.text));
+        }
+        if (action === "commands") {
+          if (req.method !== "GET") return methodNotAllowed("GET");
+          return jsonResponse(await service.listCommands(tabId));
         }
         if (action === "action") {
           if (req.method !== "POST") return methodNotAllowed("POST");

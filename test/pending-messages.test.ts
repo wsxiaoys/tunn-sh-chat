@@ -113,4 +113,57 @@ describe("pending-messages lifecycle and reconciliation", () => {
     const afterFallback = reconcilePendingMessages([p1, p2], "pane-1", [], 35_000, 30_000);
     expect(afterFallback.map((m) => m.id)).toEqual(["p2"]);
   });
+
+  it("does not re-match an earlier reformatted entry for a second rapid in-flight message on subsequent SSE ticks", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Initial prompt", 1_000)];
+    const p1 = createPendingMessage("pane-1", "First rapid prompt", initial, 2_000, "p1");
+    const p2 = createPendingMessage("pane-1", "Second rapid prompt", initial, 2_050, "p2");
+    const queued = markPendingQueued(markPendingQueued([p1, p2], "p1"), "p2");
+
+    // Tick 1: agent reformats p1 as u2; p2 has NOT landed yet.
+    const tick1Entries: ChatEntry[] = [
+      ...initial,
+      userEntry("u2", "[reformatted] First rapid prompt", 2_200),
+    ];
+    const afterTick1 = reconcilePendingMessages(queued, "pane-1", tick1Entries, 3_000);
+    expect(afterTick1.map((m) => m.id)).toEqual(["p2"]);
+    expect(afterTick1[0]?.baselineUserCount).toBe(2);
+
+    // Tick 2: assistant starts streaming while p2 still has not landed.
+    // Step 3 must NOT re-match u2 against p2!
+    const tick2Entries: ChatEntry[] = [
+      ...tick1Entries,
+      { type: "text", id: "a1", at: 2_500, text: "Working on first prompt…" },
+    ];
+    const afterTick2 = reconcilePendingMessages(afterTick1, "pane-1", tick2Entries, 3_500);
+    expect(afterTick2.map((m) => m.id)).toEqual(["p2"]);
+
+    // Tick 3: p2 finally lands (also reformatted) -> reconciled cleanly.
+    const tick3Entries: ChatEntry[] = [
+      ...tick2Entries,
+      userEntry("u3", "[reformatted] Second rapid prompt", 4_000),
+    ];
+    const afterTick3 = reconcilePendingMessages(afterTick2, "pane-1", tick3Entries, 4_500);
+    expect(afterTick3).toEqual([]);
+  });
+
+  it("does not re-match an identical-text earlier entry on a subsequent SSE tick", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start", 1_000)];
+    const p1 = createPendingMessage("pane-1", "continue", initial, 2_000, "p1");
+    const p2 = createPendingMessage("pane-1", "continue", initial, 2_050, "p2");
+    const queued = markPendingQueued(markPendingQueued([p1, p2], "p1"), "p2");
+
+    // Tick 1: first "continue" lands
+    const tick1: ChatEntry[] = [...initial, userEntry("u2", "continue", 2_100)];
+    const afterTick1 = reconcilePendingMessages(queued, "pane-1", tick1, 2_500);
+    expect(afterTick1.map((m) => m.id)).toEqual(["p2"]);
+
+    // Tick 2: same user entries -> second "continue" must stay pending
+    const afterTick2 = reconcilePendingMessages(afterTick1, "pane-1", tick1, 3_000);
+    expect(afterTick2.map((m) => m.id)).toEqual(["p2"]);
+
+    // Tick 3: second "continue" lands -> reconciled
+    const tick3: ChatEntry[] = [...tick1, userEntry("u3", "continue", 3_200)];
+    expect(reconcilePendingMessages(afterTick2, "pane-1", tick3, 3_500)).toEqual([]);
+  });
 });
