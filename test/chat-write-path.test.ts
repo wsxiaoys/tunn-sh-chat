@@ -39,18 +39,20 @@ afterEach(() => {
 
 class ScriptedMuxer implements MuxerClientLike {
   readonly sockPath = "/tmp/scripted.sock";
+  muxerName: string;
   tabs: MuxerTab[];
   screens: Record<string, string>;
   inputs: Array<{ id: string; req: MuxerInputRequest }> = [];
   onSendInput?: (id: string, req: MuxerInputRequest, muxer: ScriptedMuxer) => void;
 
-  constructor(tabs: MuxerTab[], screens: Record<string, string>) {
+  constructor(tabs: MuxerTab[], screens: Record<string, string>, muxerName = "scripted") {
     this.tabs = tabs;
     this.screens = { ...screens };
+    this.muxerName = muxerName;
   }
 
   async listTabs(): Promise<MuxerTabsResponse> {
-    return { muxer: "scripted", tabs: this.tabs };
+    return { muxer: this.muxerName, tabs: this.tabs };
   }
 
   async getScreen(tabId: string): Promise<MuxerScreenResponse> {
@@ -476,6 +478,246 @@ describe("sendMessage safety guards & terminal input verification", () => {
     expect((disappearedErr as ChatServiceError).status).toBe(409);
     expect((disappearedErr as ChatServiceError).noEnter).toBe(true);
     expect(modalMuxer.inputs).toEqual([{ id: "agy-1", req: { text: "hello" } }]);
+  });
+
+  it("uses single-phase sendInput on hc muxer for agy without post-paste verification or duplicate Enter", async () => {
+    const agy = agentOf("agy");
+    expect(agy).toBeDefined();
+    expect(agy?.pasted).toBeDefined();
+    expect(agy?.typed).toBeDefined();
+
+    const rule = "─".repeat(48);
+    const makeAgyScreen = (headerLines: string[], promptLine: string) =>
+      [...headerLines, rule, promptLine, rule, "? for shortcuts      Gemini 2.5 Pro"].join("\n");
+
+    const emptyPromptScreen = makeAgyScreen(["Ready"], ">");
+    const submittedEmptyScreen = makeAgyScreen(["⠋ Thinking (1s)"], ">");
+
+    for (const muxerLabel of ["hc", " HC "]) {
+      const tab = makeTab("agy-hc", {
+        app: "agy",
+        status: { state: "idle" },
+        foreground: { pid: 2002, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+      });
+      const muxer = new ScriptedMuxer([tab], { "agy-hc": emptyPromptScreen }, muxerLabel);
+      const sleeps: number[] = [];
+      let screenReads = 0;
+      const origGetScreen = muxer.getScreen.bind(muxer);
+      muxer.getScreen = async (id: string) => {
+        screenReads++;
+        return origGetScreen(id);
+      };
+      // Simulate hc terminal.send immediately submitting the message and clearing the prompt to ">"
+      muxer.onSendInput = (id, req, m) => {
+        if (req.text) m.screens[id] = submittedEmptyScreen;
+      };
+
+      const service = new ChatService(muxer, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: agy! }),
+      });
+
+      const res = await service.sendMessage("agy-hc", "ship the fix");
+      expect(res).toEqual({ ok: true });
+      expect(muxer.inputs).toEqual([{ id: "agy-hc", req: { text: "ship the fix", submit: true } }]);
+      expect(screenReads).toBe(1);
+      expect(sleeps).toHaveLength(0);
+    }
+
+    // Also verifies hc skips two-phase for entersAfter / queueKey / writesDown while keeping hasRow canonicalization
+    const customTab = makeTab("hc-cmd", { status: { state: "working" } });
+    const customMuxer = new ScriptedMuxer([customTab], { "hc-cmd": "EMPTY" }, "hc");
+    const customSleeps: number[] = [];
+    const customAgent: Agent = {
+      id: "hc-custom",
+      name: "HCCustom",
+      shell: " ",
+      entersAfter: 100,
+      queueKey: "tab",
+      writesDown: true,
+      input: (s) => (s === "EMPTY" ? "empty" : "draft"),
+      typed: () => "",
+      pasted: () => false,
+      hasRow: async (name) => (name === "deploy" ? "/skill:deploy" : "own"),
+      takes: () => 1,
+    };
+    const customService = new ChatService(customMuxer, {
+      sleep: async (ms) => {
+        customSleeps.push(ms);
+      },
+      resolveAgent: () => ({ info: { id: "hc-custom", name: "HCCustom" }, agent: customAgent }),
+    });
+
+    const cmdRes = await customService.sendMessage("hc-cmd", "/deploy");
+    expect(cmdRes).toEqual({ ok: true });
+    expect(customMuxer.inputs).toEqual([
+      { id: "hc-cmd", req: { text: "/skill:deploy", submit: true } },
+    ]);
+    expect(customSleeps).toHaveLength(0);
+  });
+
+  it("still enforces pre-send safety guards (conversation, no_input, draft, shell escaping) on hc muxer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-hc-guards-"));
+    cleanupDirs.push(dir);
+    const activeRecord = join(dir, "conv-active.jsonl");
+
+    const tabSafe = makeTab("hc-safe");
+    const tabUnsafe = makeTab("hc-unsafe");
+    const muxer = new ScriptedMuxer(
+      [tabSafe, tabUnsafe],
+      { "hc-safe": "MODAL", "hc-unsafe": "READY" },
+      "hc",
+    );
+
+    const safeAgent: Agent = {
+      id: "hc-safe-agent",
+      name: "HCSafe",
+      shell: " ",
+      signs: /^\s*[!$]/,
+      input: (s) => (s.includes("MODAL") ? null : s.includes("DRAFT:") ? "draft" : "empty"),
+      typed: (s) => (s.includes("DRAFT:") ? s.split("DRAFT:")[1]!.trim() : ""),
+      written: (s) => (s.includes("DRAFT:") ? s.split("DRAFT:")[1]!.trim() : ""),
+      pasted: () => false,
+      records: {
+        of: async () => [activeRecord],
+        own: async () => activeRecord,
+        read: async () => ({ entries: [], shown: [], before: null, after: "0" }),
+        detail: async () => null,
+        mark: async () => "1",
+        about: async () => null,
+      },
+    };
+    const unsafeAgent: Agent = { id: "hc-unsafe-agent", name: "HCUnsafe" };
+
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: (t) =>
+        t.id === "hc-unsafe"
+          ? { info: { id: "hc-unsafe-agent", name: "HCUnsafe" }, agent: unsafeAgent }
+          : { info: { id: "hc-safe-agent", name: "HCSafe" }, agent: safeAgent },
+    });
+
+    // 1. Conversation mismatch -> 409 conversation
+    let err: unknown = null;
+    try {
+      await service.sendMessage("hc-safe", "hello", { conversation: "conv-stale.jsonl" });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("conversation");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 2. Modal covering prompt -> 409 no_input
+    err = null;
+    try {
+      await service.sendMessage("hc-safe", "hello");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("no_input");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 3. Existing draft -> 409 draft
+    muxer.screens["hc-safe"] = "DRAFT: keep me";
+    err = null;
+    try {
+      await service.sendMessage("hc-safe", "hello");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("draft");
+    expect((err as ChatServiceError).draft).toBe("keep me");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 4. Unsafe shell prefix -> 409 command
+    err = null;
+    try {
+      await service.sendMessage("hc-unsafe", "!rm -rf /");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("command");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 5. Safe shell escaping -> single-phase send with escaped text and submit: true
+    muxer.screens["hc-safe"] = "EMPTY";
+    const ok = await service.sendMessage("hc-safe", "!ls -la", {
+      conversation: "conv-active.jsonl",
+    });
+    expect(ok).toEqual({ ok: true });
+    expect(muxer.inputs).toEqual([{ id: "hc-safe", req: { text: " !ls -la", submit: true } }]);
+  });
+
+  it("preserves two-phase paste verification and Enter submit on tmux and rex muxers", async () => {
+    const agy = agentOf("agy");
+    expect(agy).toBeDefined();
+
+    const rule = "─".repeat(48);
+    const makeAgyScreen = (headerLines: string[], promptLine: string) =>
+      [...headerLines, rule, promptLine, rule, "? for shortcuts      Gemini 2.5 Pro"].join("\n");
+
+    const beforeScreen = makeAgyScreen(["Ready"], ">");
+    const afterMatched = makeAgyScreen(["Ready"], "> verify two-phase");
+    const afterEmpty = makeAgyScreen(["Ready"], ">");
+
+    for (const muxerName of ["tmux", "rex"]) {
+      const tab = makeTab(`agy-${muxerName}`, {
+        app: "agy",
+        status: { state: "idle" },
+        foreground: { pid: 2003, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+      });
+
+      // 1. Matching paste -> two-phase: paste without submit, then send Enter
+      const okMuxer = new ScriptedMuxer([tab], { [tab.id]: beforeScreen }, muxerName);
+      okMuxer.onSendInput = (id, req, m) => {
+        if (req.text) m.screens[id] = afterMatched;
+      };
+      const okService = new ChatService(okMuxer, {
+        sleep: async () => {},
+        resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: agy! }),
+      });
+
+      const okRes = await okService.sendMessage(tab.id, "verify two-phase");
+      expect(okRes).toEqual({ ok: true });
+      expect(okMuxer.inputs).toEqual([
+        { id: tab.id, req: { text: "verify two-phase" } },
+        { id: tab.id, req: { keys: ["Enter"] } },
+      ]);
+
+      // 2. Empty/mismatched afterScreen (after screen changed) -> 409 and Enter withheld
+      const failMuxer = new ScriptedMuxer([tab], { [tab.id]: beforeScreen }, muxerName);
+      failMuxer.onSendInput = (id, req, m) => {
+        if (req.text) m.screens[id] = makeAgyScreen(["Changed line"], ">");
+      };
+      const failService = new ChatService(failMuxer, {
+        sleep: async () => {},
+        resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: agy! }),
+      });
+
+      let err: unknown = null;
+      try {
+        await failService.sendMessage(tab.id, "verify two-phase");
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(ChatServiceError);
+      expect((err as ChatServiceError).status).toBe(409);
+      expect((err as ChatServiceError).noEnter).toBe(true);
+      expect(failMuxer.inputs).toEqual([{ id: tab.id, req: { text: "verify two-phase" } }]);
+
+      // Keep afterEmpty referenced cleanly: unchanged prompt still withholds when pasted() returns false
+      expect(agy!.typed!(afterEmpty)).toBe("");
+    }
   });
 
   it("handles slash command completion safety (hasRow, takes, writesDown, opensList: anywhere) and @skill picks", async () => {
