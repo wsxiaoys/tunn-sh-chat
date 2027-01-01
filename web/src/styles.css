@@ -8,12 +8,14 @@
   --chrome: #f3f5f8;
   --panel: #f3f5f8;
   --input: #ffffff;
+  --raised: #ffffff;
   --row-hover: rgba(15, 19, 24, 0.05);
   --hover: rgba(15, 19, 24, 0.08);
 
   --line: #d8dee7;
   --line-strong: #bcc5d3;
   --hair: rgba(15, 19, 24, 0.10);
+  --hair-strong: rgba(15, 19, 24, 0.16);
 
   --strong: #0f1318;
   --text: #1d2229;
@@ -55,12 +57,14 @@
   --chrome: #111316;
   --panel: #1b1e24;
   --input: #181b20;
+  --raised: #22262e;
   --row-hover: #1e2128;
   --hover: #2b303a;
 
   --line: #2d323d;
   --line-strong: #404756;
   --hair: rgba(244, 247, 251, 0.10);
+  --hair-strong: rgba(244, 247, 251, 0.16);
 
   --strong: #f4f7fb;
   --text: #e3e7ee;
@@ -150,6 +154,7 @@ button, textarea {
 .timeline,
 .sidebar-list,
 .tasks-list,
+.plan-list,
 .code-block pre,
 .tool-output,
 .diff-view {
@@ -160,6 +165,7 @@ button, textarea {
 .timeline:hover,
 .sidebar-list:hover,
 .tasks-list:hover,
+.plan-list:hover,
 .code-block pre:hover,
 .tool-output:hover,
 .diff-view:hover {
@@ -169,6 +175,7 @@ button, textarea {
 .timeline::-webkit-scrollbar,
 .sidebar-list::-webkit-scrollbar,
 .tasks-list::-webkit-scrollbar,
+.plan-list::-webkit-scrollbar,
 .code-block pre::-webkit-scrollbar,
 .tool-output::-webkit-scrollbar,
 .diff-view::-webkit-scrollbar {
@@ -179,6 +186,7 @@ button, textarea {
 .timeline::-webkit-scrollbar-track,
 .sidebar-list::-webkit-scrollbar-track,
 .tasks-list::-webkit-scrollbar-track,
+.plan-list::-webkit-scrollbar-track,
 .code-block pre::-webkit-scrollbar-track,
 .tool-output::-webkit-scrollbar-track,
 .diff-view::-webkit-scrollbar-track {
@@ -188,6 +196,7 @@ button, textarea {
 .timeline::-webkit-scrollbar-thumb,
 .sidebar-list::-webkit-scrollbar-thumb,
 .tasks-list::-webkit-scrollbar-thumb,
+.plan-list::-webkit-scrollbar-thumb,
 .code-block pre::-webkit-scrollbar-thumb,
 .tool-output::-webkit-scrollbar-thumb,
 .diff-view::-webkit-scrollbar-thumb {
@@ -198,6 +207,7 @@ button, textarea {
 .timeline:hover::-webkit-scrollbar-thumb,
 .sidebar-list:hover::-webkit-scrollbar-thumb,
 .tasks-list:hover::-webkit-scrollbar-thumb,
+.plan-list:hover::-webkit-scrollbar-thumb,
 .code-block pre:hover::-webkit-scrollbar-thumb,
 .tool-output:hover::-webkit-scrollbar-thumb,
 .diff-view:hover::-webkit-scrollbar-thumb {
@@ -207,7 +217,7 @@ button, textarea {
 /* Shell Layout */
 .shell {
   display: flex;
-  height: 100dvh;
+  height: var(--app-height, 100dvh);
   width: 100%;
   overflow: hidden;
   background: var(--bg);
@@ -526,6 +536,33 @@ button, textarea {
   gap: 14px;
 }
 
+.show-earlier-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.show-earlier-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.show-earlier-btn:hover {
+  background: var(--row-hover);
+  color: var(--strong);
+  border-color: var(--line-strong);
+}
+
 .jump-btn {
   position: absolute;
   bottom: 14px;
@@ -533,22 +570,40 @@ button, textarea {
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 13px;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--strong);
+  border: 1px solid var(--hair-strong);
+  background: var(--raised);
+  color: var(--text);
   font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-float);
   cursor: pointer;
-  transition: background 110ms ease, border-color 110ms ease;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.jump-btn.has-new {
+  width: auto;
+  padding: 0 13px;
+  gap: 6px;
+  color: var(--strong);
 }
 
 .jump-btn:hover {
   background: var(--hover);
   border-color: var(--line-strong);
+}
+
+.jump-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--behind);
+  flex-shrink: 0;
+  animation: pulse 1.6s ease-in-out infinite;
 }
 
 /* Neutral User Messages & Clamping */
@@ -618,9 +673,149 @@ button, textarea {
   color: var(--dim);
 }
 
+.msg-user-pending-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: 82%;
+}
+
+.msg-user-pending-wrap .msg-user {
+  max-width: 100%;
+}
+
+.msg-user.pending-sending {
+  opacity: 0.78;
+}
+
+.msg-user.pending-queued {
+  opacity: 0.94;
+  transition: opacity 200ms ease;
+}
+
+.msg-user.pending-failed {
+  border-color: color-mix(in srgb, var(--blocked) 34%, var(--bubble-line));
+}
+
+.pending-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 0 4px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--faint);
+}
+
+.pending-status.sent {
+  opacity: 0.8;
+}
+
+.pending-error-text {
+  color: var(--blocked);
+}
+
+.pending-action-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.pending-action-btn:hover {
+  background: var(--row-hover);
+  color: var(--strong);
+}
+
+.pending-action-btn.muted {
+  color: var(--dim);
+}
+
+.working-row {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 0;
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.working-row-label {
+  font-weight: 450;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.working-row-elapsed {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
 .msg-assistant {
+  position: relative;
   color: var(--text);
   word-break: break-word;
+}
+
+.msg-assistant-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -2px;
+  margin-bottom: -4px;
+  min-height: 22px;
+}
+
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: opacity 120ms ease, background 110ms ease, color 110ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .msg-copy-btn {
+    opacity: 0;
+  }
+
+  .msg-assistant:hover .msg-copy-btn,
+  .msg-assistant:focus-within .msg-copy-btn,
+  .msg-copy-btn.copied {
+    opacity: 1;
+  }
+}
+
+.msg-copy-btn:hover {
+  background: var(--row-hover);
+  color: var(--strong);
+}
+
+.msg-copy-btn.copied {
+  color: var(--done);
 }
 
 /* Ovis-style Grouped Thought + Work Folding */
@@ -1246,13 +1441,145 @@ button, textarea {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
+  gap: 5px 6px;
+  font-size: 12px;
   color: var(--faint);
 }
 
+.files-row-icon {
+  color: var(--faint);
+  opacity: 0.85;
+}
+
+.files-row-label {
+  font-weight: 500;
+  color: var(--dim);
+}
+
 .files-row.compact {
-  padding: 2px 8px;
+  padding: 2px 0;
+}
+
+/* Collapsible Plan Checklist Strip */
+.plan-dock {
+  padding: 0 24px 8px;
+  flex-shrink: 0;
+  background: var(--bg);
+}
+
+.shell.embed .plan-dock {
+  padding: 0 10px 6px;
+}
+
+.plan-strip {
+  max-width: 780px;
+  margin: 0 auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+
+.plan-strip-toggle {
+  width: 100%;
+  min-height: 35px;
+  padding: 6px 12px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--dim);
+  transition: background 110ms ease;
+}
+
+.plan-strip-toggle:hover {
+  background: var(--row-hover);
+}
+
+.plan-strip-icon {
+  color: var(--dim);
+}
+
+.plan-strip-label {
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-strip-preview {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plan-strip-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.plan-list {
+  border-top: 1px solid var(--hair);
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 6px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.plan-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 12.5px;
+  line-height: 1.42;
+}
+
+.plan-step-icon {
+  width: 16px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.plan-step-icon.done {
+  color: var(--done);
+  opacity: 0.85;
+}
+
+.plan-step-icon.active {
+  color: var(--working);
+}
+
+.plan-step-icon.pending {
+  color: var(--faint);
+  opacity: 0.7;
+}
+
+.plan-step-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+}
+
+.plan-step.active .plan-step-title {
+  color: var(--strong);
+  font-weight: 500;
 }
 
 /* Calm Neutral Background Tasks Strip */
@@ -1561,15 +1888,15 @@ button, textarea {
   background: var(--code-word);
 }
 
-/* Pending Question / Approval Bar */
+/* Editorial Pending Question / Approval Bar */
 .question-dock {
-  padding: 6px 24px 8px;
+  padding: 0 24px 8px;
   background: var(--bg);
   flex-shrink: 0;
 }
 
 .shell.embed .question-dock {
-  padding: 6px 10px 6px;
+  padding: 0 10px 6px;
 }
 
 .question-card {
@@ -1578,38 +1905,57 @@ button, textarea {
   padding: 12px 14px;
   border-radius: var(--radius-md);
   background: var(--panel);
-  border: 1px solid color-mix(in srgb, var(--working) 34%, var(--line));
+  border: 1px solid var(--hair-strong);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .question-head {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 12px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.question-topic {
   font-weight: 600;
-  color: var(--working);
+  color: var(--strong);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.question-place {
+  color: var(--dim);
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .question-text {
   font-size: 13.5px;
-  font-weight: 500;
-  color: var(--strong);
+  font-weight: 450;
+  line-height: 1.5;
+  color: var(--text);
 }
 
 .question-cmd {
+  margin: 0;
   font-family: var(--font-mono);
   font-size: 12.5px;
-  padding: 8px 10px;
+  line-height: 1.5;
+  padding: 9px 11px;
   border-radius: 7px;
   background: var(--code);
   border: none;
   color: var(--text);
   overflow-x: auto;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .question-actions {
@@ -1619,19 +1965,19 @@ button, textarea {
 }
 
 .opt-btn {
-  padding: 6px 13px;
+  padding: 7px 14px;
   border-radius: 8px;
   border: 1px solid var(--line);
-  background: var(--input);
+  background: var(--raised);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 110ms ease, border-color 110ms ease;
+  transition: background 110ms ease, border-color 110ms ease, opacity 110ms ease;
 }
 
 .opt-btn:hover:not(:disabled) {
-  background: var(--row-hover);
+  background: var(--hover);
   border-color: var(--line-strong);
 }
 
@@ -1865,13 +2211,18 @@ button, textarea {
   }
 
   .question-dock,
+  .plan-dock,
   .tasks-dock {
     padding-left: 10px;
     padding-right: 10px;
   }
 
-  .msg-user {
+  .msg-user,
+  .msg-user-pending-wrap {
     max-width: 90%;
+  }
+
+  .msg-user {
     font-size: 15px;
   }
 
@@ -1891,10 +2242,23 @@ button, textarea {
   .work-group-toggle,
   .tool-head,
   .note-task-head,
+  .plan-strip-toggle,
   .tasks-strip-toggle,
   .task-item,
   .opt-btn,
-  .pane-item {
+  .pane-item,
+  .show-earlier-btn {
     min-height: 40px;
+  }
+
+  .msg-assistant-actions {
+    margin-top: -4px;
+    margin-bottom: -6px;
+  }
+
+  .msg-copy-btn {
+    opacity: 0.68;
+    width: 36px;
+    height: 36px;
   }
 }

@@ -107,7 +107,13 @@ export function SubagentView({
             <p>{error}</p>
           </div>
         ) : data && data.entries.length > 0 ? (
-          <TimelineList entries={data.entries} status={effectiveStatus} />
+          <TimelineList
+            entries={data.entries}
+            status={effectiveStatus}
+            paneId={`${paneId}:${task.id}`}
+            cwd={data.pane.cwd}
+            scrollContainerRef={scrollRef}
+          />
         ) : (
           <div className="empty-state">
             <h2>No messages yet</h2>

@@ -234,6 +234,27 @@ export function MenuIcon(props: IconProps) {
   );
 }
 
+export function ChecklistIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.75 4.75 4 6l2-2.25" />
+      <path d="M8 4.75h5.25" />
+      <path d="M2.75 8.5 4 9.75l2-2.25" />
+      <path d="M8 8.5h5.25" />
+      <path d="M3.25 12.25h2" />
+      <path d="M8 12.25h5.25" />
+    </Svg>
+  );
+}
+
+export function CircleIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="4.75" />
+    </Svg>
+  );
+}
+
 export function AlertIcon(props: IconProps) {
   return (
     <Svg {...props}>

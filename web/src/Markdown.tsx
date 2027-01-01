@@ -162,7 +162,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
   });
 }
 
-export function Markdown({ text }: { text: string }) {
+export const Markdown = React.memo(function Markdown({ text }: { text: string }) {
   const tokens = useMemo(() => marked.lexer(text, { gfm: true, breaks: false }), [text]);
   return <div className="md">{renderBlocks(tokens, "md")}</div>;
-}
+});

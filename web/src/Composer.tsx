@@ -38,6 +38,17 @@ export function Composer({
     ta.style.height = `${Math.min(ta.scrollHeight, 192)}px`;
   }, [draft, paneId]);
 
+  // Desktop-only auto-focus on pane switch (never pop soft keyboard on touch/mobile)
+  useEffect(() => {
+    if (!paneId) return;
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(pointer: fine) and (min-width: 769px)").matches
+    ) {
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [paneId]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
     const isIme =
@@ -77,7 +88,7 @@ export function Composer({
           ref={textareaRef}
           rows={1}
           value={draft}
-          disabled={!paneId || sending}
+          disabled={!paneId}
           placeholder={
             paneId
               ? isWorking

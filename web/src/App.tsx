@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  ChatEntry,
   ChatResponse,
   ChatTask,
   PanesResponse,
   PaneSummary,
-  PendingQuestion,
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
 import { ArrowDownIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
+import {
+  createPendingMessage,
+  dismissPendingMessage,
+  getPendingForPane,
+  markPendingFailed,
+  markPendingQueued,
+  markPendingRetrying,
+  type PendingMessage,
+  reconcilePendingMessages,
+} from "./pending-messages.ts";
+import { PlanStrip } from "./PlanStrip.tsx";
+import { QuestionBar } from "./QuestionBar.tsx";
 import { SubagentView } from "./SubagentView.tsx";
 import { TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
@@ -75,46 +87,16 @@ function writeStoredDraft(paneId: string, value: string, memory: Map<string, str
   }
 }
 
-function QuestionBar({
-  question,
-  busy,
-  onSelect,
-}: {
-  question: PendingQuestion;
-  busy: boolean;
-  onSelect: (optionId: string) => void;
-}) {
-  return (
-    <div className="question-dock">
-      <div className="question-card" role="region" aria-label="Pending approval">
-        <div className="question-head">
-          <span className="dot dot-working" />
-          <span>{question.topic || "Approval required"}</span>
-          {question.place && <span>({question.place})</span>}
-        </div>
-        {question.text && <div className="question-text">{question.text}</div>}
-        {(question.command || question.about) && (
-          <div className="question-cmd">{question.command || question.about}</div>
-        )}
-        {question.options.length > 0 && (
-          <div className="question-actions">
-            {question.options.map((opt, idx) => (
-              <button
-                key={opt.id}
-                type="button"
-                disabled={busy}
-                className={`opt-btn${idx === 0 ? " primary" : ""}`}
-                title={opt.detail ?? undefined}
-                onClick={() => onSelect(opt.id)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+function entriesSignature(entries: readonly ChatEntry[]): string {
+  const last = entries.at(-1);
+  if (!last) return "0";
+  const tailLen =
+    last.type === "text" || last.type === "thinking" || last.type === "user" || last.type === "note"
+      ? last.text.length
+      : last.type === "tool"
+        ? `${last.ok}:${last.tool_detail?.output?.length ?? 0}`
+        : last.changed.length;
+  return `${entries.length}:${last.id}:${tailLen}`;
 }
 
 export function App() {
@@ -131,13 +113,39 @@ export function App() {
     route.paneId ? readStoredDraft(route.paneId, draftsRef.current) : "",
   );
   const [activeHelper, setActiveHelper] = useState<ChatTask | null>(null);
-  const [sending, setSending] = useState(false);
+  const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
+  const lastSigRef = useRef<{ paneId: string | null; sig: string }>({
+    paneId: null,
+    sig: "",
+  });
   const [showJump, setShowJump] = useState(false);
+  const [hasNewOutput, setHasNewOutput] = useState(false);
+
+  // Track visualViewport height for mobile/WebView soft-keyboard ergonomics
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    const syncHeight = () => {
+      const h = Math.round(vv.height);
+      if (h > 0) {
+        root.style.setProperty("--app-height", `${h}px`);
+      }
+    };
+    syncHeight();
+    vv.addEventListener("resize", syncHeight);
+    vv.addEventListener("scroll", syncHeight);
+    return () => {
+      vv.removeEventListener("resize", syncHeight);
+      vv.removeEventListener("scroll", syncHeight);
+      root.style.removeProperty("--app-height");
+    };
+  }, []);
 
   // Apply theme to document
   useEffect(() => {
@@ -158,10 +166,12 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  // Restore draft & reset subagent view when switching panes
+  // Restore draft & reset subagent/jump state when switching panes
   useEffect(() => {
     setActiveHelper(null);
-    setSendError(null);
+    setActionError(null);
+    setHasNewOutput(false);
+    lastSigRef.current = { paneId: route.paneId, sig: "" };
     if (route.paneId) {
       setDraft(readStoredDraft(route.paneId, draftsRef.current));
     } else {
@@ -186,7 +196,7 @@ export function App() {
     }
     setRoute(parseRoute());
     setDrawerOpen(false);
-    setSendError(null);
+    setActionError(null);
   }, []);
 
   // Poll pane list (only outside embed mode)
@@ -228,20 +238,32 @@ export function App() {
       return;
     }
 
+    const currentPaneId = route.paneId;
     let closed = false;
     setChatError(null);
     stickRef.current = true;
     setShowJump(false);
+    setHasNewOutput(false);
 
-    const sseUrl = `/api/panes/${encodeURIComponent(route.paneId)}/events`;
+    const sseUrl = `/api/panes/${encodeURIComponent(currentPaneId)}/events`;
     const es = new EventSource(sseUrl);
 
     es.addEventListener("chat", (evt) => {
       if (closed) return;
       try {
         const data = JSON.parse((evt as MessageEvent).data) as ChatResponse;
+        const nextSig = entriesSignature(data.entries);
+        const prev = lastSigRef.current;
+        if (prev.paneId === currentPaneId && prev.sig !== "" && prev.sig !== nextSig && !stickRef.current) {
+          setHasNewOutput(true);
+        }
+        lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
+
         setChat(data);
         setChatError(null);
+        setPendingMessages((prevPending) =>
+          reconcilePendingMessages(prevPending, currentPaneId, data.entries),
+        );
       } catch {
         // ignore malformed event
       }
@@ -266,6 +288,11 @@ export function App() {
     };
   }, [route.paneId]);
 
+  const activePending = useMemo(
+    () => getPendingForPane(pendingMessages, route.paneId),
+    [pendingMessages, route.paneId],
+  );
+
   // Auto-stick scroll to bottom when near bottom
   useEffect(() => {
     if (activeHelper) return;
@@ -274,7 +301,13 @@ export function App() {
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeHelper, chat?.updated_at, chat?.entries.length, chat?.question?.text]);
+  }, [
+    activeHelper,
+    chat?.updated_at,
+    chat?.entries.length,
+    chat?.question?.text,
+    activePending.length,
+  ]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
@@ -283,6 +316,9 @@ export function App() {
     const near = distance < 80;
     stickRef.current = near;
     setShowJump(!near);
+    if (near) {
+      setHasNewOutput(false);
+    }
   };
 
   const jumpToBottom = () => {
@@ -290,40 +326,78 @@ export function App() {
     if (!el) return;
     stickRef.current = true;
     setShowJump(false);
+    setHasNewOutput(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
-  const handleSend = async () => {
-    if (!route.paneId || sending) return;
+  const transmitPending = useCallback(
+    async (paneId: string, pendingId: string, text: string) => {
+      try {
+        const res = await fetch(`/api/panes/${encodeURIComponent(paneId)}/send`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setPendingMessages((prev) =>
+            markPendingFailed(prev, pendingId, err.error ?? `Failed to send (${res.status})`),
+          );
+          return;
+        }
+        setPendingMessages((prev) => markPendingQueued(prev, pendingId));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Failed to send";
+        setPendingMessages((prev) => markPendingFailed(prev, pendingId, message));
+      }
+    },
+    [],
+  );
+
+  const handleSend = () => {
+    if (!route.paneId) return;
     const text = draft.trim();
     if (!text) return;
 
-    setSending(true);
-    setSendError(null);
-    try {
-      const res = await fetch(`/api/panes/${encodeURIComponent(route.paneId)}/send`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setSendError(err.error ?? `Failed to send (${res.status})`);
-      } else {
-        setDraft("");
-        writeStoredDraft(route.paneId, "", draftsRef.current);
-      }
-    } catch (error) {
-      setSendError(error instanceof Error ? error.message : "Failed to send");
-    } finally {
-      setSending(false);
-    }
+    const paneId = route.paneId;
+    const entries = chat?.pane.id === paneId ? chat.entries : [];
+    const pending = createPendingMessage(paneId, text, entries);
+
+    setDraft("");
+    writeStoredDraft(paneId, "", draftsRef.current);
+    setActionError(null);
+    setPendingMessages((prev) => [...prev, pending]);
+
+    stickRef.current = true;
+    setShowJump(false);
+    setHasNewOutput(false);
+    requestAnimationFrame(() => {
+      const el = timelineRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+
+    void transmitPending(paneId, pending.id, text);
   };
+
+  const handleRetryPending = useCallback(
+    (pendingId: string) => {
+      const target = pendingMessages.find((m) => m.id === pendingId);
+      if (!target) return;
+      const entries = chat?.pane.id === target.paneId ? chat.entries : [];
+      setPendingMessages((prev) => markPendingRetrying(prev, pendingId, entries));
+      void transmitPending(target.paneId, target.id, target.text);
+    },
+    [chat, pendingMessages, transmitPending],
+  );
+
+  const handleDismissPending = useCallback((pendingId: string) => {
+    setPendingMessages((prev) => dismissPendingMessage(prev, pendingId));
+  }, []);
 
   const handleAction = async (payload: { option_id?: string; interrupt?: boolean }) => {
     if (!route.paneId || actionBusy) return;
     setActionBusy(true);
-    setSendError(null);
+    setActionError(null);
     try {
       const res = await fetch(`/api/panes/${encodeURIComponent(route.paneId)}/action`, {
         method: "POST",
@@ -332,10 +406,10 @@ export function App() {
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setSendError(err.error ?? `Action failed (${res.status})`);
+        setActionError(err.error ?? `Action failed (${res.status})`);
       }
     } catch (error) {
-      setSendError(error instanceof Error ? error.message : "Action failed");
+      setActionError(error instanceof Error ? error.message : "Action failed");
     } finally {
       setActionBusy(false);
     }
@@ -343,7 +417,10 @@ export function App() {
 
   // Group panes by sanitized workspace label
   const groupedPanes = useMemo(() => {
-    const groups = new Map<string, Array<{ pane: PaneSummary; display: ReturnType<typeof formatPaneDisplay> }>>();
+    const groups = new Map<
+      string,
+      Array<{ pane: PaneSummary; display: ReturnType<typeof formatPaneDisplay> }>
+    >();
     for (const pane of panesState?.panes ?? []) {
       const display = formatPaneDisplay(pane);
       const list = groups.get(display.workspaceLabel) ?? [];
@@ -364,6 +441,9 @@ export function App() {
   const currentHelperTask = activeHelper
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
     : null;
+
+  const hasTimelineContent =
+    (chat !== null && chat.entries.length > 0) || activePending.length > 0;
 
   const renderEmptyState = () => {
     if (chatError) {
@@ -542,22 +622,44 @@ export function App() {
           <>
             <div className="timeline-wrap">
               <div className="timeline" ref={timelineRef} onScroll={handleScroll}>
-                {chat && chat.entries.length > 0 ? (
+                {hasTimelineContent ? (
                   <TimelineList
-                    entries={chat.entries}
+                    entries={chat?.entries ?? []}
                     status={activePane?.status ?? "idle"}
+                    statusMsg={activePane?.status_msg}
+                    paneId={route.paneId}
+                    cwd={activePane?.cwd}
+                    scrollContainerRef={timelineRef}
+                    pendingMessages={activePending}
+                    onRetryPending={handleRetryPending}
+                    onDismissPending={handleDismissPending}
                   />
                 ) : (
                   renderEmptyState()
                 )}
               </div>
               {showJump && (
-                <button type="button" className="jump-btn" onClick={jumpToBottom}>
-                  <ArrowDownIcon size={13} />
-                  <span>Jump to latest</span>
+                <button
+                  type="button"
+                  className={`jump-btn${hasNewOutput ? " has-new" : ""}`}
+                  aria-label={hasNewOutput ? "Jump to new output" : "Jump to latest"}
+                  onClick={jumpToBottom}
+                >
+                  {hasNewOutput && <span className="jump-pulse-dot" aria-hidden="true" />}
+                  <ArrowDownIcon size={14} />
+                  {hasNewOutput && <span>New output</span>}
                 </button>
               )}
             </div>
+
+            {chat?.plan && chat.plan.steps.length > 0 && <PlanStrip plan={chat.plan} />}
+
+            {chat?.tasks && chat.tasks.length > 0 && (
+              <TasksStrip
+                tasks={chat.tasks}
+                onInspectHelper={(task) => setActiveHelper(task)}
+              />
+            )}
 
             {chat?.question && (
               <QuestionBar
@@ -567,24 +669,17 @@ export function App() {
               />
             )}
 
-            {chat?.tasks && chat.tasks.length > 0 && (
-              <TasksStrip
-                tasks={chat.tasks}
-                onInspectHelper={(task) => setActiveHelper(task)}
-              />
-            )}
-
             <Composer
               paneId={route.paneId}
               draft={draft}
               status={activePane?.status ?? null}
               runs={chat?.runs}
-              sending={sending}
+              sending={false}
               actionBusy={actionBusy}
-              sendError={sendError}
+              sendError={actionError}
               embed={route.embed}
               onChangeDraft={handleDraftChange}
-              onSend={() => void handleSend()}
+              onSend={handleSend}
               onInterrupt={() => void handleAction({ interrupt: true })}
             />
           </>
