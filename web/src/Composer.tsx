@@ -14,6 +14,7 @@ import {
   PaperclipIcon,
   SpinnerIcon,
   StopIcon,
+  UploadIcon,
   XIcon,
 } from "./Icons.tsx";
 import { formatEffortLabel } from "./model-picker.ts";
@@ -92,6 +93,8 @@ export function Composer({
   sending,
   actionBusy,
   sendError,
+  embed = false,
+  tabCount = null,
   onChangeDraft,
   onSend,
   onInterrupt,
@@ -113,6 +116,7 @@ export function Composer({
   actionBusy: boolean;
   sendError: string | null;
   embed?: boolean;
+  tabCount?: number | null;
   onChangeDraft: (next: string) => void;
   onSend: (text?: string) => void;
   onInterrupt: () => void;
@@ -645,6 +649,18 @@ export function Composer({
 
           <div className="composer-bar">
             <div className="composer-meta-inline">
+              {embed && tabCount !== null && (
+                <a
+                  className="composer-tabs-btn"
+                  href="/__tunn_tabs"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={tabCount === 1 ? "Open tabs (1 tab)" : `Open tabs (${tabCount} tabs)`}
+                  title="Switch tab"
+                >
+                  {tabCount}
+                </a>
+              )}
               {hasModels ? (
                 <>
                   <button
@@ -720,7 +736,7 @@ export function Composer({
                 title="Attach image or file"
                 onClick={() => fileInputRef.current?.click()}
               >
-                <PaperclipIcon size={15} />
+                <UploadIcon size={16} />
               </button>
 
               {isWorking && hasPayload && (
