@@ -6,11 +6,16 @@
     <title>tunn-chat</title>
     <script>
       (function () {
-        var params = new URLSearchParams(window.location.search);
-        var explicit = params.get("theme");
+        var hash = window.location.hash || "";
+        var hq = hash.indexOf("?");
+        var hashTheme = hq >= 0 ? new URLSearchParams(hash.slice(hq + 1)).get("theme") : null;
+        var searchTheme = new URLSearchParams(window.location.search).get("theme");
+        var explicit = hashTheme === "dark" || hashTheme === "light"
+          ? hashTheme
+          : (searchTheme === "dark" || searchTheme === "light" ? searchTheme : null);
         var saved = null;
         try { saved = localStorage.getItem("tunn-chat-theme"); } catch (e) {}
-        var theme = explicit === "dark" || explicit === "light"
+        var theme = explicit
           ? explicit
           : (saved === "dark" || saved === "light"
               ? saved
