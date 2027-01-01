@@ -2754,15 +2754,21 @@ export class ChatService {
       agent?.opensList === "anywhere" &&
       /(?:^|\s)\/([^\s]+)$/.exec(preparedText.trimEnd());
 
-    const needsTwoPhase = Boolean(
-      queueKeySpec ||
-        (typeof agent?.entersAfter === "number" && agent.entersAfter > 0) ||
-        (process.platform === "win32" && agent?.asKeys) ||
-        (slashMatch && (agent?.takes || agent?.opensList || agent?.writesDown)) ||
-        trailingSlashAnywhere ||
-        skillPick ||
-        (agent?.pasted && screen.trim().length > 0),
-    );
+    // herdr-core (hc) terminal.send always pastes text and presses Enter atomically;
+    // there is no paste-without-Enter RPC, so skip two-phase post-paste verification/submit.
+    const muxerAutoSubmitsText = tabsRes.muxer.trim().toLowerCase() === "hc";
+
+    const needsTwoPhase =
+      !muxerAutoSubmitsText &&
+      Boolean(
+        queueKeySpec ||
+          (typeof agent?.entersAfter === "number" && agent.entersAfter > 0) ||
+          (process.platform === "win32" && agent?.asKeys) ||
+          (slashMatch && (agent?.takes || agent?.opensList || agent?.writesDown)) ||
+          trailingSlashAnywhere ||
+          skillPick ||
+          (agent?.pasted && screen.trim().length > 0),
+      );
 
     if (!needsTwoPhase) {
       try {
