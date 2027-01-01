@@ -14,6 +14,14 @@ import type {
 import { Composer } from "./Composer.tsx";
 import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
 import {
+  advanceTouchGesture,
+  blurFocusedComposerInput,
+  createTouchGesture,
+  isTouchDrag,
+  shouldDismissKeyboardOnTimelineTap,
+  type TouchGestureState,
+} from "./keyboard-dismiss.ts";
+import {
   resolveEmptyStateKind,
   useDelayedLoadingPlaceholder,
 } from "./loading-placeholder.ts";
@@ -291,6 +299,9 @@ export function App() {
   activePaneIdRef.current = route.paneId;
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const timelineTouchRef = useRef<TouchGestureState | null>(null);
+  const timelineMouseDownRef = useRef<{ x: number; y: number; at: number } | null>(null);
+  const suppressCompatClickRef = useRef<{ x: number; y: number; expiresAt: number } | null>(null);
   const stickRef = useRef(true);
   const lastSigRef = useRef<{ paneId: string | null; sig: string }>({
     paneId: null,
@@ -372,6 +383,9 @@ export function App() {
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {
     stickRef.current = true;
+    timelineTouchRef.current = null;
+    timelineMouseDownRef.current = null;
+    suppressCompatClickRef.current = null;
     const cached = route.paneId ? chatCache.peek(route.paneId) : undefined;
     lastSigRef.current = {
       paneId: route.paneId,
@@ -801,6 +815,156 @@ export function App() {
     }
   };
 
+  const handleTimelineTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    suppressCompatClickRef.current = null;
+    timelineMouseDownRef.current = null;
+    if (e.touches.length !== 1) {
+      timelineTouchRef.current = {
+        touchId: -1,
+        startX: 0,
+        startY: 0,
+        moved: true,
+        blurred: false,
+        multiTouch: true,
+      };
+      return;
+    }
+    const touch = e.touches[0];
+    if (!touch) return;
+    timelineTouchRef.current = createTouchGesture(
+      touch.identifier,
+      touch.clientX,
+      touch.clientY,
+    );
+  };
+
+  const handleTimelineTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const gesture = timelineTouchRef.current;
+    if (!gesture) return;
+    if (e.touches.length !== 1 || gesture.multiTouch) {
+      timelineTouchRef.current = { ...gesture, multiTouch: true, moved: true };
+      return;
+    }
+    const touch =
+      Array.from(e.touches).find((t) => t.identifier === gesture.touchId) ?? e.touches[0];
+    if (!touch) return;
+    const { gesture: nextGesture, shouldBlurForScroll } = advanceTouchGesture(
+      gesture,
+      touch.clientX,
+      touch.clientY,
+    );
+    timelineTouchRef.current = nextGesture;
+    if (shouldBlurForScroll) {
+      blurFocusedComposerInput(document.activeElement);
+    }
+  };
+
+  const handleTimelineTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const gesture = timelineTouchRef.current;
+    if (!gesture) return;
+    if (e.touches.length > 0) {
+      timelineTouchRef.current = { ...gesture, multiTouch: true, moved: true };
+      return;
+    }
+
+    const endTouch =
+      Array.from(e.changedTouches).find((t) => t.identifier === gesture.touchId) ??
+      e.changedTouches[0];
+    let finalGesture = gesture;
+    if (endTouch && !gesture.multiTouch) {
+      const { gesture: nextGesture, shouldBlurForScroll } = advanceTouchGesture(
+        gesture,
+        endTouch.clientX,
+        endTouch.clientY,
+      );
+      finalGesture = nextGesture;
+      if (shouldBlurForScroll) {
+        blurFocusedComposerInput(document.activeElement);
+      }
+    }
+
+    const didDrag = finalGesture.moved || finalGesture.multiTouch;
+    const selectionText = window.getSelection?.()?.toString() ?? "";
+    const hadSelection = selectionText.trim().length > 0;
+    if (!finalGesture.blurred && !didDrag) {
+      if (
+        shouldDismissKeyboardOnTimelineTap({
+          activeElement: document.activeElement,
+          target: e.target,
+          selectionText,
+          didDrag: false,
+          boundary: timelineRef.current,
+        })
+      ) {
+        blurFocusedComposerInput(document.activeElement);
+      }
+    }
+
+    if (didDrag || hadSelection) {
+      suppressCompatClickRef.current = {
+        x: endTouch ? endTouch.clientX : finalGesture.startX,
+        y: endTouch ? endTouch.clientY : finalGesture.startY,
+        expiresAt: Date.now() + 400,
+      };
+    }
+    timelineTouchRef.current = null;
+  };
+
+  const handleTimelineTouchCancel = () => {
+    const gesture = timelineTouchRef.current;
+    if (gesture) {
+      suppressCompatClickRef.current = {
+        x: gesture.startX,
+        y: gesture.startY,
+        expiresAt: Date.now() + 400,
+      };
+    }
+    timelineTouchRef.current = null;
+  };
+
+  const handleTimelineMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    timelineMouseDownRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      at: Date.now(),
+    };
+  };
+
+  const handleTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const now = Date.now();
+    const suppress = suppressCompatClickRef.current;
+    if (suppress) {
+      suppressCompatClickRef.current = null;
+      if (
+        now <= suppress.expiresAt &&
+        Math.hypot(e.clientX - suppress.x, e.clientY - suppress.y) <= 24
+      ) {
+        timelineMouseDownRef.current = null;
+        return;
+      }
+    }
+
+    const down = timelineMouseDownRef.current;
+    timelineMouseDownRef.current = null;
+    const didMouseDrag =
+      down !== null &&
+      now - down.at < 5_000 &&
+      isTouchDrag(e.clientX - down.x, e.clientY - down.y);
+    const selectionText = window.getSelection?.()?.toString() ?? "";
+
+    if (
+      shouldDismissKeyboardOnTimelineTap({
+        activeElement: document.activeElement,
+        target: e.target,
+        selectionText,
+        didDrag: didMouseDrag,
+        boundary: timelineRef.current,
+      })
+    ) {
+      blurFocusedComposerInput(document.activeElement);
+    }
+  };
+
   const jumpToBottom = () => {
     const el = timelineRef.current;
     if (!el) return;
@@ -1212,6 +1376,12 @@ export function App() {
                 className={`timeline${refreshPill ? " has-refresh-pill" : ""}`}
                 ref={timelineRef}
                 onScroll={handleScroll}
+                onTouchStart={handleTimelineTouchStart}
+                onTouchMove={handleTimelineTouchMove}
+                onTouchEnd={handleTimelineTouchEnd}
+                onTouchCancel={handleTimelineTouchCancel}
+                onMouseDown={handleTimelineMouseDown}
+                onClick={handleTimelineClick}
               >
                 {hasTimelineContent ? (
                   <TimelineList
