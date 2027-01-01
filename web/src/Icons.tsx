@@ -91,6 +91,15 @@ export function SpinnerIcon({ size = 13, className, ...rest }: IconProps) {
   );
 }
 
+export function RefreshIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M13.25 8a5.25 5.25 0 1 1-5.25-5.25c1.47 0 2.88.58 3.93 1.6L13.25 5.75" />
+      <path d="M13.25 2.75v3h-3" />
+    </Svg>
+  );
+}
+
 export function FileIcon(props: IconProps) {
   return (
     <Svg {...props}>

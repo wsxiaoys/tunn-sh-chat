@@ -12,7 +12,7 @@ import type {
   SlashCommand,
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
-import { ArrowDownIcon, MenuIcon, MoonIcon, SpinnerIcon, SunIcon } from "./Icons.tsx";
+import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
 import { applyPaletteOverrides, palettesEqual } from "./palette.ts";
 import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "./pane-cache.ts";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
@@ -28,6 +28,14 @@ import {
 } from "./pending-messages.ts";
 import { PlanStrip } from "./PlanStrip.tsx";
 import { QuestionBar } from "./QuestionBar.tsx";
+import { TimelineFloatBar } from "./RefreshPill.tsx";
+import {
+  getRefreshPillModel,
+  normalizeRefreshFetchError,
+  type SseConnectionState,
+  shouldReloadCommandsOnRefresh,
+  shouldReloadModelsOnRefresh,
+} from "./refresh-pill.ts";
 import {
   buildHashPaneRoute,
   isHashRoute,
@@ -176,7 +184,11 @@ export function App() {
   const [modelsInfo, setModelsInfo] = useState<ModelsResponse>(EMPTY_MODELS);
   const [modelBusyPaneId, setModelBusyPaneId] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
-  const [sseState, setSseState] = useState<"connecting" | "open" | "reconnecting">("connecting");
+  const [sseState, setSseState] = useState<SseConnectionState>("connecting");
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshReq, setRefreshReq] = useState<{ paneId: string; seq: number } | null>(null);
+  const [commandsRefreshSeq, setCommandsRefreshSeq] = useState(0);
+  const [modelsRefreshSeq, setModelsRefreshSeq] = useState(0);
 
   const draftsRef = useRef<Map<string, string>>(new Map());
   const [draft, setDraft] = useState(() =>
@@ -203,6 +215,8 @@ export function App() {
     const nextId = route.paneId;
     setChat(nextId ? (chatCache.peek(nextId) ?? null) : null);
     setChatError(null);
+    setRefreshing(false);
+    setRefreshReq(null);
     setSlashCommands(nextId ? (commandsCache.peek(nextId) ?? EMPTY_COMMANDS) : EMPTY_COMMANDS);
     setModelsInfo(nextId ? (modelsCache.peek(nextId) ?? EMPTY_MODELS) : EMPTY_MODELS);
     setActiveHelper(null);
@@ -441,7 +455,7 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, commandsCache]);
+  }, [route.paneId, commandsCache, commandsRefreshSeq]);
 
   // Lazily fetch available models once per active pane (SWR over bounded per-pane cache)
   useEffect(() => {
@@ -489,7 +503,7 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, modelsCache]);
+  }, [route.paneId, modelsCache, modelsRefreshSeq]);
 
   // Subscribe to SSE for the active pane (SWR over bounded per-pane cache)
   useEffect(() => {
@@ -497,12 +511,18 @@ export function App() {
       setChat(null);
       setChatError(null);
       setSseState("connecting");
+      setRefreshing(false);
       return;
     }
 
     const currentPaneId = route.paneId;
+    const isManualRefresh = refreshReq !== null && refreshReq.paneId === currentPaneId;
     let closed = false;
+    let receivedFreshChat = false;
     let reconnectTimer: number | null = null;
+    let refreshTimeout: number | null = null;
+    const fetchController = new AbortController();
+
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
@@ -510,9 +530,43 @@ export function App() {
       }
     };
 
+    const clearRefreshTimeout = () => {
+      if (refreshTimeout !== null) {
+        window.clearTimeout(refreshTimeout);
+        refreshTimeout = null;
+      }
+    };
+
+    const applyChatSnapshot = (data: ChatResponse) => {
+      if (data.pane?.id && data.pane.id !== currentPaneId) return;
+      receivedFreshChat = true;
+
+      const nextSig = entriesSignature(data.entries);
+      const prev = lastSigRef.current;
+      if (
+        prev.paneId === currentPaneId &&
+        prev.sig !== "" &&
+        prev.sig !== nextSig &&
+        !stickRef.current
+      ) {
+        setHasNewOutput(true);
+      }
+      lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
+
+      chatCache.set(currentPaneId, data);
+      setChat(data);
+      setChatError(null);
+      setRefreshing(false);
+      setPendingMessages((prevPending) =>
+        reconcilePendingMessages(prevPending, currentPaneId, data.entries),
+      );
+    };
+
     const cached = chatCache.get(currentPaneId) ?? null;
     setChat((prev) => (prev === cached ? prev : cached));
-    setChatError(null);
+    if (!isManualRefresh) {
+      setChatError(null);
+    }
     setSseState("connecting");
 
     const sseUrl = `/api/panes/${encodeURIComponent(currentPaneId)}/events`;
@@ -537,26 +591,7 @@ export function App() {
       try {
         const data = JSON.parse((evt as MessageEvent).data) as ChatResponse;
         if (closed || activePaneIdRef.current !== currentPaneId) return;
-        if (data.pane?.id && data.pane.id !== currentPaneId) return;
-
-        const nextSig = entriesSignature(data.entries);
-        const prev = lastSigRef.current;
-        if (
-          prev.paneId === currentPaneId &&
-          prev.sig !== "" &&
-          prev.sig !== nextSig &&
-          !stickRef.current
-        ) {
-          setHasNewOutput(true);
-        }
-        lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
-
-        chatCache.set(currentPaneId, data);
-        setChat(data);
-        setChatError(null);
-        setPendingMessages((prevPending) =>
-          reconcilePendingMessages(prevPending, currentPaneId, data.entries),
-        );
+        applyChatSnapshot(data);
       } catch {
         // ignore malformed event
       }
@@ -576,6 +611,7 @@ export function App() {
               setChat(null);
             }
             setChatError(parsed.error);
+            setRefreshing(false);
             return;
           }
         } catch {
@@ -592,17 +628,117 @@ export function App() {
       }
     });
 
+    if (isManualRefresh) {
+      let timedOut = false;
+      refreshTimeout = window.setTimeout(() => {
+        timedOut = true;
+        refreshTimeout = null;
+        fetchController.abort();
+      }, 10_000);
+
+      void (async () => {
+        try {
+          const res = await fetch(
+            `/api/panes/${encodeURIComponent(currentPaneId)}/chat`,
+            { signal: fetchController.signal, cache: "no-store" },
+          );
+          if (
+            closed ||
+            fetchController.signal.aborted ||
+            activePaneIdRef.current !== currentPaneId
+          ) {
+            return;
+          }
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { error?: string };
+            if (
+              closed ||
+              fetchController.signal.aborted ||
+              activePaneIdRef.current !== currentPaneId
+            ) {
+              return;
+            }
+            if (!receivedFreshChat) {
+              if (res.status === 404) {
+                chatCache.delete(currentPaneId);
+                setChat(null);
+              }
+              setChatError(err.error ?? `Failed to load pane (${res.status})`);
+            }
+            setRefreshing(false);
+            return;
+          }
+          const data = (await res.json()) as ChatResponse;
+          if (
+            closed ||
+            fetchController.signal.aborted ||
+            activePaneIdRef.current !== currentPaneId
+          ) {
+            return;
+          }
+          applyChatSnapshot(data);
+        } catch (error) {
+          if (closed || activePaneIdRef.current !== currentPaneId) return;
+          if (fetchController.signal.aborted && !timedOut) return;
+          if (!receivedFreshChat) {
+            setChatError(timedOut ? "Request timed out" : normalizeRefreshFetchError(error));
+          }
+          setRefreshing(false);
+        } finally {
+          clearRefreshTimeout();
+        }
+      })();
+    }
+
     return () => {
       closed = true;
       clearReconnectTimer();
+      clearRefreshTimeout();
+      fetchController.abort();
       es.close();
     };
-  }, [route.paneId, chatCache]);
+  }, [route.paneId, chatCache, refreshReq]);
+
+  const handleRefresh = useCallback(() => {
+    const currentPaneId = route.paneId;
+    if (!currentPaneId || refreshing) return;
+    setRefreshing(true);
+    setRefreshReq((prev) => ({
+      paneId: currentPaneId,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    if (shouldReloadCommandsOnRefresh(slashCommands, commandsCache.peek(currentPaneId))) {
+      setCommandsRefreshSeq((n) => n + 1);
+    }
+    if (shouldReloadModelsOnRefresh(modelsInfo, modelsCache.peek(currentPaneId), modelError)) {
+      setModelsRefreshSeq((n) => n + 1);
+    }
+  }, [
+    route.paneId,
+    refreshing,
+    slashCommands,
+    commandsCache,
+    modelsInfo,
+    modelsCache,
+    modelError,
+  ]);
 
   const activePending = useMemo(
     () => getPendingForPane(pendingMessages, route.paneId),
     [pendingMessages, route.paneId],
   );
+
+  const refreshPill = useMemo(
+    () =>
+      getRefreshPillModel({
+        paneId: route.paneId,
+        sseState,
+        chatError,
+        refreshing,
+      }),
+    [route.paneId, sseState, chatError, refreshing],
+  );
+  const hasRefreshPill = refreshPill !== null;
 
   // Auto-stick scroll to bottom synchronously before paint when near bottom
   useLayoutEffect(() => {
@@ -612,7 +748,7 @@ export function App() {
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeHelper, route.paneId, chat, activePending.length]);
+  }, [activeHelper, route.paneId, chat, activePending.length, hasRefreshPill]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
@@ -1010,13 +1146,11 @@ export function App() {
         ) : (
           <>
             <div className="timeline-wrap">
-              {sseState === "reconnecting" && (
-                <div className="sse-pill" role="status" aria-live="polite">
-                  <SpinnerIcon size={12} className="sse-pill-spinner" />
-                  <span>Reconnecting…</span>
-                </div>
-              )}
-              <div className="timeline" ref={timelineRef} onScroll={handleScroll}>
+              <div
+                className={`timeline${refreshPill ? " has-refresh-pill" : ""}`}
+                ref={timelineRef}
+                onScroll={handleScroll}
+              >
                 {hasTimelineContent ? (
                   <TimelineList
                     entries={chat?.entries ?? []}
@@ -1034,18 +1168,14 @@ export function App() {
                   renderEmptyState()
                 )}
               </div>
-              {showJump && (
-                <button
-                  type="button"
-                  className={`jump-btn${hasNewOutput ? " has-new" : ""}`}
-                  aria-label={hasNewOutput ? "Jump to new output" : "Jump to latest"}
-                  onClick={jumpToBottom}
-                >
-                  {hasNewOutput && <span className="jump-pulse-dot" aria-hidden="true" />}
-                  <ArrowDownIcon size={14} />
-                  {hasNewOutput && <span>New output</span>}
-                </button>
-              )}
+              <TimelineFloatBar
+                refreshPill={refreshPill}
+                refreshing={refreshing}
+                onRefresh={handleRefresh}
+                showJump={showJump}
+                hasNewOutput={hasNewOutput}
+                onJumpToBottom={jumpToBottom}
+              />
             </div>
 
             {chat?.plan && chat.plan.steps.length > 0 && <PlanStrip plan={chat.plan} />}
