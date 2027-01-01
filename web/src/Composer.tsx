@@ -21,7 +21,7 @@ import { formatEffortLabel } from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { extractSlashQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
-import { formatTokens } from "./work-groups.ts";
+import { formatDuration, formatTokens } from "./work-groups.ts";
 
 interface ComposerAttachment {
   id: string;
@@ -84,6 +84,8 @@ export function Composer({
   draft,
   status,
   runs,
+  worked,
+  workedWhole,
   suggestion = null,
   commands = [],
   models = [],
@@ -106,6 +108,8 @@ export function Composer({
   draft: string;
   status: PaneStatus | null;
   runs?: ChatRuns;
+  worked?: number;
+  workedWhole?: boolean;
   suggestion?: string | null;
   commands?: readonly SlashCommand[];
   models?: readonly ModelChoiceItem[];
@@ -524,6 +528,10 @@ export function Composer({
   }
 
   const metaLead = textParts.join(" · ");
+  const workedText =
+    embed && typeof worked === "number" && worked >= 1_000
+      ? formatDuration(Math.round(worked / 1_000))
+      : null;
 
   return (
     <div className="composer-dock">
@@ -723,6 +731,21 @@ export function Composer({
                     )}
                   </>
                 )
+              )}
+              {workedText && (
+                <>
+                  {(hasModels || metaLead || contextFull) && (
+                    <span className="composer-meta-sep composer-meta-worked" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  <span
+                    className="composer-meta-worked"
+                    title={workedWhole ? `Worked ${workedText} total` : `Worked ${workedText} in recent turns`}
+                  >
+                    {workedText}
+                  </span>
+                </>
               )}
               {runs?.plans && <span className="composer-plan-tag">Plan</span>}
             </div>

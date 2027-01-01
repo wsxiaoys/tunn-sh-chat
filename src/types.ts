@@ -27,6 +27,7 @@ export interface ToolDetail {
   args_preview?: string;
   output?: string;
   truncated?: boolean;
+  goesOn?: true;
 }
 
 export type ChatEntry =
@@ -36,6 +37,7 @@ export type ChatEntry =
       at: number | null;
       text: string;
       files: string[];
+      pictures?: number;
     }
   | {
       type: "text";
@@ -44,6 +46,9 @@ export type ChatEntry =
       text: string;
       update?: boolean;
       ends?: boolean;
+      hands?: true;
+      asks?: true;
+      pictures?: number;
     }
   | {
       type: "thinking";
@@ -57,8 +62,10 @@ export type ChatEntry =
       at: number | null;
       name: string;
       summary: string;
+      says?: true;
       ok: boolean | null;
       detail: boolean;
+      pictures?: number;
       tool_detail?: ToolDetail;
     }
   | {
@@ -79,6 +86,7 @@ export type ChatEntry =
       of?: string;
       title?: string;
       ended?: "failed" | "cancelled";
+      limit?: { opens: number | null };
       tokens?: { before: number; after: number };
     };
 
@@ -107,6 +115,19 @@ export interface ChatPlan {
   steps: ChatPlanStep[];
 }
 
+export type ChatGoalState = "active" | "paused" | "blocked" | "limited" | "done" | "unknown";
+
+export interface ChatGoal {
+  text: string;
+  state: ChatGoalState;
+}
+
+export interface ChatPage {
+  url: string;
+  title: string | null;
+  at: number | null;
+}
+
 export interface PendingQuestionOption {
   id: string;
   label: string;
@@ -130,6 +151,14 @@ export interface ChatRuns {
   effort?: string | null;
   context?: { used: number; window: number } | null;
   plans?: boolean;
+  recap?: string | null;
+}
+
+export interface WritingEvent {
+  conversation: string | null;
+  after: string | null;
+  text: string;
+  compacts?: boolean;
 }
 
 export interface ChatResponse {
@@ -137,10 +166,17 @@ export interface ChatResponse {
   from: "record" | "none";
   reason?: string;
   conversation: string | null;
+  fresh: boolean;
+  before: string | null;
+  after: string | null;
   entries: ChatEntry[];
   runs?: ChatRuns;
   tasks?: ChatTask[];
   plan?: ChatPlan;
+  goal?: ChatGoal;
+  worked?: number;
+  worked_whole?: boolean;
+  pages?: ChatPage[];
   helper?: string;
   task?: ChatTask;
   question: PendingQuestion | null;

@@ -58,6 +58,7 @@ export interface PaneSseControllerOptions {
   url: string;
   onStateChange(state: SseConnectionState): void;
   onChatData(rawData: string): void;
+  onWritingData?(rawData: string): void;
   onServerError(error: StructuredSseError): void;
   isActive?: () => boolean;
   createEventSource?: (url: string) => EventSourceLike;
@@ -222,6 +223,14 @@ export function createPaneSseController(options: PaneSseControllerOptions): Pane
       }
     };
 
+    const onWriting = (evt: SseEventLike) => {
+      if (!isCurrent()) return;
+      markHealthyActivity();
+      if (typeof evt.data === "string") {
+        options.onWritingData?.(evt.data);
+      }
+    };
+
     const onError = (evt: SseEventLike) => {
       if (!isCurrent()) return;
       const structured = parseStructuredSseError(evt);
@@ -237,12 +246,14 @@ export function createPaneSseController(options: PaneSseControllerOptions): Pane
     es.addEventListener("open", onOpen);
     es.addEventListener("ping", onPing);
     es.addEventListener("chat", onChat);
+    es.addEventListener("writing", onWriting);
     es.addEventListener("error", onError);
 
     cleanupCurrentEs = () => {
       es.removeEventListener("open", onOpen);
       es.removeEventListener("ping", onPing);
       es.removeEventListener("chat", onChat);
+      es.removeEventListener("writing", onWriting);
       es.removeEventListener("error", onError);
     };
 

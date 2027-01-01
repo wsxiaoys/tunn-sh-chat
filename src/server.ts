@@ -1,4 +1,6 @@
+import type { Written } from "../vendor/ovis/packages/agents/agent.ts";
 import { type AssetResolver, createAssetResolver } from "./assets.ts";
+import { entriesHaveTextAfter, mergeChatDelta } from "./chat-merge.ts";
 import { ChatService, ChatServiceError, MAX_UPLOAD_BYTES } from "./chat-service.ts";
 import { MuxerClient, type MuxerClientLike } from "./muxer-client.ts";
 import {
@@ -6,7 +8,13 @@ import {
   removeChatStateFileIfOwned,
   writeChatStateFile,
 } from "./state-file.ts";
-import type { ActionRequest, ModelChangeRequest, QuickHealthResponse } from "./types.ts";
+import type {
+  ActionRequest,
+  ChatResponse,
+  ModelChangeRequest,
+  QuickHealthResponse,
+  WritingEvent,
+} from "./types.ts";
 
 export interface ServerOptions {
   host?: string;
@@ -28,12 +36,39 @@ export interface RunningServer {
   stop(): void;
 }
 
+export type WatcherChatService = Pick<ChatService, "getPaneChat"> &
+  Partial<Pick<ChatService, "pollPaneState">>;
+
+const TELLS_FLUSH_MS = 50;
+
 interface PaneWatcher {
   subscribers: Set<(event: string, data: string) => void>;
   timer: ReturnType<typeof setInterval>;
   keepalive: ReturnType<typeof setInterval>;
-  lastFingerprint: string | null;
   polling: boolean;
+  recordPath: string | null;
+  after: string | null;
+  mark: string | null;
+  lastSnapshot: ChatResponse | null;
+  lastMetaFingerprint: string | null;
+  lastFallbackFingerprint: string | null;
+  lastErrorFingerprint: string | null;
+  agentId: string | null;
+  writesRecordPath: string | null;
+  writesFn: ((screen: string) => Written | null) | null;
+  writesWritten: Written | null;
+  writesPart: number | null;
+  writesAnchorAfter: string | null;
+  stopTells: (() => void) | null;
+  tellsRecordPath: string | null;
+  tellsWritten: Written | null;
+  tellsPart: number | null;
+  tellsAnchorAfter: string | null;
+  tellsFlushTimer: ReturnType<typeof setTimeout> | null;
+  lastTellsFlushAt: number;
+  compacts: boolean;
+  lastWriting: WritingEvent | null;
+  lastWritingFingerprint: string | null;
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -54,6 +89,7 @@ function methodNotAllowed(allow: string): Response {
 export const HTML_CACHE_CONTROL = "no-cache, no-store, must-revalidate";
 export const IMMUTABLE_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable";
 export const UNHASHED_ASSET_CACHE_CONTROL = "no-cache";
+export const PICTURE_CACHE_CONTROL = "private, max-age=3600, immutable";
 
 const HASHED_ASSET_RE = /(?:^|\/)[^/]+\.[0-9a-f]{8,}\.(js|css)$/i;
 const INDEX_HTML_RE = /(?:^|\/)index\.html$/i;
@@ -126,6 +162,48 @@ function chatFingerprint(payload: Record<string, unknown>): string {
   return JSON.stringify(stable);
 }
 
+function chatMetaFingerprint(chat: ChatResponse): string {
+  const {
+    updated_at: _updatedAt,
+    entries: _entries,
+    fresh: _fresh,
+    before: _before,
+    ...meta
+  } = chat;
+  return JSON.stringify(meta);
+}
+
+function normalizeForMatch(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function isWrittenAlreadyInTranscript(
+  written: Written,
+  anchorAfter: string | null,
+  snapshot: ChatResponse | null,
+): boolean {
+  const entries = snapshot?.entries ?? [];
+  if (entriesHaveTextAfter(entries, anchorAfter)) {
+    return true;
+  }
+  if (written.over) {
+    const last = entries.at(-1);
+    if (last?.type === "text") {
+      const normLast = normalizeForMatch(last.text);
+      const normWritten = normalizeForMatch(written.text);
+      if (
+        normWritten.length > 0 &&
+        (normLast === normWritten ||
+          normLast.startsWith(normWritten) ||
+          normWritten.startsWith(normLast))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export const SSE_RETRY_MS = 500;
 export const SSE_KEEPALIVE_MS = 15_000;
 
@@ -141,11 +219,37 @@ export interface PaneWatcherHub {
 }
 
 export function createPaneWatcherHub(
-  service: Pick<ChatService, "getPaneChat">,
+  service: WatcherChatService,
   ssePollMs = 1_000,
 ): PaneWatcherHub {
   const encoder = new TextEncoder();
   const watchers = new Map<string, PaneWatcher>();
+
+  function stopTellsFor(watcher: PaneWatcher): void {
+    if (watcher.tellsFlushTimer !== null) {
+      clearTimeout(watcher.tellsFlushTimer);
+      watcher.tellsFlushTimer = null;
+    }
+    if (watcher.stopTells) {
+      const stop = watcher.stopTells;
+      watcher.stopTells = null;
+      try {
+        stop();
+      } catch {
+        // ignore stream teardown error
+      }
+    }
+    watcher.tellsRecordPath = null;
+    watcher.tellsWritten = null;
+    watcher.tellsPart = null;
+    watcher.tellsAnchorAfter = null;
+  }
+
+  function disposeWatcher(watcher: PaneWatcher): void {
+    clearInterval(watcher.timer);
+    clearInterval(watcher.keepalive);
+    stopTellsFor(watcher);
+  }
 
   function removeSubscriber(
     tabId: string,
@@ -154,8 +258,7 @@ export function createPaneWatcherHub(
   ): void {
     watcher.subscribers.delete(send);
     if (watcher.subscribers.size === 0) {
-      clearInterval(watcher.timer);
-      clearInterval(watcher.keepalive);
+      disposeWatcher(watcher);
       if (watchers.get(tabId) === watcher) {
         watchers.delete(tabId);
       }
@@ -172,15 +275,210 @@ export function createPaneWatcherHub(
     }
   }
 
+  function emitWritingIfChanged(tabId: string, watcher: PaneWatcher): void {
+    if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
+
+    const usingTells = watcher.stopTells !== null;
+    const written = usingTells ? watcher.tellsWritten : watcher.writesWritten;
+    const anchorAfter = usingTells ? watcher.tellsAnchorAfter : watcher.writesAnchorAfter;
+
+    let activeText = "";
+    let activeAfter: string | null = null;
+    if (written && written.text.trim().length > 0) {
+      if (!isWrittenAlreadyInTranscript(written, anchorAfter, watcher.lastSnapshot)) {
+        activeText = written.text;
+        activeAfter = anchorAfter;
+      }
+    }
+
+    const nextWriting: WritingEvent = {
+      conversation: watcher.lastSnapshot?.conversation ?? null,
+      after: activeText ? activeAfter : null,
+      text: activeText,
+      ...(watcher.compacts ? { compacts: true } : {}),
+    };
+
+    const hasContent = nextWriting.text.length > 0 || Boolean(nextWriting.compacts);
+    const hadContent =
+      watcher.lastWriting !== null &&
+      (watcher.lastWriting.text.length > 0 || Boolean(watcher.lastWriting.compacts));
+
+    if (!hasContent && !hadContent) {
+      return;
+    }
+
+    const fp = JSON.stringify(nextWriting);
+    if (fp === watcher.lastWritingFingerprint) {
+      return;
+    }
+    watcher.lastWriting = nextWriting;
+    watcher.lastWritingFingerprint = fp;
+    broadcast(tabId, watcher, "writing", fp);
+  }
+
+  function onTellsWritten(tabId: string, watcher: PaneWatcher, written: Written | null): void {
+    if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
+
+    if (written === null) {
+      watcher.tellsWritten = null;
+      watcher.tellsPart = null;
+      watcher.tellsAnchorAfter = null;
+      if (watcher.tellsFlushTimer !== null) {
+        clearTimeout(watcher.tellsFlushTimer);
+        watcher.tellsFlushTimer = null;
+      }
+      watcher.lastTellsFlushAt = Date.now();
+      emitWritingIfChanged(tabId, watcher);
+      return;
+    }
+
+    if (watcher.tellsPart !== written.part) {
+      watcher.tellsPart = written.part;
+      watcher.tellsAnchorAfter = watcher.lastSnapshot?.entries.at(-1)?.id ?? null;
+    }
+    watcher.tellsWritten = written;
+
+    const now = Date.now();
+    if (written.over || now - watcher.lastTellsFlushAt >= TELLS_FLUSH_MS) {
+      if (watcher.tellsFlushTimer !== null) {
+        clearTimeout(watcher.tellsFlushTimer);
+        watcher.tellsFlushTimer = null;
+      }
+      watcher.lastTellsFlushAt = now;
+      emitWritingIfChanged(tabId, watcher);
+      return;
+    }
+
+    if (watcher.tellsFlushTimer === null) {
+      const waitMs = Math.max(10, TELLS_FLUSH_MS - (now - watcher.lastTellsFlushAt));
+      watcher.tellsFlushTimer = setTimeout(() => {
+        watcher.tellsFlushTimer = null;
+        watcher.lastTellsFlushAt = Date.now();
+        emitWritingIfChanged(tabId, watcher);
+      }, waitMs);
+    }
+  }
+
   async function pollPane(tabId: string, watcher: PaneWatcher): Promise<void> {
     if (watcher.polling || watcher.subscribers.size === 0) return;
     watcher.polling = true;
     try {
+      if (service.pollPaneState) {
+        const result = await service.pollPaneState(tabId, {
+          recordPath: watcher.recordPath,
+          after: watcher.after,
+          mark: watcher.mark,
+        });
+        if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
+
+        const isFresh =
+          result.chat.fresh ||
+          watcher.lastSnapshot === null ||
+          watcher.lastSnapshot.conversation !== result.chat.conversation;
+
+        watcher.recordPath = result.recordPath;
+        watcher.mark = result.mark;
+        watcher.after = result.chat.after;
+        watcher.lastSnapshot = mergeChatDelta(watcher.lastSnapshot, result.chat);
+        watcher.lastErrorFingerprint = null;
+
+        const metaFp = chatMetaFingerprint(result.chat);
+        const shouldEmitChat =
+          isFresh || result.chat.entries.length > 0 || metaFp !== watcher.lastMetaFingerprint;
+        if (shouldEmitChat) {
+          watcher.lastMetaFingerprint = metaFp;
+          const payload = isFresh ? watcher.lastSnapshot : result.chat;
+          broadcast(tabId, watcher, "chat", JSON.stringify(payload));
+        }
+
+        // Update compacting & streaming sources
+        watcher.compacts = result.compacts;
+        const nextAgent = result.agent;
+        const nextAgentId = nextAgent?.id ?? null;
+
+        if (nextAgent?.tells && result.recordPath) {
+          if (
+            watcher.tellsRecordPath !== result.recordPath ||
+            watcher.agentId !== nextAgentId ||
+            watcher.stopTells === null
+          ) {
+            stopTellsFor(watcher);
+            watcher.tellsRecordPath = result.recordPath;
+            try {
+              watcher.stopTells = nextAgent.tells(result.recordPath, (written) => {
+                onTellsWritten(tabId, watcher, written);
+              });
+            } catch {
+              watcher.stopTells = null;
+              watcher.tellsRecordPath = null;
+            }
+          }
+          watcher.writesFn = null;
+          watcher.writesRecordPath = null;
+          watcher.writesWritten = null;
+          watcher.writesPart = null;
+          watcher.writesAnchorAfter = null;
+        } else {
+          if (watcher.stopTells !== null) {
+            stopTellsFor(watcher);
+          }
+          if (nextAgent?.writes) {
+            if (
+              watcher.agentId !== nextAgentId ||
+              watcher.writesRecordPath !== result.recordPath ||
+              watcher.writesFn === null
+            ) {
+              try {
+                watcher.writesFn = nextAgent.writes();
+              } catch {
+                watcher.writesFn = null;
+              }
+              watcher.writesRecordPath = result.recordPath;
+              watcher.writesWritten = null;
+              watcher.writesPart = null;
+              watcher.writesAnchorAfter = null;
+            }
+            let written: Written | null = null;
+            if (watcher.writesFn && result.screen) {
+              try {
+                written = watcher.writesFn(result.screen);
+              } catch {
+                written = null;
+              }
+            }
+            if (written === null) {
+              watcher.writesWritten = null;
+              watcher.writesPart = null;
+              watcher.writesAnchorAfter = null;
+            } else {
+              if (watcher.writesPart !== written.part) {
+                watcher.writesPart = written.part;
+                watcher.writesAnchorAfter = watcher.lastSnapshot?.entries.at(-1)?.id ?? null;
+              }
+              watcher.writesWritten = written;
+            }
+          } else {
+            watcher.writesFn = null;
+            watcher.writesRecordPath = null;
+            watcher.writesWritten = null;
+            watcher.writesPart = null;
+            watcher.writesAnchorAfter = null;
+          }
+        }
+
+        watcher.agentId = nextAgentId;
+        emitWritingIfChanged(tabId, watcher);
+        return;
+      }
+
+      // Fallback path for stub services implementing only `getPaneChat`
       const chat = await service.getPaneChat(tabId);
       if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
       const fp = chatFingerprint(chat as unknown as Record<string, unknown>);
-      if (fp !== watcher.lastFingerprint) {
-        watcher.lastFingerprint = fp;
+      watcher.lastSnapshot = chat;
+      watcher.lastErrorFingerprint = null;
+      if (fp !== watcher.lastFallbackFingerprint) {
+        watcher.lastFallbackFingerprint = fp;
         broadcast(tabId, watcher, "chat", JSON.stringify(chat));
       }
     } catch (error) {
@@ -188,8 +486,9 @@ export function createPaneWatcherHub(
       const msg = error instanceof Error ? error.message : String(error);
       const status = error instanceof ChatServiceError ? error.status : 500;
       const errFp = `error:${status}:${msg}`;
-      if (errFp !== watcher.lastFingerprint) {
-        watcher.lastFingerprint = errFp;
+      if (errFp !== watcher.lastErrorFingerprint) {
+        watcher.lastErrorFingerprint = errFp;
+        watcher.lastFallbackFingerprint = errFp;
         broadcast(tabId, watcher, "error", JSON.stringify({ error: msg, status }));
       }
     } finally {
@@ -247,8 +546,30 @@ export function createPaneWatcherHub(
     if (!watcher) {
       const created: PaneWatcher = {
         subscribers: new Set(),
-        lastFingerprint: null,
         polling: false,
+        recordPath: null,
+        after: null,
+        mark: null,
+        lastSnapshot: null,
+        lastMetaFingerprint: null,
+        lastFallbackFingerprint: null,
+        lastErrorFingerprint: null,
+        agentId: null,
+        writesRecordPath: null,
+        writesFn: null,
+        writesWritten: null,
+        writesPart: null,
+        writesAnchorAfter: null,
+        stopTells: null,
+        tellsRecordPath: null,
+        tellsWritten: null,
+        tellsPart: null,
+        tellsAnchorAfter: null,
+        tellsFlushTimer: null,
+        lastTellsFlushAt: 0,
+        compacts: false,
+        lastWriting: null,
+        lastWritingFingerprint: null,
         timer: setInterval(() => {
           void pollPane(tabId, created);
         }, ssePollMs),
@@ -264,23 +585,19 @@ export function createPaneWatcherHub(
 
     signal.addEventListener("abort", onAbort, { once: true });
 
-    // Send initial snapshot immediately for this new subscriber
-    void service
-      .getPaneChat(tabId)
-      .then((chat) => {
-        if (closed) return;
-        const fp = chatFingerprint(chat as unknown as Record<string, unknown>);
-        if (watchers.get(tabId) === watcher) {
-          watcher.lastFingerprint = fp;
-        }
-        send("chat", JSON.stringify(chat));
-      })
-      .catch((error) => {
-        if (closed) return;
-        const msg = error instanceof Error ? error.message : String(error);
-        const status = error instanceof ChatServiceError ? error.status : 500;
-        send("error", JSON.stringify({ error: msg, status }));
-      });
+    // Deliver a complete `fresh: true` initial snapshot immediately to this new subscriber.
+    if (watcher.lastSnapshot) {
+      send("chat", JSON.stringify(watcher.lastSnapshot));
+      if (
+        !closed &&
+        watcher.lastWriting &&
+        (watcher.lastWriting.text.length > 0 || Boolean(watcher.lastWriting.compacts))
+      ) {
+        send("writing", JSON.stringify(watcher.lastWriting));
+      }
+    } else if (!watcher.polling) {
+      void pollPane(tabId, watcher);
+    }
 
     return cleanup;
   }
@@ -292,8 +609,7 @@ export function createPaneWatcherHub(
     },
     stopAll() {
       for (const watcher of watchers.values()) {
-        clearInterval(watcher.timer);
-        clearInterval(watcher.keepalive);
+        disposeWatcher(watcher);
       }
       watchers.clear();
     },
@@ -369,7 +685,64 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         } catch {
           return jsonResponse({ error: "Invalid pane or task id encoding" }, 400);
         }
-        return jsonResponse(await service.getHelperChat(tabId, taskId));
+        const before = url.searchParams.get("before");
+        return jsonResponse(
+          await service.getHelperChat(tabId, taskId, before !== null ? { before } : undefined),
+        );
+      }
+
+      const pictureMatch = /^\/api\/panes\/([^/]+)\/chat\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (pictureMatch) {
+        if (req.method !== "GET") return methodNotAllowed("GET");
+        let tabId: string;
+        let entryId: string;
+        let rawIndex: string;
+        try {
+          tabId = decodeURIComponent(pictureMatch[1]!);
+          entryId = decodeURIComponent(pictureMatch[2]!);
+          rawIndex = decodeURIComponent(pictureMatch[3]!);
+        } catch {
+          return jsonResponse({ error: "Invalid path encoding" }, 400);
+        }
+        if (!/^\d+$/.test(rawIndex)) {
+          return jsonResponse({ error: "Picture index must be a non-negative integer" }, 400);
+        }
+        const index = Number(rawIndex);
+        const conversation = url.searchParams.get("conversation") ?? undefined;
+        const helper = url.searchParams.get("helper") ?? undefined;
+        const pic = await service.getEntryPicture(tabId, entryId, index, {
+          ...(conversation !== undefined ? { conversation } : {}),
+          ...(helper !== undefined ? { helper } : {}),
+        });
+        return new Response(pic.bytes, {
+          status: 200,
+          headers: {
+            "content-type": pic.contentType,
+            "cache-control": PICTURE_CACHE_CONTROL,
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+
+      const detailMatch = /^\/api\/panes\/([^/]+)\/chat\/([^/]+)$/.exec(pathname);
+      if (detailMatch) {
+        if (req.method !== "GET") return methodNotAllowed("GET");
+        let tabId: string;
+        let entryId: string;
+        try {
+          tabId = decodeURIComponent(detailMatch[1]!);
+          entryId = decodeURIComponent(detailMatch[2]!);
+        } catch {
+          return jsonResponse({ error: "Invalid path encoding" }, 400);
+        }
+        const conversation = url.searchParams.get("conversation") ?? undefined;
+        const helper = url.searchParams.get("helper") ?? undefined;
+        return jsonResponse(
+          await service.getToolDetail(tabId, entryId, {
+            ...(conversation !== undefined ? { conversation } : {}),
+            ...(helper !== undefined ? { helper } : {}),
+          }),
+        );
       }
 
       const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|commands|models|model|upload)$/.exec(pathname);
@@ -385,10 +758,25 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         if (action === "chat") {
           if (req.method !== "GET") return methodNotAllowed("GET");
           const helperId = url.searchParams.get("helper");
+          const before = url.searchParams.get("before");
           if (helperId !== null) {
-            return jsonResponse(await service.getHelperChat(tabId, helperId));
+            return jsonResponse(
+              await service.getHelperChat(
+                tabId,
+                helperId,
+                before !== null ? { before } : undefined,
+              ),
+            );
           }
-          return jsonResponse(await service.getPaneChat(tabId));
+          const after = url.searchParams.get("after");
+          const conversation = url.searchParams.get("conversation");
+          return jsonResponse(
+            await service.getPaneChat(tabId, {
+              ...(before !== null ? { before } : {}),
+              ...(after !== null ? { after } : {}),
+              ...(conversation !== null ? { conversation } : {}),
+            }),
+          );
         }
         if (action === "events") {
           if (req.method !== "GET") return methodNotAllowed("GET");

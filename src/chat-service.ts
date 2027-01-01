@@ -19,6 +19,8 @@ import type {
   ActionRequest,
   AgentInfo,
   ChatEntry,
+  ChatGoal,
+  ChatPage,
   ChatPlan,
   ChatResponse,
   ChatRuns,
@@ -55,6 +57,8 @@ const MAX_UPLOAD_COLLISION_ATTEMPTS = 100;
 const MAX_UPLOAD_HEX_FALLBACK_ATTEMPTS = 16;
 export const FRESH_SUBMIT_GRACE_MS = 1_000;
 const MAX_SENT_AT_CACHE = 256;
+const MAX_RECORD_META_CACHE = 64;
+const ALLOWED_IMAGE_MIME_RE = /^image\/(?:png|jpeg|gif|webp)$/;
 
 export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
@@ -62,6 +66,55 @@ export interface ChatServiceOptions {
   modelPollMax?: number;
   uploadRootDir?: string;
   now?: () => Date;
+}
+
+export interface GetPaneChatOptions {
+  before?: string;
+  after?: string;
+  conversation?: string;
+}
+
+export interface LookupEntryOptions {
+  conversation?: string;
+  helper?: string;
+}
+
+export interface EntryPictureResult {
+  contentType: string;
+  bytes: Uint8Array<ArrayBuffer>;
+}
+
+export interface PollPaneStateInput {
+  recordPath: string | null;
+  after: string | null;
+  mark: string | null;
+}
+
+export interface PollPaneStateResult {
+  chat: ChatResponse;
+  recordPath: string | null;
+  mark: string | null;
+  screen: string;
+  agent: Agent | undefined;
+  compacts: boolean;
+  unchangedTranscript: boolean;
+}
+
+interface CollectedWork {
+  tasks?: ChatTask[];
+  plan?: ChatPlan;
+  goal?: ChatGoal;
+  worked?: number;
+  worked_whole?: boolean;
+  activity?: Work["activity"];
+}
+
+interface CachedRecordMeta {
+  mark: string | null;
+  runs?: ChatRuns;
+  hasAssistantText: boolean;
+  work: CollectedWork;
+  pages?: ChatPage[];
 }
 
 interface CachedTranscript {
@@ -487,7 +540,7 @@ function buildUnifiedDiff(oldStr: string, newStr: string): string {
   return out.join("\n");
 }
 
-function formatToolDetail(detail: Detail | null): ToolDetail | undefined {
+function formatToolDetail(detail: Detail | null, cwd = ""): ToolDetail | undefined {
   if (!detail) return undefined;
   const given = detail.given ?? {};
   const result: ToolDetail = {};
@@ -552,13 +605,18 @@ function formatToolDetail(detail: Detail | null): ToolDetail | undefined {
     truncated ||= t.truncated;
   }
 
+  if (result.path && cwd) {
+    result.path = relativizePath(result.path, cwd);
+  }
   if (truncated) result.truncated = true;
+  if (detail.goesOn === true) result.goesOn = true;
   if (
     !result.command &&
     !result.path &&
     !result.diff &&
     !result.args_preview &&
-    !result.output
+    !result.output &&
+    !result.goesOn
   ) {
     return undefined;
   }
@@ -611,6 +669,9 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
         at: entry.at,
         text: entry.text,
         files: entry.files,
+        ...(typeof entry.pictures === "number" && entry.pictures > 0
+          ? { pictures: entry.pictures }
+          : {}),
       };
     case "text":
       return {
@@ -620,6 +681,11 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
         text: entry.text,
         ...(entry.update ? { update: true } : {}),
         ...(entry.ends ? { ends: true } : {}),
+        ...(entry.hands ? { hands: true as const } : {}),
+        ...(entry.asks ? { asks: true as const } : {}),
+        ...(typeof entry.pictures === "number" && entry.pictures > 0
+          ? { pictures: entry.pictures }
+          : {}),
       };
     case "thinking":
       return {
@@ -634,10 +700,20 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
         id: entry.id,
         at: entry.at,
         name: entry.name,
-        summary: relativizePath(entry.summary, cwd),
+        summary: entry.says ? entry.summary : relativizePath(entry.summary, cwd),
+        ...(entry.says ? { says: true as const } : {}),
         ok: entry.ok,
         detail: entry.detail,
-        ...(toolDetail ? { tool_detail: toolDetail.path ? { ...toolDetail, path: relativizePath(toolDetail.path, cwd) } : toolDetail } : {}),
+        ...(typeof entry.pictures === "number" && entry.pictures > 0
+          ? { pictures: entry.pictures }
+          : {}),
+        ...(toolDetail
+          ? {
+              tool_detail: toolDetail.path
+                ? { ...toolDetail, path: relativizePath(toolDetail.path, cwd) }
+                : toolDetail,
+            }
+          : {}),
       };
     case "files":
       return {
@@ -659,6 +735,7 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
         ...(entry.of ? { of: entry.of } : {}),
         ...(entry.title ? { title: entry.title } : {}),
         ...(entry.ended ? { ended: entry.ended } : {}),
+        ...(entry.limit ? { limit: { opens: entry.limit.opens } } : {}),
         ...(entry.tokens ? { tokens: entry.tokens } : {}),
       };
   }
@@ -676,15 +753,39 @@ function sortTasks(tasks: readonly Task[]): Task[] {
   return [...active, ...finished].slice(0, MAX_TASKS);
 }
 
-function extractRuns(rawRuns: { model?: { id: string; name: string }; effort?: string | null; context?: { used: number; window: number } | null; plans?: boolean } | undefined): ChatRuns | undefined {
+function extractRuns(
+  rawRuns:
+    | {
+        model?: { id: string; name: string };
+        effort?: string | null;
+        context?: { used: number; window: number } | null;
+        plans?: boolean;
+        recap?: string | null;
+      }
+    | undefined,
+): ChatRuns | undefined {
   if (!rawRuns) return undefined;
+  const cleanRecap =
+    typeof rawRuns.recap === "string" && rawRuns.recap.trim().length > 0
+      ? rawRuns.recap.trim()
+      : undefined;
   const runs: ChatRuns = {
     ...(rawRuns.model ? { model: rawRuns.model } : {}),
     ...(rawRuns.effort !== undefined ? { effort: rawRuns.effort } : {}),
     ...(rawRuns.context !== undefined ? { context: rawRuns.context } : {}),
     ...(rawRuns.plans !== undefined ? { plans: rawRuns.plans } : {}),
+    ...(cleanRecap !== undefined ? { recap: cleanRecap } : {}),
   };
   return Object.keys(runs).length > 0 ? runs : undefined;
+}
+
+function mergeRecordedRuns(prev?: ChatRuns, delta?: ChatRuns): ChatRuns | undefined {
+  if (!prev) return extractRuns(delta);
+  if (!delta) return extractRuns(prev);
+  return extractRuns({
+    ...prev,
+    ...delta,
+  });
 }
 
 function mergeLiveRuns(
@@ -714,8 +815,30 @@ function mergeLiveRuns(
         ? { context: recorded.context }
         : {}),
     ...(live.plans !== undefined ? { plans: live.plans } : {}),
+    ...(live.recap !== undefined ? { recap: live.recap } : {}),
   };
   return extractRuns(merged);
+}
+
+function readCompacts(agent: Agent | undefined, screen: string): boolean {
+  if (!agent?.compacts || !screen) return false;
+  try {
+    return Boolean(agent.compacts(screen));
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeHttpUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:" || u.protocol === "http:") {
+      return u.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
 }
 
 export function resolveUploadRootDir(
@@ -862,6 +985,7 @@ export class ChatService {
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
   readonly #sentAtByTab = new Map<string, number>();
+  readonly #recordMeta = new Map<string, CachedRecordMeta>();
 
   constructor(muxer: MuxerClientLike, options: ChatServiceOptions = {}) {
     this.#muxer = muxer;
@@ -954,7 +1078,26 @@ export class ChatService {
     };
   }
 
-  async getPaneChat(tabId: string): Promise<ChatResponse> {
+  async getPaneChat(tabId: string, options: GetPaneChatOptions = {}): Promise<ChatResponse> {
+    const hasBefore = options.before !== undefined;
+    const hasAfter = options.after !== undefined;
+    if (hasBefore && hasAfter) {
+      throw new ChatServiceError(400, "Cannot specify both `before` and `after`");
+    }
+    const beforeCursor = options.before?.trim();
+    const afterCursor = options.after?.trim();
+    const requestedConv = options.conversation?.trim() || undefined;
+    if (hasBefore && !beforeCursor) {
+      throw new ChatServiceError(400, "Cursor `before` cannot be empty");
+    }
+    if (hasAfter && !afterCursor) {
+      throw new ChatServiceError(400, "Cursor `after` cannot be empty");
+    }
+
+    if (beforeCursor) {
+      return this.#getOlderPage(tabId, beforeCursor, requestedConv);
+    }
+
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
@@ -983,36 +1126,11 @@ export class ChatService {
     }
 
     const { info, agent } = this.#resolveAgent(tab);
-    let question: PendingQuestion | null = null;
-    if (agent?.question && screen) {
-      try {
-        const asked = agent.question(screen);
-        if (asked && typeof asked === "object") {
-          question = toPendingQuestion(asked, agent, screen);
-        }
-      } catch {
-        // ignore screen question parse error
-      }
-    }
-
-    const statusMsg = liveStatusMsg(tab);
+    const question = this.#readQuestion(agent, screen);
     const sentAt = this.#sentAtByTab.get(tab.id);
     const nowMs = this.#now().getTime();
-
-    const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary => ({
-      id: tab.id,
-      title: tab.title || tab.app || tab.id,
-      app: tab.app,
-      workspace: tab.workspace,
-      workspace_label: tab.workspace_label,
-      cwd: tab.cwd,
-      cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
-      active: tab.active,
-      agent: info,
-      status,
-      ...(statusMsg ? { status_msg: statusMsg } : {}),
-      has_transcript: hasTranscript,
-    });
+    const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary =>
+      this.#buildPaneSummary(tab, info, hasTranscript, status);
 
     if (!info) {
       const status = deriveStatus(tab, agent, {
@@ -1026,6 +1144,9 @@ export class ChatService {
         from: "none",
         reason: "no_agent",
         conversation: null,
+        fresh: true,
+        before: null,
+        after: null,
         entries: [],
         question,
         updated_at: Date.now(),
@@ -1046,6 +1167,9 @@ export class ChatService {
         from: "none",
         reason: "unsupported_agent",
         conversation: null,
+        fresh: true,
+        before: null,
+        after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
@@ -1068,6 +1192,9 @@ export class ChatService {
         pane: basePane(false, status),
         from: "record",
         conversation: resolved.begun ? basename(resolved.begun) : null,
+        fresh: true,
+        before: null,
+        after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
@@ -1090,6 +1217,9 @@ export class ChatService {
         from: "none",
         reason: "no_transcript",
         conversation: null,
+        fresh: true,
+        before: null,
+        after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
@@ -1099,10 +1229,26 @@ export class ChatService {
     }
 
     const recordPath = resolved.path;
-    const [parsed, workData] = await Promise.all([
-      this.#readTranscript(agent.records, recordPath, tab.cwd),
+    const conversation = basename(recordPath);
+    const sameRequestedConv = !requestedConv || requestedConv === conversation;
+    const wantDelta = Boolean(afterCursor && sameRequestedConv);
+
+    const [mark, initialParsed, workData, pages] = await Promise.all([
+      agent.records.mark(recordPath).catch(() => null),
+      wantDelta
+        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: afterCursor })
+        : this.#readTranscript(agent.records, recordPath, tab.cwd),
       this.#collectWork(agent.records, recordPath, tab.cwd),
+      this.#collectPages(agent.records, recordPath),
     ]);
+
+    let fresh = !wantDelta;
+    let parsed = initialParsed;
+    if (wantDelta && !parsed) {
+      // Rewind or cursor past EOF: fall back to a full fresh page
+      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd);
+      fresh = true;
+    }
 
     if (!parsed) {
       const status = deriveStatus(tab, agent, {
@@ -1119,6 +1265,9 @@ export class ChatService {
         from: "none",
         reason: "unreadable_transcript",
         conversation: null,
+        fresh: true,
+        before: null,
+        after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
@@ -1127,7 +1276,22 @@ export class ChatService {
       };
     }
 
-    const hasCompletedAssistantEntry = parsed.entries.some((e) => e.type === "text");
+    const prevMeta = this.#recordMeta.get(recordPath);
+    const recordedRuns = fresh
+      ? extractRuns(parsed.runs)
+      : mergeRecordedRuns(prevMeta?.runs, parsed.runs);
+    const hasCompletedAssistantEntry = fresh
+      ? parsed.entries.some((e) => e.type === "text")
+      : Boolean(prevMeta?.hasAssistantText) || parsed.entries.some((e) => e.type === "text");
+
+    this.#setRecordMeta(recordPath, {
+      mark,
+      ...(recordedRuns ? { runs: recordedRuns } : {}),
+      hasAssistantText: hasCompletedAssistantEntry,
+      work: workData,
+      ...(pages ? { pages } : {}),
+    });
+
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion: question !== null,
@@ -1137,26 +1301,401 @@ export class ChatService {
       nowMs,
     });
     const suggestion = extractSuggestion(agent, screen, status);
-    const mergedRuns = mergeLiveRuns(agent, screen, parsed.runs);
+    const mergedRuns = mergeLiveRuns(agent, screen, recordedRuns);
 
     return {
       pane: basePane(true, status),
       from: "record",
-      conversation: basename(recordPath),
+      conversation,
+      fresh,
+      before: fresh ? parsed.before : null,
+      after: parsed.after,
       entries: parsed.entries,
       ...(mergedRuns ? { runs: mergedRuns } : {}),
       ...(workData.tasks ? { tasks: workData.tasks } : {}),
       ...(workData.plan ? { plan: workData.plan } : {}),
+      ...(workData.goal ? { goal: workData.goal } : {}),
+      ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
+      ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+      ...(pages ? { pages } : {}),
       question,
       ...(suggestion ? { suggestion } : {}),
       updated_at: Date.now(),
     };
   }
 
-  async getHelperChat(tabId: string, taskId: string): Promise<ChatResponse> {
+  async pollPaneState(
+    tabId: string,
+    state: PollPaneStateInput,
+  ): Promise<PollPaneStateResult> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    let screen = "";
+    try {
+      const screenRes = await this.#muxer.getScreen(tabId, { ansi: true });
+      screen = screenRes.screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_found") {
+        throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+      }
+    }
+
+    const { info, agent } = this.#resolveAgent(tab);
+    const question = this.#readQuestion(agent, screen);
+    const compacts = readCompacts(agent, screen);
+    const sentAt = this.#sentAtByTab.get(tab.id);
+    const nowMs = this.#now().getTime();
+    const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary =>
+      this.#buildPaneSummary(tab, info, hasTranscript, status);
+
+    if (!info || !agent?.records) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      return {
+        chat: {
+          pane: basePane(false, status),
+          from: "none",
+          reason: !info ? "no_agent" : "unsupported_agent",
+          conversation: null,
+          fresh: true,
+          before: null,
+          after: null,
+          entries: [],
+          ...(liveRuns ? { runs: liveRuns } : {}),
+          question,
+          ...(suggestion ? { suggestion } : {}),
+          updated_at: Date.now(),
+        },
+        recordPath: null,
+        mark: null,
+        screen,
+        agent,
+        compacts,
+        unchangedTranscript: false,
+      };
+    }
+
+    const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+    if (resolved.kind !== "record") {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      return {
+        chat: {
+          pane: basePane(false, status),
+          from: resolved.kind === "fresh" ? "record" : "none",
+          ...(resolved.kind === "none" ? { reason: "no_transcript" } : {}),
+          conversation: resolved.kind === "fresh" && resolved.begun ? basename(resolved.begun) : null,
+          fresh: true,
+          before: null,
+          after: null,
+          entries: [],
+          ...(liveRuns ? { runs: liveRuns } : {}),
+          question,
+          ...(suggestion ? { suggestion } : {}),
+          updated_at: Date.now(),
+        },
+        recordPath: null,
+        mark: null,
+        screen,
+        agent,
+        compacts,
+        unchangedTranscript: false,
+      };
+    }
+
+    const recordPath = resolved.path;
+    const conversation = basename(recordPath);
+    const mark = await agent.records.mark(recordPath).catch(() => null);
+    const sameRecord = state.recordPath === recordPath && state.after !== null;
+    const cachedMeta = this.#recordMeta.get(recordPath);
+
+    // Fast path: record mark unchanged since last poll — skip transcript & pages re-read
+    if (sameRecord && mark !== null && state.mark === mark && cachedMeta) {
+      const hasRunningTask = Boolean(cachedMeta.work.tasks?.some((t) => t.state === "runs"));
+      const workData = hasRunningTask
+        ? await this.#collectWork(agent.records, recordPath, tab.cwd)
+        : cachedMeta.work;
+      if (hasRunningTask) {
+        this.#setRecordMeta(recordPath, { ...cachedMeta, work: workData });
+      }
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        workActivity: workData.activity,
+        hasCompletedAssistantEntry: cachedMeta.hasAssistantText,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const mergedRuns = mergeLiveRuns(agent, screen, cachedMeta.runs);
+      return {
+        chat: {
+          pane: basePane(true, status),
+          from: "record",
+          conversation,
+          fresh: false,
+          before: null,
+          after: state.after,
+          entries: [],
+          ...(mergedRuns ? { runs: mergedRuns } : {}),
+          ...(workData.tasks ? { tasks: workData.tasks } : {}),
+          ...(workData.plan ? { plan: workData.plan } : {}),
+          ...(workData.goal ? { goal: workData.goal } : {}),
+          ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
+          ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+          ...(cachedMeta.pages ? { pages: cachedMeta.pages } : {}),
+          question,
+          ...(suggestion ? { suggestion } : {}),
+          updated_at: Date.now(),
+        },
+        recordPath,
+        mark,
+        screen,
+        agent,
+        compacts,
+        unchangedTranscript: true,
+      };
+    }
+
+    const [initialParsed, workData, pages] = await Promise.all([
+      sameRecord
+        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: state.after! })
+        : this.#readTranscript(agent.records, recordPath, tab.cwd),
+      this.#collectWork(agent.records, recordPath, tab.cwd),
+      this.#collectPages(agent.records, recordPath),
+    ]);
+
+    let fresh = !sameRecord;
+    let parsed = initialParsed;
+    if (sameRecord && !parsed) {
+      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd);
+      fresh = true;
+    }
+
+    if (!parsed) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        workActivity: workData.activity,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      return {
+        chat: {
+          pane: basePane(false, status),
+          from: "none",
+          reason: "unreadable_transcript",
+          conversation: null,
+          fresh: true,
+          before: null,
+          after: null,
+          entries: [],
+          ...(liveRuns ? { runs: liveRuns } : {}),
+          question,
+          ...(suggestion ? { suggestion } : {}),
+          updated_at: Date.now(),
+        },
+        recordPath: null,
+        mark: null,
+        screen,
+        agent,
+        compacts,
+        unchangedTranscript: false,
+      };
+    }
+
+    const recordedRuns = fresh
+      ? extractRuns(parsed.runs)
+      : mergeRecordedRuns(cachedMeta?.runs, parsed.runs);
+    const hasCompletedAssistantEntry = fresh
+      ? parsed.entries.some((e) => e.type === "text")
+      : Boolean(cachedMeta?.hasAssistantText) || parsed.entries.some((e) => e.type === "text");
+
+    this.#setRecordMeta(recordPath, {
+      mark,
+      ...(recordedRuns ? { runs: recordedRuns } : {}),
+      hasAssistantText: hasCompletedAssistantEntry,
+      work: workData,
+      ...(pages ? { pages } : {}),
+    });
+
+    const status = deriveStatus(tab, agent, {
+      screen,
+      hasQuestion: question !== null,
+      workActivity: workData.activity,
+      hasCompletedAssistantEntry,
+      sentAt,
+      nowMs,
+    });
+    const suggestion = extractSuggestion(agent, screen, status);
+    const mergedRuns = mergeLiveRuns(agent, screen, recordedRuns);
+
+    return {
+      chat: {
+        pane: basePane(true, status),
+        from: "record",
+        conversation,
+        fresh,
+        before: fresh ? parsed.before : null,
+        after: parsed.after,
+        entries: parsed.entries,
+        ...(mergedRuns ? { runs: mergedRuns } : {}),
+        ...(workData.tasks ? { tasks: workData.tasks } : {}),
+        ...(workData.plan ? { plan: workData.plan } : {}),
+        ...(workData.goal ? { goal: workData.goal } : {}),
+        ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
+        ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+        ...(pages ? { pages } : {}),
+        question,
+        ...(suggestion ? { suggestion } : {}),
+        updated_at: Date.now(),
+      },
+      recordPath,
+      mark,
+      screen,
+      agent,
+      compacts,
+      unchangedTranscript: false,
+    };
+  }
+
+  async #getOlderPage(
+    tabId: string,
+    beforeCursor: string,
+    requestedConv?: string,
+  ): Promise<ChatResponse> {
+    const { tab, info, agent, recordPath } = await this.#resolveActiveRecordPath(
+      tabId,
+      requestedConv,
+    );
+    const conversation = basename(recordPath);
+    if (requestedConv && requestedConv !== conversation) {
+      throw new ChatServiceError(409, "Conversation has changed");
+    }
+
+    const parsed = await this.#readTranscript(agent.records!, recordPath, tab.cwd, {
+      before: beforeCursor,
+    });
+    if (!parsed) {
+      throw new ChatServiceError(404, "Older conversation page not found");
+    }
+
+    const cachedMeta = this.#recordMeta.get(recordPath);
+    const status = deriveStatus(tab, agent, {
+      workActivity: cachedMeta?.work.activity,
+      hasCompletedAssistantEntry: cachedMeta?.hasAssistantText,
+      sentAt: this.#sentAtByTab.get(tab.id),
+      nowMs: this.#now().getTime(),
+    });
+
+    return {
+      pane: this.#buildPaneSummary(tab, info, true, status),
+      from: "record",
+      conversation,
+      fresh: false,
+      before: parsed.before,
+      after: null,
+      entries: parsed.entries,
+      question: null,
+      updated_at: Date.now(),
+    };
+  }
+
+  async getToolDetail(
+    tabId: string,
+    entryId: string,
+    options: LookupEntryOptions = {},
+  ): Promise<ToolDetail> {
+    const cleanEntryId = entryId.trim();
+    if (!cleanEntryId) {
+      throw new ChatServiceError(400, "Entry id cannot be empty");
+    }
+
+    const { tab, agent, targetPath } = await this.#resolveEntryTarget(tabId, options);
+    const rawDetail = await agent.records!.detail(targetPath, cleanEntryId).catch(() => null);
+    if (!rawDetail) {
+      throw new ChatServiceError(404, `Tool detail not found for entry: ${cleanEntryId}`);
+    }
+    return formatToolDetail(rawDetail, tab.cwd) ?? {};
+  }
+
+  async getEntryPicture(
+    tabId: string,
+    entryId: string,
+    index: number,
+    options: LookupEntryOptions = {},
+  ): Promise<EntryPictureResult> {
+    const cleanEntryId = entryId.trim();
+    if (!cleanEntryId) {
+      throw new ChatServiceError(400, "Entry id cannot be empty");
+    }
+    if (!Number.isInteger(index) || index < 0) {
+      throw new ChatServiceError(400, "Picture index must be a non-negative integer");
+    }
+
+    const { agent, targetPath } = await this.#resolveEntryTarget(tabId, options);
+    if (!agent.records?.picture) {
+      throw new ChatServiceError(404, "Pictures are not supported for this agent");
+    }
+
+    const pic = await agent.records.picture(targetPath, cleanEntryId, index).catch(() => null);
+    if (!pic || typeof pic.data !== "string" || typeof pic.type !== "string") {
+      throw new ChatServiceError(404, `Picture not found for entry: ${cleanEntryId}`);
+    }
+    const contentType = pic.type.trim().toLowerCase();
+    if (!ALLOWED_IMAGE_MIME_RE.test(contentType)) {
+      throw new ChatServiceError(415, `Unsupported picture type: ${pic.type}`);
+    }
+    const decoded = Buffer.from(pic.data, "base64");
+    const bytes = new Uint8Array(new ArrayBuffer(decoded.byteLength));
+    bytes.set(decoded);
+    if (bytes.byteLength === 0) {
+      throw new ChatServiceError(404, `Empty picture payload for entry: ${cleanEntryId}`);
+    }
+    return { contentType, bytes };
+  }
+
+  async getHelperChat(
+    tabId: string,
+    taskId: string,
+    options: { before?: string } = {},
+  ): Promise<ChatResponse> {
     const cleanTaskId = taskId.trim();
     if (!cleanTaskId) {
       throw new ChatServiceError(400, "Helper task id cannot be empty");
+    }
+    const hasBefore = options.before !== undefined;
+    const beforeCursor = options.before?.trim();
+    if (hasBefore && !beforeCursor) {
+      throw new ChatServiceError(400, "Cursor `before` cannot be empty");
     }
 
     let tabsRes;
@@ -1199,7 +1738,12 @@ export class ChatService {
     }
 
     const [parsed, workData] = await Promise.all([
-      this.#readTranscript(agent.records, helperPath, tab.cwd),
+      this.#readTranscript(
+        agent.records,
+        helperPath,
+        tab.cwd,
+        beforeCursor ? { before: beforeCursor } : undefined,
+      ),
       this.#collectWork(agent.records, recordPath, tab.cwd),
     ]);
 
@@ -1208,30 +1752,24 @@ export class ChatService {
     }
 
     const matchingTask = workData.tasks?.find((t) => t.id === cleanTaskId);
-    const statusMsg = liveStatusMsg(tab);
-    const pane: PaneSummary = {
-      id: tab.id,
-      title: tab.title || tab.app || tab.id,
-      app: tab.app,
-      workspace: tab.workspace,
-      workspace_label: tab.workspace_label,
-      cwd: tab.cwd,
-      cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
-      active: tab.active,
-      agent: info,
-      status: deriveStatus(tab, agent, {
+    const pane = this.#buildPaneSummary(
+      tab,
+      info,
+      true,
+      deriveStatus(tab, agent, {
         workActivity: workData.activity,
         sentAt: this.#sentAtByTab.get(tab.id),
         nowMs: this.#now().getTime(),
       }),
-      ...(statusMsg ? { status_msg: statusMsg } : {}),
-      has_transcript: true,
-    };
+    );
 
     return {
       pane,
       from: "record",
       conversation: basename(helperPath),
+      fresh: !beforeCursor,
+      before: parsed.before,
+      after: beforeCursor ? null : parsed.after,
       entries: parsed.entries,
       ...(parsed.runs ? { runs: parsed.runs } : {}),
       helper: cleanTaskId,
@@ -1661,26 +2199,175 @@ export class ChatService {
     }
   }
 
+  #buildPaneSummary(
+    tab: MuxerTab,
+    info: AgentInfo | null,
+    hasTranscript: boolean,
+    status: PaneStatus,
+  ): PaneSummary {
+    const statusMsg = liveStatusMsg(tab);
+    return {
+      id: tab.id,
+      title: tab.title || tab.app || tab.id,
+      app: tab.app,
+      workspace: tab.workspace,
+      workspace_label: tab.workspace_label,
+      cwd: tab.cwd,
+      cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
+      active: tab.active,
+      agent: info,
+      status,
+      ...(statusMsg ? { status_msg: statusMsg } : {}),
+      has_transcript: hasTranscript,
+    };
+  }
+
+  #readQuestion(agent: Agent | undefined, screen: string): PendingQuestion | null {
+    if (!agent?.question || !screen) return null;
+    try {
+      const asked = agent.question(screen);
+      if (asked && typeof asked === "object") {
+        return toPendingQuestion(asked, agent, screen);
+      }
+    } catch {
+      // ignore screen question parse error
+    }
+    return null;
+  }
+
+  #setRecordMeta(recordPath: string, meta: CachedRecordMeta): void {
+    this.#recordMeta.delete(recordPath);
+    if (this.#recordMeta.size >= MAX_RECORD_META_CACHE) {
+      const oldest = this.#recordMeta.keys().next().value;
+      if (oldest !== undefined) this.#recordMeta.delete(oldest);
+    }
+    this.#recordMeta.set(recordPath, meta);
+  }
+
+  async #resolveActiveRecordPath(
+    tabId: string,
+    preferredConversation?: string,
+  ): Promise<{ tab: MuxerTab; info: AgentInfo; agent: Agent; recordPath: string }> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { info, agent } = this.#resolveAgent(tab);
+    if (!info || !agent?.records) {
+      throw new ChatServiceError(404, "Transcript records are not supported for this pane");
+    }
+
+    const cached = this.#cache.get(tab.id);
+    if (
+      preferredConversation &&
+      matchesCachedTab(cached, agent.id, tab) &&
+      basename(cached.recordPath) === preferredConversation
+    ) {
+      return { tab, info, agent, recordPath: cached.recordPath };
+    }
+
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_found") {
+        throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+      }
+    }
+
+    const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+    if (resolved.kind !== "record") {
+      throw new ChatServiceError(404, `No active transcript found for pane: ${tabId}`);
+    }
+    return { tab, info, agent, recordPath: resolved.path };
+  }
+
+  async #resolveEntryTarget(
+    tabId: string,
+    options: LookupEntryOptions,
+  ): Promise<{ tab: MuxerTab; info: AgentInfo; agent: Agent; targetPath: string }> {
+    const requestedConv = options.conversation?.trim() || undefined;
+    const helperId = options.helper?.trim() || undefined;
+    const { tab, info, agent, recordPath } = await this.#resolveActiveRecordPath(
+      tabId,
+      helperId ? undefined : requestedConv,
+    );
+
+    let targetPath = recordPath;
+    if (helperId) {
+      if (!agent.records?.helper) {
+        throw new ChatServiceError(404, "Subagent transcripts are not supported for this pane");
+      }
+      const helperPath = await agent.records.helper(recordPath, helperId).catch(() => null);
+      if (!helperPath) {
+        throw new ChatServiceError(404, `Subagent transcript not found for task: ${helperId}`);
+      }
+      targetPath = helperPath;
+    }
+
+    if (requestedConv && basename(targetPath) !== requestedConv) {
+      throw new ChatServiceError(409, "Conversation has changed");
+    }
+    return { tab, info, agent, targetPath };
+  }
+
   async #readTranscript(
     records: Records,
     recordPath: string,
     cwd: string,
-  ): Promise<{ entries: ChatEntry[]; runs?: ChatRuns } | null> {
-    const stretch = await records.read(recordPath, { files: true }).catch(() => null);
+    cursor?: { before?: string; after?: string },
+  ): Promise<{
+    entries: ChatEntry[];
+    before: string | null;
+    after: string | null;
+    runs?: ChatRuns;
+  } | null> {
+    const from =
+      cursor?.after !== undefined
+        ? { after: cursor.after, files: true }
+        : cursor?.before !== undefined
+          ? { before: cursor.before, files: true }
+          : { files: true };
+    const stretch = await records.read(recordPath, from).catch(() => null);
     if (!stretch) return null;
 
-    const entries = await Promise.all(
-      stretch.entries.map(async (entry): Promise<ChatEntry> => {
-        if (entry.type === "tool" && entry.detail) {
-          const detail = await records.detail(recordPath, entry.id).catch(() => null);
-          return toChatEntry(entry, cwd, formatToolDetail(detail));
-        }
-        return toChatEntry(entry, cwd);
-      }),
-    );
-
+    const entries = stretch.entries.map((entry): ChatEntry => toChatEntry(entry, cwd));
     const runs = extractRuns(stretch.runs);
-    return { entries, ...(runs ? { runs } : {}) };
+    return {
+      entries,
+      before: stretch.before,
+      after: cursor?.before !== undefined ? null : stretch.after,
+      ...(runs ? { runs } : {}),
+    };
+  }
+
+  async #collectPages(records: Records, recordPath: string): Promise<ChatPage[] | undefined> {
+    if (!records.pages) return undefined;
+    const raw = await records.pages(recordPath).catch(() => null);
+    if (!raw || raw.length === 0) return undefined;
+    const pages: ChatPage[] = [];
+    for (const page of raw) {
+      const safeUrl = sanitizeHttpUrl(page.url);
+      if (!safeUrl) continue;
+      pages.push({
+        url: safeUrl,
+        title: page.title ?? null,
+        at: page.at ?? null,
+      });
+    }
+    return pages.length > 0 ? pages : undefined;
   }
 
   async #readHelperMeta(
@@ -1845,7 +2532,7 @@ export class ChatService {
     records: Records,
     recordPath: string,
     cwd: string,
-  ): Promise<{ tasks?: ChatTask[]; plan?: ChatPlan; activity?: Work["activity"] }> {
+  ): Promise<CollectedWork> {
     if (!records.work) return {};
     const work = await records.work(recordPath, true).catch(() => null);
     if (!work) return {};
@@ -1892,9 +2579,20 @@ export class ChatService {
       .filter((s) => s.title.trim().length > 0)
       .map((s) => ({ title: s.title, state: s.state }));
 
+    const goal: ChatGoal | undefined =
+      work.goal && typeof work.goal.text === "string" && work.goal.text.trim().length > 0
+        ? { text: work.goal.text.trim(), state: work.goal.state }
+        : undefined;
+    const workedMs =
+      typeof work.worked === "number" && Number.isFinite(work.worked) && work.worked > 0
+        ? Math.round(work.worked)
+        : undefined;
+
     return {
       ...(tasks.length > 0 ? { tasks } : {}),
       ...(planSteps.length > 0 ? { plan: { steps: planSteps } } : {}),
+      ...(goal ? { goal } : {}),
+      ...(workedMs !== undefined ? { worked: workedMs, worked_whole: Boolean(work.whole) } : {}),
       ...(work.activity ? { activity: work.activity } : {}),
     };
   }

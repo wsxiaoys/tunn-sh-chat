@@ -2,9 +2,30 @@ import { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
 import { AlertIcon, CheckIcon, ChevronIcon, MinusIcon, XIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { formatFullTimestamp } from "./time-format.ts";
 import { formatTokens } from "./work-groups.ts";
 
 type NoteEntry = Extract<ChatEntry, { type: "note" }>;
+
+function formatResetTime(opensMs: number | null): { short: string; full: string } | null {
+  if (opensMs === null || !Number.isFinite(opensMs)) return null;
+  const date = new Date(opensMs);
+  if (Number.isNaN(date.getTime())) return null;
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const short = sameDay
+    ? date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : date.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+  return { short, full: formatFullTimestamp(opensMs) };
+}
 
 function StopDivider({ text }: { text: string }) {
   const label = !text || /request interrupted by user/i.test(text) ? "Stopped here" : text;
@@ -92,6 +113,26 @@ function TaskNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean 
   );
 }
 
+function LimitNote({ entry }: { entry: NoteEntry }) {
+  const reset = formatResetTime(entry.limit?.opens ?? null);
+  const body = entry.text.trim();
+
+  return (
+    <div className="note-limit-card" role="status">
+      <div className="note-limit-head">
+        <AlertIcon size={14} className="note-limit-icon" />
+        <span className="note-limit-title">{entry.title || "Usage limit reached"}</span>
+        {reset && (
+          <span className="note-limit-reset" title={reset.full || undefined}>
+            · Resets {reset.short}
+          </span>
+        )}
+      </div>
+      {body && <div className="note-limit-body">{body}</div>}
+    </div>
+  );
+}
+
 function FailedNote({ entry }: { entry: NoteEntry }) {
   const lines = entry.text.split(/\r?\n/);
   const expandable = lines.length > 3 || entry.text.length > 260;
@@ -131,10 +172,22 @@ export function NoteRow({ entry, embed = false }: { entry: NoteEntry; embed?: bo
   if (entry.of === "task") {
     return <TaskNote entry={entry} embed={embed} />;
   }
+  if (entry.limit) {
+    return <LimitNote entry={entry} />;
+  }
   if (entry.failed) {
     return <FailedNote entry={entry} />;
   }
   if (!entry.text.trim()) return null;
+
+  if (entry.of === "recap") {
+    return (
+      <div className="note-recap">
+        <div className="note-meta-title">{entry.title || "Recap"}</div>
+        <Markdown text={entry.text} embed={embed} />
+      </div>
+    );
+  }
 
   if (entry.of === "output") {
     return (

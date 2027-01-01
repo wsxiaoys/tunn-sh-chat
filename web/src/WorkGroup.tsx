@@ -49,13 +49,16 @@ function areWorkEntriesEqual(
       if (
         x.name !== y.name ||
         x.summary !== y.summary ||
+        x.says !== y.says ||
         x.ok !== y.ok ||
         x.detail !== y.detail ||
+        x.pictures !== y.pictures ||
         x.tool_detail?.command !== y.tool_detail?.command ||
         x.tool_detail?.args_preview !== y.tool_detail?.args_preview ||
         x.tool_detail?.output !== y.tool_detail?.output ||
         x.tool_detail?.diff !== y.tool_detail?.diff ||
-        x.tool_detail?.path !== y.tool_detail?.path
+        x.tool_detail?.path !== y.tool_detail?.path ||
+        x.tool_detail?.goesOn !== y.tool_detail?.goesOn
       ) {
         return false;
       }
@@ -74,11 +77,17 @@ export const WorkGroup = React.memo(
     entries,
     active,
     cwd,
+    paneId,
+    conversation,
+    helperId,
     embed = false,
   }: {
     entries: readonly WorkItemEntry[];
     active: boolean;
     cwd?: string | null;
+    paneId?: string | null;
+    conversation?: string | null;
+    helperId?: string | null;
     embed?: boolean;
   }) {
     const [open, setOpen] = useState(false);
@@ -123,7 +132,17 @@ export const WorkGroup = React.memo(
                 return <ThinkingStep key={entry.id} text={entry.text} embed={embed} />;
               }
               if (entry.type === "tool") {
-                return <ToolRow key={entry.id} entry={entry} cwd={cwd} />;
+                return (
+                  <ToolRow
+                    key={entry.id}
+                    entry={entry}
+                    cwd={cwd}
+                    paneId={paneId}
+                    conversation={conversation}
+                    helperId={helperId}
+                    embed={embed}
+                  />
+                );
               }
               if (entry.type === "files" && entry.changed.length > 0) {
                 return (
@@ -148,6 +167,9 @@ export const WorkGroup = React.memo(
   (prev, next) =>
     prev.active === next.active &&
     prev.cwd === next.cwd &&
+    prev.paneId === next.paneId &&
+    prev.conversation === next.conversation &&
+    prev.helperId === next.helperId &&
     prev.embed === next.embed &&
     areWorkEntriesEqual(prev.entries, next.entries),
 );
