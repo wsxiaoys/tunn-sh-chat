@@ -13,6 +13,7 @@ import {
   type MuxerTab,
   normalizeMuxerKey,
 } from "./muxer-client.ts";
+import { CHAT_SERVICE_NAME } from "./state-file.ts";
 import type {
   ActionRequest,
   AgentInfo,
@@ -635,11 +636,17 @@ export class ChatService {
     return this.#uploadRootDir;
   }
 
+  get sockPath(): string {
+    return this.#muxer.sockPath;
+  }
+
   async health(): Promise<HealthResponse> {
     try {
       const res = await this.#muxer.listTabs();
       return {
         ok: true,
+        service: CHAT_SERVICE_NAME,
+        pid: process.pid,
         sock_connected: true,
         muxer: res.muxer,
         sock_path: this.#muxer.sockPath,
@@ -647,6 +654,8 @@ export class ChatService {
     } catch (error) {
       return {
         ok: true,
+        service: CHAT_SERVICE_NAME,
+        pid: process.pid,
         sock_connected: false,
         muxer: "",
         sock_path: this.#muxer.sockPath,
