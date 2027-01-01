@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { behindAt, type Agent, type Asked, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
+import type { Work } from "../vendor/ovis/packages/agents/work.ts";
 import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
 import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
 import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
@@ -52,6 +53,8 @@ export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_UPLOAD_BASENAME = 120;
 const MAX_UPLOAD_COLLISION_ATTEMPTS = 100;
 const MAX_UPLOAD_HEX_FALLBACK_ATTEMPTS = 16;
+export const FRESH_SUBMIT_GRACE_MS = 1_000;
+const MAX_SENT_AT_CACHE = 256;
 
 export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
@@ -179,21 +182,140 @@ export function identifyAgent(tab: MuxerTab): { info: AgentInfo | null; agent: A
   };
 }
 
-function deriveStatus(tab: MuxerTab, agent: Agent | undefined, screen?: string, hasQuestion = false): PaneStatus {
+function liveStatusMsg(tab: MuxerTab): string | undefined {
+  if (tab.status?.prev_msg === true) return undefined;
+  return tab.status?.msg ? tab.status.msg : undefined;
+}
+
+export interface DeriveStatusContext {
+  screen?: string;
+  hasQuestion?: boolean;
+  workActivity?: Work["activity"];
+  hasCompletedAssistantEntry?: boolean;
+  sentAt?: number;
+  nowMs?: number;
+}
+
+function readScreenActivity(
+  agent: Agent | undefined,
+  screen: string | undefined,
+): { working: boolean; count?: number } | null {
+  if (!screen || !agent?.activity) return null;
+  try {
+    return agent.activity(screen);
+  } catch {
+    return null;
+  }
+}
+
+function readTurnSeconds(
+  agent: Agent | undefined,
+  screen: string | undefined,
+): number | null {
+  if (!screen || !agent?.turn) return null;
+  try {
+    return agent.turn(screen).seconds;
+  } catch {
+    return null;
+  }
+}
+
+function readBackgroundShown(
+  agent: Agent | undefined,
+  screen: string | undefined,
+): boolean | null {
+  if (!screen || !agent?.background?.shown) return null;
+  try {
+    return agent.background.shown(screen);
+  } catch {
+    return null;
+  }
+}
+
+export function deriveStatus(
+  tab: MuxerTab,
+  agent: Agent | undefined,
+  ctx: DeriveStatusContext = {},
+): PaneStatus {
+  const {
+    screen,
+    hasQuestion = false,
+    workActivity,
+    hasCompletedAssistantEntry = false,
+    sentAt,
+    nowMs = Date.now(),
+  } = ctx;
+
+  // 1. Live interactive prompt / approval dialog always takes precedence
   if (hasQuestion) return "blocked";
+
+  // 2. Runtime blocked / error states take precedence over working/idle inference
   const fromTab = normalizeStatus(tab.status?.state);
-  if (fromTab === "blocked" || fromTab === "error" || fromTab === "working") {
+  if (fromTab === "blocked" || fromTab === "error") {
     return fromTab;
   }
-  if (screen && agent?.turn) {
-    try {
-      const turn = agent.turn(screen);
-      if (turn.seconds !== null) return "working";
-    } catch {
-      // ignore screen parse error
+
+  const restStatus = (): PaneStatus =>
+    hasCompletedAssistantEntry || fromTab === "done" ? "done" : "idle";
+
+  const screenActivity = readScreenActivity(agent, screen);
+  const turnSeconds = readTurnSeconds(agent, screen);
+
+  // 3. Transcript ground truth first (work.activity from records.work)
+  if (workActivity) {
+    const inSubmitGrace =
+      fromTab === "working" &&
+      !workActivity.working &&
+      sentAt !== undefined &&
+      nowMs - sentAt >= 0 &&
+      nowMs - sentAt < FRESH_SUBMIT_GRACE_MS &&
+      (workActivity.at === null || sentAt > workActivity.at);
+
+    if (inSubmitGrace) {
+      return "working";
     }
+
+    if (workActivity.failed === true) {
+      return "error";
+    }
+
+    if (workActivity.working === false) {
+      if (screenActivity?.working === true || turnSeconds !== null) {
+        return "working";
+      }
+      return restStatus();
+    }
+
+    // workActivity.working === true: cross-check live screen when available
+    if (screenActivity !== null && screenActivity.working === false) {
+      return restStatus();
+    }
+    return "working";
   }
-  if (fromTab) return fromTab;
+
+  // 4. Screen ground truth when transcript work.activity is absent
+  if (screenActivity !== null) {
+    return screenActivity.working ? "working" : restStatus();
+  }
+
+  if (
+    fromTab === "working" &&
+    readBackgroundShown(agent, screen) === true &&
+    turnSeconds === null
+  ) {
+    return restStatus();
+  }
+
+  // 5. Fallback when neither work.activity nor agent.activity(screen) gave an answer
+  if (fromTab === "working") {
+    return "working";
+  }
+  if (turnSeconds !== null) {
+    return "working";
+  }
+  if (fromTab) {
+    return fromTab;
+  }
   if (agent?.says && tab.title) {
     const titleStatus = agent.says(tab.title);
     if (titleStatus && titleStatus !== "unknown") {
@@ -622,6 +744,7 @@ export class ChatService {
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
+  readonly #sentAtByTab = new Map<string, number>();
 
   constructor(muxer: MuxerClientLike, options: ChatServiceOptions = {}) {
     this.#muxer = muxer;
@@ -677,11 +800,18 @@ export class ChatService {
       };
     }
 
+    const nowMs = this.#now().getTime();
     const panes = await Promise.all(
       tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
         const { info, agent } = this.#resolveAgent(tab);
         const hasTranscript = await this.#hasAnyTranscript(tab, agent);
-        const status = deriveStatus(tab, agent);
+        const workActivity = await this.#cachedWorkActivity(tab, agent);
+        const status = deriveStatus(tab, agent, {
+          workActivity,
+          sentAt: this.#sentAtByTab.get(tab.id),
+          nowMs,
+        });
+        const statusMsg = liveStatusMsg(tab);
         return {
           id: tab.id,
           title: tab.title || tab.app || tab.id,
@@ -693,7 +823,7 @@ export class ChatService {
           active: tab.active,
           agent: info,
           status,
-          ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+          ...(statusMsg ? { status_msg: statusMsg } : {}),
           has_transcript: hasTranscript,
         };
       }),
@@ -746,7 +876,11 @@ export class ChatService {
       }
     }
 
-    const basePane = (hasTranscript: boolean): PaneSummary => ({
+    const statusMsg = liveStatusMsg(tab);
+    const sentAt = this.#sentAtByTab.get(tab.id);
+    const nowMs = this.#now().getTime();
+
+    const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary => ({
       id: tab.id,
       title: tab.title || tab.app || tab.id,
       app: tab.app,
@@ -756,14 +890,20 @@ export class ChatService {
       cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
       active: tab.active,
       agent: info,
-      status: deriveStatus(tab, agent, screen, question !== null),
-      ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+      status,
+      ...(statusMsg ? { status_msg: statusMsg } : {}),
       has_transcript: hasTranscript,
     });
 
     if (!info) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
       return {
-        pane: basePane(false),
+        pane: basePane(false, status),
         from: "none",
         reason: "no_agent",
         conversation: null,
@@ -773,13 +913,17 @@ export class ChatService {
       };
     }
 
-    const statusForSuggestion = deriveStatus(tab, agent, screen, question !== null);
-    const suggestion = extractSuggestion(agent, screen, statusForSuggestion);
-
     if (!agent?.records) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
       const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
-        pane: basePane(false),
+        pane: basePane(false, status),
         from: "none",
         reason: "unsupported_agent",
         conversation: null,
@@ -793,9 +937,16 @@ export class ChatService {
 
     const recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
     if (!recordPath) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
       const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
-        pane: basePane(false),
+        pane: basePane(false, status),
         from: "none",
         reason: "no_transcript",
         conversation: null,
@@ -813,9 +964,17 @@ export class ChatService {
     ]);
 
     if (!parsed) {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        workActivity: workData.activity,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
       const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
-        pane: basePane(false),
+        pane: basePane(false, status),
         from: "none",
         reason: "unreadable_transcript",
         conversation: null,
@@ -827,10 +986,20 @@ export class ChatService {
       };
     }
 
+    const hasCompletedAssistantEntry = parsed.entries.some((e) => e.type === "text");
+    const status = deriveStatus(tab, agent, {
+      screen,
+      hasQuestion: question !== null,
+      workActivity: workData.activity,
+      hasCompletedAssistantEntry,
+      sentAt,
+      nowMs,
+    });
+    const suggestion = extractSuggestion(agent, screen, status);
     const mergedRuns = mergeLiveRuns(agent, screen, parsed.runs);
 
     return {
-      pane: basePane(true),
+      pane: basePane(true, status),
       from: "record",
       conversation: basename(recordPath),
       entries: parsed.entries,
@@ -902,6 +1071,7 @@ export class ChatService {
     }
 
     const matchingTask = workData.tasks?.find((t) => t.id === cleanTaskId);
+    const statusMsg = liveStatusMsg(tab);
     const pane: PaneSummary = {
       id: tab.id,
       title: tab.title || tab.app || tab.id,
@@ -912,8 +1082,12 @@ export class ChatService {
       cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
       active: tab.active,
       agent: info,
-      status: deriveStatus(tab, agent),
-      ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+      status: deriveStatus(tab, agent, {
+        workActivity: workData.activity,
+        sentAt: this.#sentAtByTab.get(tab.id),
+        nowMs: this.#now().getTime(),
+      }),
+      ...(statusMsg ? { status_msg: statusMsg } : {}),
       has_transcript: true,
     };
 
@@ -1077,7 +1251,14 @@ export class ChatService {
       }
     }
 
-    const status = deriveStatus(tab, agent, screen, hasQuestion);
+    const workActivity = await this.#cachedWorkActivity(tab, agent);
+    const status = deriveStatus(tab, agent, {
+      screen,
+      hasQuestion,
+      workActivity,
+      sentAt: this.#sentAtByTab.get(tab.id),
+      nowMs: this.#now().getTime(),
+    });
     if (status === "working" || status === "blocked") {
       throw new ChatServiceError(
         409,
@@ -1281,6 +1462,7 @@ export class ChatService {
     }
     try {
       await this.#muxer.sendInput(tabId, { text, submit: true });
+      this.#recordSentAt(tabId);
       return { ok: true };
     } catch (error) {
       throw this.#mapMuxerError(error);
@@ -1289,12 +1471,8 @@ export class ChatService {
 
   async sendAction(tabId: string, action: ActionRequest): Promise<{ ok: true }> {
     if (action.interrupt) {
-      try {
-        await this.#muxer.sendInput(tabId, { interrupt: true });
-        return { ok: true };
-      } catch (error) {
-        throw this.#mapMuxerError(error);
-      }
+      await this.#interruptTab(tabId);
+      return { ok: true };
     }
 
     const answerText =
@@ -1412,11 +1590,99 @@ export class ChatService {
     };
   }
 
+  #recordSentAt(tabId: string): void {
+    this.#sentAtByTab.delete(tabId);
+    if (this.#sentAtByTab.size >= MAX_SENT_AT_CACHE) {
+      const oldest = this.#sentAtByTab.keys().next().value;
+      if (oldest !== undefined) this.#sentAtByTab.delete(oldest);
+    }
+    this.#sentAtByTab.set(tabId, this.#now().getTime());
+  }
+
+  async #cachedWorkActivity(
+    tab: MuxerTab,
+    agent: Agent | undefined,
+  ): Promise<Work["activity"]> {
+    if (!agent?.records?.work) return undefined;
+    const cached = this.#cache.get(tab.id);
+    if (!cached || cached.agentId !== agent.id || cached.cwd !== tab.cwd) {
+      return undefined;
+    }
+    const work = await agent.records.work(cached.recordPath, false).catch(() => null);
+    return work?.activity;
+  }
+
+  async #interruptTab(tabId: string): Promise<void> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = this.#resolveAgent(tab);
+    if (!agent) {
+      try {
+        await this.#muxer.sendInput(tabId, { interrupt: true });
+        return;
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+    }
+
+    let stopSpec: string | null = "esc";
+    if (agent.stop) {
+      let screen = "";
+      try {
+        screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch (error) {
+        if (error instanceof MuxerClientError && error.kind === "not_found") {
+          throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+        }
+        screen = "";
+      }
+      try {
+        stopSpec = agent.stop(screen);
+      } catch {
+        stopSpec = null;
+      }
+    }
+
+    if (!stopSpec || !stopSpec.trim()) {
+      return;
+    }
+
+    const tokens = stopSpec.trim().split(/\s+/).filter(Boolean);
+    const keys: string[] = [];
+    for (const token of tokens) {
+      const normalized = normalizeMuxerKey(token);
+      if (normalized) keys.push(normalized);
+    }
+
+    if (keys.length === 0) {
+      return;
+    }
+
+    try {
+      if (keys.length === 1 && keys[0] === "Ctrl-C") {
+        await this.#muxer.sendInput(tabId, { interrupt: true });
+      } else {
+        await this.#muxer.sendInput(tabId, { keys });
+      }
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+  }
+
   async #collectWork(
     records: Records,
     recordPath: string,
     cwd: string,
-  ): Promise<{ tasks?: ChatTask[]; plan?: ChatPlan }> {
+  ): Promise<{ tasks?: ChatTask[]; plan?: ChatPlan; activity?: Work["activity"] }> {
     if (!records.work) return {};
     const work = await records.work(recordPath, true).catch(() => null);
     if (!work) return {};
@@ -1466,6 +1732,7 @@ export class ChatService {
     return {
       ...(tasks.length > 0 ? { tasks } : {}),
       ...(planSteps.length > 0 ? { plan: { steps: planSteps } } : {}),
+      ...(work.activity ? { activity: work.activity } : {}),
     };
   }
 
