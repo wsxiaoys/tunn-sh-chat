@@ -112,6 +112,38 @@ function entriesSignature(entries: readonly ChatEntry[]): string {
   return `${entries.length}:${last.id}:${tailLen}`;
 }
 
+export interface ViewportStyleTarget {
+  style: {
+    setProperty(property: string, value: string): void;
+    removeProperty(property: string): string | void;
+  };
+}
+
+export interface ViewportMetricsWindow {
+  innerHeight: number;
+  visualViewport?: {
+    height: number;
+    offsetTop: number;
+  } | null;
+}
+
+export function syncViewportHeight(
+  root: ViewportStyleTarget,
+  win: ViewportMetricsWindow,
+): void {
+  const vv = win.visualViewport;
+  const rawHeight = vv && vv.height > 0 ? vv.height : win.innerHeight;
+  const h = Math.round(Number.isFinite(rawHeight) ? rawHeight : 0);
+  const rawTop = vv?.offsetTop ?? 0;
+  const top = Math.max(0, Math.round(Number.isFinite(rawTop) ? rawTop : 0));
+  if (h > 0) {
+    root.style.setProperty("--app-height", `${h}px`);
+  } else {
+    root.style.removeProperty("--app-height");
+  }
+  root.style.setProperty("--app-top", `${top}px`);
+}
+
 export function App() {
   const chatCacheRef = useRef<BoundedLruCache<string, ChatResponse> | null>(null);
   if (chatCacheRef.current === null) {
@@ -200,25 +232,23 @@ export function App() {
     sig: "",
   });
 
-  // Track visualViewport height and offsetTop for mobile/WebView soft-keyboard ergonomics
+  // Track visualViewport, window resize, and documentElement ResizeObserver for mobile/WebView ergonomics
   useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
     const root = document.documentElement;
-    const syncViewport = () => {
-      const h = Math.round(vv.height);
-      const top = Math.max(0, Math.round(vv.offsetTop));
-      if (h > 0) {
-        root.style.setProperty("--app-height", `${h}px`);
-      }
-      root.style.setProperty("--app-top", `${top}px`);
-    };
+    const vv = window.visualViewport;
+    const syncViewport = () => syncViewportHeight(root, window);
     syncViewport();
-    vv.addEventListener("resize", syncViewport);
-    vv.addEventListener("scroll", syncViewport);
+    window.addEventListener("resize", syncViewport);
+    vv?.addEventListener("resize", syncViewport);
+    vv?.addEventListener("scroll", syncViewport);
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncViewport) : null;
+    ro?.observe(root);
     return () => {
-      vv.removeEventListener("resize", syncViewport);
-      vv.removeEventListener("scroll", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+      vv?.removeEventListener("resize", syncViewport);
+      vv?.removeEventListener("scroll", syncViewport);
+      ro?.disconnect();
       root.style.removeProperty("--app-height");
       root.style.removeProperty("--app-top");
     };
