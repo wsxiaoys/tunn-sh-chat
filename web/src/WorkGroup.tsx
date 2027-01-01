@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ChevronIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { ToolRow } from "./ToolRow.tsx";
 import {
@@ -57,11 +58,9 @@ export function WorkGroup({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className={`work-chevron${open ? " open" : ""}`} aria-hidden="true">
-          ▸
-        </span>
+        <ChevronIcon open={open} size={13} />
         {active ? (
-          <span className="work-spinner" aria-hidden="true" />
+          <SpinnerIcon size={13} className="work-spinner-icon" />
         ) : summary.hasError ? (
           <span className="work-err-dot" aria-hidden="true" />
         ) : null}
@@ -81,7 +80,7 @@ export function WorkGroup({
               return <ThinkingStep key={entry.id} text={entry.text} />;
             }
             if (entry.type === "tool") {
-              return <ToolRow key={entry.id} entry={entry} compact />;
+              return <ToolRow key={entry.id} entry={entry} />;
             }
             if (entry.type === "files" && entry.changed.length > 0) {
               return (

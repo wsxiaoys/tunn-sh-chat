@@ -3,11 +3,12 @@ import type {
   ChatResponse,
   ChatTask,
   PanesResponse,
-  PaneStatus,
   PaneSummary,
   PendingQuestion,
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
+import { ArrowDownIcon, MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
+import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import { TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
@@ -40,26 +41,6 @@ function initialTheme(param: Theme | null): Theme {
   const fromDom = document.documentElement.dataset.theme;
   if (fromDom === "dark" || fromDom === "light") return fromDom;
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function shortAgentLabel(name: string): string {
-  if (name === "Claude Code") return "Claude";
-  return name;
-}
-
-function statusLabel(status: PaneStatus): string {
-  switch (status) {
-    case "working":
-      return "Working";
-    case "blocked":
-      return "Waiting";
-    case "error":
-      return "Error";
-    case "done":
-      return "Done";
-    case "idle":
-      return "Idle";
-  }
 }
 
 function readStoredDraft(paneId: string, memory: Map<string, string>): string {
@@ -107,7 +88,7 @@ function QuestionBar({
     <div className="question-dock">
       <div className="question-card" role="region" aria-label="Pending approval">
         <div className="question-head">
-          <span className="dot dot-blocked" />
+          <span className="dot dot-working" />
           <span>{question.topic || "Approval required"}</span>
           {question.place && <span>({question.place})</span>}
         </div>
@@ -360,20 +341,25 @@ export function App() {
     }
   };
 
-  // Group panes by workspace_label || cwd_label || "Default"
+  // Group panes by sanitized workspace label
   const groupedPanes = useMemo(() => {
-    const groups = new Map<string, PaneSummary[]>();
+    const groups = new Map<string, Array<{ pane: PaneSummary; display: ReturnType<typeof formatPaneDisplay> }>>();
     for (const pane of panesState?.panes ?? []) {
-      const label = pane.workspace_label || pane.cwd_label || "Default";
-      const list = groups.get(label) ?? [];
-      list.push(pane);
-      groups.set(label, list);
+      const display = formatPaneDisplay(pane);
+      const list = groups.get(display.workspaceLabel) ?? [];
+      list.push({ pane, display });
+      groups.set(display.workspaceLabel, list);
     }
     return [...groups.entries()];
   }, [panesState?.panes]);
 
   const activePane =
     chat?.pane ?? panesState?.panes.find((p) => p.id === route.paneId) ?? null;
+
+  const activeDisplay = useMemo(
+    () => (activePane ? formatPaneDisplay(activePane) : null),
+    [activePane],
+  );
 
   const currentHelperTask = activeHelper
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
@@ -457,7 +443,7 @@ export function App() {
                 <span>tunn-chat</span>
               </div>
               <span
-                className={`muxer-badge${panesState && !panesState.sock_connected ? " offline" : ""}`}
+                className={`muxer-label${panesState && !panesState.sock_connected ? " offline" : ""}`}
               >
                 {panesState
                   ? panesState.sock_connected
@@ -475,10 +461,10 @@ export function App() {
               ) : groupedPanes.length === 0 ? (
                 <div className="sidebar-empty">No open panes found.</div>
               ) : (
-                groupedPanes.map(([groupName, panes]) => (
+                groupedPanes.map(([groupName, items]) => (
                   <div key={groupName} className="group">
                     <div className="group-label">{groupName}</div>
-                    {panes.map((pane) => {
+                    {items.map(({ pane, display }) => {
                       const selected = pane.id === route.paneId;
                       return (
                         <button
@@ -489,16 +475,9 @@ export function App() {
                         >
                           <span className={`dot dot-${pane.status}`} />
                           <div className="pane-item-body">
-                            <div className="pane-item-top">
-                              <span className="pane-item-title">{pane.title}</span>
-                              {pane.agent && (
-                                <span className="agent-chip">
-                                  {shortAgentLabel(pane.agent.name)}
-                                </span>
-                              )}
-                            </div>
-                            {pane.cwd_label && (
-                              <span className="pane-item-sub">{pane.cwd_label}</span>
+                            <span className="pane-item-title">{display.title}</span>
+                            {display.sidebarSubtitle && (
+                              <span className="pane-item-sub">{display.sidebarSubtitle}</span>
                             )}
                           </div>
                         </button>
@@ -522,24 +501,21 @@ export function App() {
                 aria-label="Toggle pane list"
                 onClick={() => setDrawerOpen((v) => !v)}
               >
-                ☰
+                <MenuIcon size={16} />
               </button>
-              <span className="topbar-title">{activePane?.title ?? "tunn-chat"}</span>
-              {activePane?.agent && (
-                <span className="agent-chip">{activePane.agent.name}</span>
-              )}
-              {activePane?.cwd_label && (
-                <span className="topbar-cwd" title={activePane.cwd}>
-                  {activePane.cwd_label}
+              <span className="topbar-title">{activeDisplay?.title ?? "tunn-chat"}</span>
+              {activeDisplay && activeDisplay.headerMeta.length > 0 && (
+                <span className="topbar-meta" title={activePane?.cwd || undefined}>
+                  · {activeDisplay.headerMeta.join(" · ")}
                 </span>
               )}
             </div>
             <div className="topbar-right">
               {activePane && (
-                <div className="status-pill">
+                <div className="topbar-status">
                   <span className={`dot dot-${activePane.status}`} />
-                  <span className="status-pill-text">
-                    {activePane.status_msg || statusLabel(activePane.status)}
+                  <span className="topbar-status-text">
+                    {activePane.status_msg || paneStatusLabel(activePane.status)}
                   </span>
                 </div>
               )}
@@ -550,7 +526,7 @@ export function App() {
                 title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
                 onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
               >
-                {theme === "dark" ? "☀" : "☾"}
+                {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
               </button>
             </div>
           </header>
@@ -577,7 +553,8 @@ export function App() {
               </div>
               {showJump && (
                 <button type="button" className="jump-btn" onClick={jumpToBottom}>
-                  ↓ Jump to latest
+                  <ArrowDownIcon size={13} />
+                  <span>Jump to latest</span>
                 </button>
               )}
             </div>
