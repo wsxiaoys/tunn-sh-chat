@@ -1888,16 +1888,9 @@ button, input, textarea {
   background: var(--row-hover);
 }
 
-.tasks-done-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--done);
+.tasks-strip-icon {
+  color: var(--dim);
   flex-shrink: 0;
-}
-
-.tasks-done-dot.fail {
-  background: var(--blocked);
 }
 
 .tasks-strip-label {
