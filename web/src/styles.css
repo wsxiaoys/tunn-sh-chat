@@ -3906,6 +3906,16 @@ a.entry-picture-frame:hover {
   min-width: 0;
 }
 
+.queue-strip-compact {
+  padding: 6px 12px;
+  gap: 0;
+}
+
+.queue-strip-compact .queue-strip-title {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
 .queue-strip-head {
   display: flex;
   align-items: center;

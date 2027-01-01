@@ -118,3 +118,66 @@ describe("Composer [N] Tabs button and PlusIcon", () => {
     expect(attachInner).not.toContain('M12.25 7.25');
   });
 });
+
+describe("Composer queue strip", () => {
+  it("renders a compact single-line count label when queuedCount > 0 and queue text is empty", () => {
+    const oneHtml = renderToStaticMarkup(
+      React.createElement(Composer, baseComposerProps({ status: "working", queue: [], queuedCount: 1 })),
+    );
+    expect(oneHtml).toContain('class="queue-strip queue-strip-compact"');
+    expect(oneHtml).toContain(">1 message queued</span>");
+    expect(oneHtml).not.toContain(">Queued</span>");
+    expect(oneHtml).not.toContain("queue-strip-items");
+
+    const manyHtml = renderToStaticMarkup(
+      React.createElement(
+        Composer,
+        baseComposerProps({
+          status: "working",
+          queue: [],
+          queuedCount: 3,
+          queueClears: true,
+          canReadNow: true,
+          onReadNow: () => {},
+        }),
+      ),
+    );
+    expect(manyHtml).toContain('class="queue-strip queue-strip-compact"');
+    expect(manyHtml).toContain(">3 messages queued</span>");
+    expect(manyHtml).toContain("starts new conversation");
+    expect(manyHtml).toContain("Read now");
+    expect(manyHtml).not.toContain("queue-strip-items");
+  });
+
+  it("keeps rendering queued message items cleanly when queue text is available", () => {
+    const singleHtml = renderToStaticMarkup(
+      React.createElement(
+        Composer,
+        baseComposerProps({
+          status: "working",
+          queue: ["Also check mobile layout"],
+          queuedCount: 1,
+        }),
+      ),
+    );
+    expect(singleHtml).toContain('class="queue-strip"');
+    expect(singleHtml).not.toContain("queue-strip-compact");
+    expect(singleHtml).toContain(">Queued</span>");
+    expect(singleHtml).toContain('class="queue-strip-items"');
+    expect(singleHtml).toContain("Also check mobile layout");
+
+    const multiHtml = renderToStaticMarkup(
+      React.createElement(
+        Composer,
+        baseComposerProps({
+          status: "working",
+          queue: ["First follow-up", "Second follow-up"],
+          queuedCount: 2,
+        }),
+      ),
+    );
+    expect(multiHtml).toContain(">Queued (2)</span>");
+    expect(multiHtml).toContain("First follow-up");
+    expect(multiHtml).toContain("Second follow-up");
+  });
+});

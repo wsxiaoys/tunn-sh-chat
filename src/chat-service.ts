@@ -2796,71 +2796,93 @@ export class ChatService {
       afterScreen = beforeScreen;
     }
 
-    // 5. Post-paste verification (`agent.pasted` / `agent.typed` / `agent.input`)
-    if (agent && beforeScreen.trim().length > 0) {
-      let pasteVerdict: boolean | undefined;
-      if (agent.pasted) {
+    // 5. Post-paste verification (`agent.typed` first with bounded settle polling;
+    //    fall back to `agent.pasted` only when `agent.typed` is absent or returns `null`)
+    if (agent && beforeScreen.trim().length > 0 && (agent.typed || agent.pasted || agent.input)) {
+      const PASTE_SETTLE_STEP_MS = 50;
+      const PASTE_SETTLE_MAX_MS = 350;
+
+      const readTyped = (scr: string): string | null => {
+        if (!agent.typed) return null;
         try {
-          pasteVerdict = agent.pasted(beforeScreen, afterScreen, preparedText);
+          return agent.typed(scr);
         } catch {
+          return null;
+        }
+      };
+
+      const readInput = (scr: string): "empty" | "draft" | null => {
+        if (!agent.input) return "draft";
+        try {
+          return agent.input(scr);
+        } catch {
+          return null;
+        }
+      };
+
+      const readPasted = (scr: string): boolean | undefined => {
+        if (!agent.pasted) return undefined;
+        try {
+          return agent.pasted(beforeScreen, scr, preparedText);
+        } catch {
+          return undefined;
+        }
+      };
+
+      let verified = false;
+      let shown: string | null = null;
+      let pasteVerdict: boolean | undefined;
+
+      for (let waitedMs = 0; ; waitedMs += PASTE_SETTLE_STEP_MS) {
+        shown = readTyped(afterScreen);
+        if (shown !== null && matchesPastedText(shown, preparedText)) {
+          verified = true;
+          break;
+        }
+
+        if (!agent.typed || shown === null) {
+          pasteVerdict = readPasted(afterScreen);
+          if (pasteVerdict === true) {
+            verified = true;
+            break;
+          }
+        } else {
           pasteVerdict = undefined;
         }
-        if (pasteVerdict === false) {
+
+        if (waitedMs >= PASTE_SETTLE_MAX_MS) break;
+        await this.#sleep(PASTE_SETTLE_STEP_MS);
+        try {
+          afterScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+        } catch {
+          break;
+        }
+      }
+
+      if (!verified) {
+        if ((!agent.typed || shown === null) && pasteVerdict === false) {
           throw new ChatServiceError(
             409,
             "Pasted text could not be verified in the terminal prompt; Enter was withheld.",
             { code: "unclear", noEnter: true },
           );
         }
-      }
 
-      if (pasteVerdict !== true && afterScreen !== beforeScreen) {
-        if (agent.input) {
-          let afterInputState: "empty" | "draft" | null = "draft";
-          try {
-            afterInputState = agent.input(afterScreen);
-          } catch {
-            afterInputState = null;
-          }
-          if (afterInputState === null) {
+        if (afterScreen !== beforeScreen) {
+          if (agent.input && readInput(afterScreen) === null) {
             throw new ChatServiceError(
               409,
               "Terminal prompt disappeared after pasting; Enter was withheld.",
               { code: "unclear", noEnter: true },
             );
           }
-        }
-        if (agent.typed) {
-          let shown: string | null = null;
-          try {
-            shown = agent.typed(afterScreen);
-          } catch {
-            shown = null;
-          }
+
           if (shown !== null && !matchesPastedText(shown, preparedText)) {
-            await this.#sleep(50);
-            try {
-              afterScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
-              shown = agent.typed(afterScreen);
-            } catch {
-              // keep previous
-            }
-            const recheck = agent.pasted
-              ? (() => {
-                  try {
-                    return agent.pasted!(beforeScreen, afterScreen, preparedText);
-                  } catch {
-                    return undefined;
-                  }
-                })()
-              : undefined;
-            if (recheck !== true && shown !== null && !matchesPastedText(shown, preparedText)) {
-              throw new ChatServiceError(
-                409,
-                "Terminal prompt text did not match the pasted message; Enter was withheld.",
-                { code: "unclear", noEnter: true },
-              );
-            }
+            throw new ChatServiceError(
+              409,
+              "Terminal prompt text did not match the pasted message; Enter was withheld.",
+              { code: "unclear", noEnter: true },
+            );
           }
         }
       }

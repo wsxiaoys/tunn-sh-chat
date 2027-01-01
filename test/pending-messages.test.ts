@@ -166,4 +166,56 @@ describe("pending-messages lifecycle and reconciliation", () => {
     const tick3: ChatEntry[] = [...tick1, userEntry("u3", "continue", 3_200)];
     expect(reconcilePendingMessages(afterTick2, "pane-1", tick3, 3_500)).toEqual([]);
   });
+
+  it("reconciles a failed pending message when an exact normalized text match lands at/after baseline", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Deploy", 1_000)];
+    const pending = createPendingMessage("pane-1", "Deploy", initial, 20_000, "p1");
+    const failed = markPendingFailed([pending], "p1", "Pasted text could not be verified");
+
+    // Earlier identical entry before baselineUserCount must NOT clear the failed message
+    expect(reconcilePendingMessages(failed, "pane-1", initial, 21_000)).toHaveLength(1);
+
+    // New entry at baseline with timestamp older than sentAt - CLOCK_SKEW_GRACE_MS must NOT clear
+    const staleEntry: ChatEntry[] = [...initial, userEntry("u2", "Deploy", 10_000)];
+    expect(reconcilePendingMessages(failed, "pane-1", staleEntry, 21_000)).toHaveLength(1);
+
+    // Reformatted text must NOT clear a failed message
+    const reformatted: ChatEntry[] = [...initial, userEntry("u2", "[context] Deploy", 20_500)];
+    expect(reconcilePendingMessages(failed, "pane-1", reformatted, 21_000)).toHaveLength(1);
+
+    // Exact normalized match at/after baseline within clock skew grace -> reconciled cleanly
+    const landed: ChatEntry[] = [...initial, userEntry("u2", "  Deploy\n", 18_000)];
+    expect(reconcilePendingMessages(failed, "pane-1", landed, 21_000)).toEqual([]);
+
+    // Exact normalized match with null timestamp -> reconciled cleanly
+    const landedNullAt: ChatEntry[] = [...initial, userEntry("u3", "Deploy", null)];
+    expect(reconcilePendingMessages(failed, "pane-1", landedNullAt, 21_000)).toEqual([]);
+  });
+
+  it("does not reconcile a failed duplicate from an entry already consumed by an earlier queued message", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start", 1_000)];
+    const p1 = markPendingQueued(
+      [createPendingMessage("pane-1", "continue", initial, 10_000, "p1")],
+      "p1",
+    )[0]!;
+    const p2 = markPendingFailed(
+      [createPendingMessage("pane-1", "continue", initial, 10_100, "p2")],
+      "p2",
+      "Timeout",
+    )[0]!;
+
+    // Tick 1: one "continue" lands and reconciles p1; p2 must remain failed with updated baseline
+    const tick1: ChatEntry[] = [...initial, userEntry("u2", "continue", 10_200)];
+    const afterTick1 = reconcilePendingMessages([p1, p2], "pane-1", tick1, 11_000);
+    expect(afterTick1.map((m) => m.id)).toEqual(["p2"]);
+    expect(afterTick1[0]?.state).toBe("failed");
+
+    // Tick 2: same entries -> p2 must NOT falsely reconcile against u2
+    const afterTick2 = reconcilePendingMessages(afterTick1, "pane-1", tick1, 12_000);
+    expect(afterTick2.map((m) => m.id)).toEqual(["p2"]);
+
+    // Tick 3: second "continue" lands -> now p2 reconciles cleanly
+    const tick3: ChatEntry[] = [...tick1, userEntry("u3", "continue", 12_500)];
+    expect(reconcilePendingMessages(afterTick2, "pane-1", tick3, 13_000)).toEqual([]);
+  });
 });

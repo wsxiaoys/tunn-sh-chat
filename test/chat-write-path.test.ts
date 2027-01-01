@@ -209,24 +209,28 @@ describe("sendMessage safety guards & terminal input verification", () => {
     expect(muxer.inputs.at(-1)?.req).toEqual({ text: " $echo hi", submit: true });
   });
 
-  it("respects entersAfter delay and agent.pasted / typed verification (withholding Enter on failure)", async () => {
+  it("respects entersAfter delay, checks typed first, and falls back to agent.pasted when typed is null", async () => {
     const tab = makeTab("t1");
     const muxer = new ScriptedMuxer([tab], { t1: "EMPTY" });
     const sleeps: number[] = [];
     let pastedResult: boolean | undefined = false;
+    let pastedCalls = 0;
 
     const agent: Agent = {
       id: "timed",
       name: "Timed",
       shell: "",
       entersAfter: 100,
-      input: (s) => (s === "EMPTY" ? "empty" : "draft"),
-      typed: (s) => (s.startsWith("TYPED:") ? s.slice(6) : ""),
-      pasted: () => pastedResult,
+      input: (s) => (s === "EMPTY" ? "empty" : s === "AMBIGUOUS" ? null : "draft"),
+      typed: (s) => (s === "EMPTY" ? "" : s.startsWith("TYPED:") ? s.slice(6) : null),
+      pasted: () => {
+        pastedCalls++;
+        return pastedResult;
+      },
     };
 
     muxer.onSendInput = (id, req, m) => {
-      if (req.text) m.screens[id] = `TYPED:${req.text}`;
+      if (req.text) m.screens[id] = "AMBIGUOUS";
     };
 
     const service = new ChatService(muxer, {
@@ -236,7 +240,7 @@ describe("sendMessage safety guards & terminal input verification", () => {
       resolveAgent: () => ({ info: { id: "timed", name: "Timed" }, agent }),
     });
 
-    // When pasted returns false -> Enter is withheld with code: "unclear", noEnter: true
+    // 1. When typed(afterScreen) is null (ambiguous) and pasted returns false -> Enter is withheld
     let err: unknown = null;
     try {
       await service.sendMessage("t1", "hello world");
@@ -247,17 +251,38 @@ describe("sendMessage safety guards & terminal input verification", () => {
     expect((err as ChatServiceError).code).toBe("unclear");
     expect((err as ChatServiceError).noEnter).toBe(true);
     expect(sleeps).toContain(100);
+    expect(pastedCalls).toBeGreaterThan(0);
     expect(muxer.inputs).toEqual([{ id: "t1", req: { text: "hello world" } }]);
 
-    // When pasted returns true -> pastes, waits 100ms, then sends Enter
+    // 2. When typed(afterScreen) is null and pasted returns true -> pastes, waits 100ms, sends Enter
     muxer.screens["t1"] = "EMPTY";
     muxer.inputs = [];
     sleeps.length = 0;
+    pastedCalls = 0;
     pastedResult = true;
 
     const res = await service.sendMessage("t1", "hello world");
     expect(res).toEqual({ ok: true });
     expect(sleeps).toContain(100);
+    expect(pastedCalls).toBe(1);
+    expect(muxer.inputs).toEqual([
+      { id: "t1", req: { text: "hello world" } },
+      { id: "t1", req: { keys: ["Enter"] } },
+    ]);
+
+    // 3. When typed(afterScreen) positively matches -> succeeds without letting pasted override to false
+    muxer.screens["t1"] = "EMPTY";
+    muxer.inputs = [];
+    sleeps.length = 0;
+    pastedCalls = 0;
+    pastedResult = false;
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = `TYPED:${req.text}`;
+    };
+
+    const typedRes = await service.sendMessage("t1", "hello world");
+    expect(typedRes).toEqual({ ok: true });
+    expect(pastedCalls).toBe(0);
     expect(muxer.inputs).toEqual([
       { id: "t1", req: { text: "hello world" } },
       { id: "t1", req: { keys: ["Enter"] } },
@@ -266,6 +291,191 @@ describe("sendMessage safety guards & terminal input verification", () => {
     // matchesPastedText handles paste summaries and normalized text
     expect(matchesPastedText("[paste #1 +12 lines]", "line1\nline2")).toBe(true);
     expect(matchesPastedText("completely different", "hello world")).toBe(false);
+  });
+
+  it("verifies real agy working-turn pastes via typed() with settle polling while preserving safety guards", async () => {
+    const agy = agentOf("agy");
+    expect(agy).toBeDefined();
+    expect(agy?.typed).toBeDefined();
+    expect(agy?.pasted).toBeDefined();
+
+    const rule = "─".repeat(48);
+    const makeAgyScreen = (headerLines: string[], promptLine: string, footer = "esc to cancel        Gemini 2.5 Pro") =>
+      [...headerLines, rule, promptLine, rule, footer].join("\n");
+
+    const beforeWorking = makeAgyScreen(["⠋ Running tests (10s)"], ">");
+    const afterWorking = makeAgyScreen(
+      ["⠙ Running tests (11s)", "  24 pass, 0 fail"],
+      "> check the failing log",
+    );
+
+    // Confirm the real agy.pasted() returns false because lines above prompt changed while working,
+    // whereas agy.typed() cleanly identifies the pasted prompt text.
+    expect(agy!.pasted!(beforeWorking, afterWorking, "check the failing log")).toBe(false);
+    expect(agy!.typed!(afterWorking)).toBe("check the failing log");
+
+    const tab = makeTab("agy-1", {
+      app: "agy",
+      status: { state: "working" },
+      foreground: { pid: 2001, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+    });
+    const muxer = new ScriptedMuxer([tab], { "agy-1": beforeWorking });
+    const sleeps: number[] = [];
+
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = afterWorking;
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: agy! }),
+    });
+
+    // 1. Working turn with spinner/output changes above prompt -> succeeds via typed()
+    const ok = await service.sendMessage("agy-1", "check the failing log");
+    expect(ok).toEqual({ ok: true });
+    expect(muxer.inputs).toEqual([
+      { id: "agy-1", req: { text: "check the failing log" } },
+      { id: "agy-1", req: { keys: ["Enter"] } },
+    ]);
+
+    // 2. Delayed echo -> bounded settle polling succeeds once typed() shows the pasted text
+    muxer.screens["agy-1"] = beforeWorking;
+    muxer.inputs = [];
+    sleeps.length = 0;
+    let readsAfterPaste = 0;
+    const origGetScreen = muxer.getScreen.bind(muxer);
+    let pasted = false;
+    muxer.onSendInput = (_id, req) => {
+      if (req.text) pasted = true;
+    };
+    muxer.getScreen = async (id: string) => {
+      if (pasted) {
+        readsAfterPaste++;
+        if (readsAfterPaste >= 3) {
+          muxer.screens[id] = afterWorking;
+        }
+      }
+      return origGetScreen(id);
+    };
+
+    const settled = await service.sendMessage("agy-1", "check the failing log");
+    expect(settled).toEqual({ ok: true });
+    expect(readsAfterPaste).toBe(3);
+    expect(sleeps.filter((ms) => ms === 50)).toHaveLength(2);
+    expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Enter"] });
+
+    // Restore getScreen for remaining cases
+    muxer.getScreen = origGetScreen;
+
+    // 3. Stopped-job ambiguous prompt (typed() returns null) -> falls back to agy.pasted()
+    const beforeStoppedJob = [
+      rule,
+      "> previous stopped prompt",
+      rule,
+      ">",
+      rule,
+      "? for shortcuts      Gemini 2.5 Pro",
+    ].join("\n");
+    const afterStoppedJobValid = [
+      rule,
+      "> previous stopped prompt",
+      rule,
+      "> resume task",
+      rule,
+      "                     Gemini 2.5 Pro",
+    ].join("\n");
+    const afterStoppedJobBad = [
+      rule,
+      "> previous stopped prompt (mutated)",
+      rule,
+      "> resume task",
+      rule,
+      "                     Gemini 2.5 Pro",
+    ].join("\n");
+
+    expect(agy!.typed!(afterStoppedJobValid)).toBeNull();
+    expect(agy!.pasted!(beforeStoppedJob, afterStoppedJobValid, "resume task")).toBe(true);
+    expect(agy!.typed!(afterStoppedJobBad)).toBeNull();
+    expect(agy!.pasted!(beforeStoppedJob, afterStoppedJobBad, "resume task")).toBe(false);
+
+    // 3a. Valid stopped-job paste -> succeeds via pasted() === true
+    muxer.screens["agy-1"] = beforeStoppedJob;
+    muxer.inputs = [];
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = afterStoppedJobValid;
+    };
+    expect(await service.sendMessage("agy-1", "resume task")).toEqual({ ok: true });
+    expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Enter"] });
+
+    // 3b. Invalid stopped-job paste -> withholds Enter via pasted() === false
+    muxer.screens["agy-1"] = beforeStoppedJob;
+    muxer.inputs = [];
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = afterStoppedJobBad;
+    };
+    let stoppedErr: unknown = null;
+    try {
+      await service.sendMessage("agy-1", "resume task");
+    } catch (e) {
+      stoppedErr = e;
+    }
+    expect(stoppedErr).toBeInstanceOf(ChatServiceError);
+    expect((stoppedErr as ChatServiceError).status).toBe(409);
+    expect((stoppedErr as ChatServiceError).noEnter).toBe(true);
+    expect(muxer.inputs).toEqual([{ id: "agy-1", req: { text: "resume task" } }]);
+
+    // 4. Mismatched/corrupted prompt text after settle retries -> withholds Enter
+    const afterCorrupted = makeAgyScreen(
+      ["⠙ Running tests (11s)"],
+      "> totally different text",
+    );
+    muxer.screens["agy-1"] = beforeWorking;
+    muxer.inputs = [];
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = afterCorrupted;
+    };
+    let mismatchErr: unknown = null;
+    try {
+      await service.sendMessage("agy-1", "check the failing log");
+    } catch (e) {
+      mismatchErr = e;
+    }
+    expect(mismatchErr).toBeInstanceOf(ChatServiceError);
+    expect((mismatchErr as ChatServiceError).status).toBe(409);
+    expect((mismatchErr as ChatServiceError).noEnter).toBe(true);
+    expect(muxer.inputs).toEqual([{ id: "agy-1", req: { text: "check the failing log" } }]);
+
+    // 5. Prompt disappeared (modal replaced prompt) -> withholds Enter
+    const modalScreen = "PERMISSION MODAL\nPress 1 to allow";
+    const modalAgent: Agent = {
+      id: "modal-check",
+      name: "ModalCheck",
+      shell: "",
+      entersAfter: 10,
+      input: (s) => (s === "EMPTY" ? "empty" : null),
+      typed: (s) => (s === "EMPTY" ? "" : null),
+    };
+    const modalMuxer = new ScriptedMuxer([tab], { "agy-1": "EMPTY" });
+    modalMuxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = modalScreen;
+    };
+    const modalService = new ChatService(modalMuxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "modal-check", name: "ModalCheck" }, agent: modalAgent }),
+    });
+    let disappearedErr: unknown = null;
+    try {
+      await modalService.sendMessage("agy-1", "hello");
+    } catch (e) {
+      disappearedErr = e;
+    }
+    expect(disappearedErr).toBeInstanceOf(ChatServiceError);
+    expect((disappearedErr as ChatServiceError).status).toBe(409);
+    expect((disappearedErr as ChatServiceError).noEnter).toBe(true);
+    expect(modalMuxer.inputs).toEqual([{ id: "agy-1", req: { text: "hello" } }]);
   });
 
   it("handles slash command completion safety (hasRow, takes, writesDown, opensList: anywhere) and @skill picks", async () => {

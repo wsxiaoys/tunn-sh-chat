@@ -121,7 +121,7 @@ export function reconcilePendingMessages(
 
   const next: PendingMessage[] = [];
   for (const msg of list) {
-    if (msg.paneId !== paneId || msg.state === "failed") {
+    if (msg.paneId !== paneId) {
       next.push(msg);
       continue;
     }
@@ -132,6 +132,27 @@ export function reconcilePendingMessages(
 
     const want = normalizeText(msg.text);
     let matchedIndex = -1;
+
+    if (msg.state === "failed") {
+      // Reconcile a failed pending message only if an exact normalized text match
+      // lands as a new user entry at/after baseline with a compatible timestamp.
+      for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
+        if (isTaken(i)) continue;
+        const entry = userEntries[i]!;
+        const timeOk = entry.at === null || entry.at >= msg.sentAt - CLOCK_SKEW_GRACE_MS;
+        if (timeOk && normalizeText(entry.text) === want) {
+          matchedIndex = i;
+          break;
+        }
+      }
+      if (matchedIndex !== -1) {
+        consumed.add(matchedIndex);
+        consumedIds.push(userEntries[matchedIndex]!.id);
+        continue;
+      }
+      next.push(msg);
+      continue;
+    }
 
     // 1. Exact text match in user entries arriving after pre-send baseline
     for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
@@ -184,7 +205,7 @@ export function reconcilePendingMessages(
   // Advance baseline and remember consumed entry IDs on remaining in-flight messages
   // for this pane so subsequent SSE ticks cannot re-match already-reconciled entries.
   return next.map((msg) => {
-    if (msg.paneId !== paneId || msg.state === "failed") return msg;
+    if (msg.paneId !== paneId) return msg;
     let nextBaseline = msg.baselineUserCount;
     while (consumed.has(nextBaseline)) {
       nextBaseline++;

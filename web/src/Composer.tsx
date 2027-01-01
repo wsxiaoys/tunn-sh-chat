@@ -616,11 +616,21 @@ export function Composer({
         )}
 
         {showQueueStrip && (
-          <div className="queue-strip" role="region" aria-label="Queued messages">
+          <div
+            className={`queue-strip${queue.length === 0 ? " queue-strip-compact" : ""}`}
+            role="region"
+            aria-label="Queued messages"
+          >
             <div className="queue-strip-head">
               <div className="queue-strip-meta">
                 <span className="queue-strip-title">
-                  {effectiveQueueCount === 1 ? "Queued" : `Queued (${effectiveQueueCount})`}
+                  {queue.length === 0
+                    ? effectiveQueueCount === 1
+                      ? "1 message queued"
+                      : `${effectiveQueueCount} messages queued`
+                    : effectiveQueueCount === 1
+                      ? "Queued"
+                      : `Queued (${effectiveQueueCount})`}
                 </span>
                 {queueClears && (
                   <>
