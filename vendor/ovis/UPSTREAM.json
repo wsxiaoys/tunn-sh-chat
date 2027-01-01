@@ -1,0 +1,17 @@
+{
+  "repository": "https://github.com/ovis-sh/ovis",
+  "license": "MIT",
+  "commit": "54193afb890e263a3cd97278c5734a1d2cb7b189",
+  "paths": [
+    "packages/agents",
+    "packages/wire"
+  ],
+  "excluded": [
+    "recordings/",
+    "*.test.ts",
+    "*.property.test.ts",
+    "*.fixture.*",
+    "tsconfig*.json"
+  ],
+  "syncedAt": "2027-01-01T05:41:04Z"
+}

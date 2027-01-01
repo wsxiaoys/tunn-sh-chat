@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>tunn-chat</title>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var explicit = params.get("theme");
+        var saved = null;
+        try { saved = localStorage.getItem("tunn-chat-theme"); } catch (e) {}
+        var theme = explicit === "dark" || explicit === "light"
+          ? explicit
+          : (saved === "dark" || saved === "light"
+              ? saved
+              : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

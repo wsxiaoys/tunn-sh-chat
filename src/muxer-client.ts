@@ -1,0 +1,263 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export interface MuxerTabStatus {
+  state: string;
+  kind?: string;
+  msg?: string;
+  since?: string;
+}
+
+export interface MuxerForeground {
+  pid?: number;
+  name?: string;
+  argv?: string[];
+  cwd?: string;
+}
+
+export interface MuxerTab {
+  id: string;
+  title: string;
+  app: string;
+  workspace: string;
+  workspace_label: string;
+  cwd: string;
+  cwd_label: string;
+  active: boolean;
+  status?: MuxerTabStatus;
+  foreground?: MuxerForeground;
+}
+
+export interface MuxerTabsResponse {
+  muxer: string;
+  tabs: MuxerTab[];
+}
+
+export interface MuxerScreenResponse {
+  id: string;
+  ansi: boolean;
+  screen: string;
+}
+
+export interface MuxerInputRequest {
+  text?: string;
+  keys?: string[];
+  submit?: boolean;
+  interrupt?: boolean;
+}
+
+export interface MuxerInputResponse {
+  ok: boolean;
+}
+
+export type MuxerErrorKind =
+  | "offline"
+  | "not_found"
+  | "not_implemented"
+  | "bad_request"
+  | "http_error"
+  | "invalid_response";
+
+export class MuxerClientError extends Error {
+  readonly kind: MuxerErrorKind;
+  readonly status?: number;
+  readonly sockPath: string;
+
+  constructor(
+    kind: MuxerErrorKind,
+    message: string,
+    sockPath: string,
+    status?: number,
+  ) {
+    super(message);
+    this.name = "MuxerClientError";
+    this.kind = kind;
+    this.sockPath = sockPath;
+    this.status = status;
+  }
+}
+
+export const SUPPORTED_MUXER_KEYS = new Map<string, string>([
+  ["enter", "Enter"],
+  ["return", "Enter"],
+  ["esc", "Escape"],
+  ["escape", "Escape"],
+  ["up", "Up"],
+  ["down", "Down"],
+  ["left", "Left"],
+  ["right", "Right"],
+  ["tab", "Tab"],
+  ["backspace", "Backspace"],
+  ["bspace", "Backspace"],
+  ["space", "Space"],
+  ["ctrl-c", "Ctrl-C"],
+  ["c-c", "Ctrl-C"],
+  ["ctrl-d", "Ctrl-D"],
+  ["c-d", "Ctrl-D"],
+  ["ctrl-u", "Ctrl-U"],
+  ["c-u", "Ctrl-U"],
+  ["ctrl-k", "Ctrl-K"],
+  ["c-k", "Ctrl-K"],
+]);
+
+/** Normalize a key name into the canonical key token accepted by POST /v1/muxer/tabs/{id}/input. */
+export function normalizeMuxerKey(key: string): string | null {
+  return SUPPORTED_MUXER_KEYS.get(key.trim().toLowerCase()) ?? null;
+}
+
+/**
+ * Resolve the local tunn.sh daemon Unix control socket path:
+ * 1. explicit `--sock <path>` or `TUNN_DAEMON_SOCK`
+ * 2. `$TUNN_STATE/daemon.sock`
+ * 3. `$XDG_STATE_HOME/tunn.sh/daemon.sock` (fallback `~/.local/state/tunn.sh/daemon.sock`)
+ */
+export function resolveDaemonSock(
+  explicitSock?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): string {
+  const explicit = explicitSock?.trim();
+  if (explicit) return explicit;
+
+  const envSock = env["TUNN_DAEMON_SOCK"]?.trim();
+  if (envSock) return envSock;
+
+  const tunnState = env["TUNN_STATE"]?.trim();
+  if (tunnState) return join(tunnState, "daemon.sock");
+
+  const xdgState = env["XDG_STATE_HOME"]?.trim();
+  if (xdgState) return join(xdgState, "tunn.sh", "daemon.sock");
+
+  return join(home, ".local", "state", "tunn.sh", "daemon.sock");
+}
+
+export interface MuxerClientOptions {
+  sockPath?: string;
+  timeoutMs?: number;
+}
+
+export interface MuxerClientLike {
+  readonly sockPath: string;
+  listTabs(): Promise<MuxerTabsResponse>;
+  getScreen(tabId: string, opts?: { ansi?: boolean }): Promise<MuxerScreenResponse>;
+  sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse>;
+}
+
+/**
+ * Minimal HTTP-over-Unix-socket client for tunn.sh daemon.sock `/v1/muxer/*`.
+ * Keeps tunn-sh-chat completely decoupled from individual terminal multiplexers.
+ */
+export class MuxerClient implements MuxerClientLike {
+  readonly sockPath: string;
+  readonly #timeoutMs: number;
+
+  constructor(options: MuxerClientOptions = {}) {
+    this.sockPath = resolveDaemonSock(options.sockPath);
+    this.#timeoutMs = options.timeoutMs ?? 5_000;
+  }
+
+  async listTabs(): Promise<MuxerTabsResponse> {
+    const data = await this.#request<unknown>("GET", "/v1/muxer/tabs");
+    if (!data || typeof data !== "object" || !Array.isArray((data as Record<string, unknown>)["tabs"])) {
+      throw new MuxerClientError(
+        "invalid_response",
+        "Invalid /v1/muxer/tabs response payload",
+        this.sockPath,
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    return {
+      muxer: typeof obj["muxer"] === "string" ? obj["muxer"] : "",
+      tabs: obj["tabs"] as MuxerTab[],
+    };
+  }
+
+  async getScreen(tabId: string, opts: { ansi?: boolean } = {}): Promise<MuxerScreenResponse> {
+    const ansi = opts.ansi ?? true;
+    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}/screen${ansi ? "?ansi=1" : ""}`;
+    const data = await this.#request<unknown>("GET", path);
+    if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["screen"] !== "string") {
+      throw new MuxerClientError(
+        "invalid_response",
+        `Invalid screen response for tab ${tabId}`,
+        this.sockPath,
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    return {
+      id: typeof obj["id"] === "string" ? obj["id"] : tabId,
+      ansi: Boolean(obj["ansi"]),
+      screen: obj["screen"] as string,
+    };
+  }
+
+  async sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse> {
+    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}/input`;
+    const data = await this.#request<unknown>("POST", path, req);
+    if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["ok"] !== "boolean") {
+      throw new MuxerClientError(
+        "invalid_response",
+        `Invalid input response for tab ${tabId}`,
+        this.sockPath,
+      );
+    }
+    return { ok: Boolean((data as Record<string, unknown>)["ok"]) };
+  }
+
+  async #request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+    let response: Response;
+    try {
+      response = await fetch(`http://localhost${path}`, {
+        method,
+        unix: this.sockPath,
+        headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(this.#timeoutMs),
+      } as RequestInit & { unix: string });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new MuxerClientError(
+        "offline",
+        `Unable to reach daemon socket ${this.sockPath}: ${msg}`,
+        this.sockPath,
+      );
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!response.ok) {
+      const serverErr =
+        parsed && typeof parsed === "object" && typeof (parsed as Record<string, unknown>)["error"] === "string"
+          ? ((parsed as Record<string, unknown>)["error"] as string)
+          : rawText.trim() || response.statusText || `HTTP ${response.status}`;
+
+      const kind: MuxerErrorKind =
+        response.status === 404
+          ? "not_found"
+          : response.status === 501
+            ? "not_implemented"
+            : response.status === 400
+              ? "bad_request"
+              : "http_error";
+      throw new MuxerClientError(kind, serverErr, this.sockPath, response.status);
+    }
+
+    if (parsed === null) {
+      throw new MuxerClientError(
+        "invalid_response",
+        `Empty or non-JSON response from ${path}`,
+        this.sockPath,
+        response.status,
+      );
+    }
+    return parsed as T;
+  }
+}
