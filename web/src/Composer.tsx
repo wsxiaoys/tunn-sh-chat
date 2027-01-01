@@ -58,6 +58,26 @@ export function composeMessageWithAttachments(
   return `${body}\n${refs.join(" ")}`;
 }
 
+export const MAX_COMPOSER_HEIGHT_PX = 192;
+
+export interface TextareaHeightLike {
+  readonly clientWidth: number;
+  readonly scrollHeight: number;
+  style: {
+    height: string;
+  };
+}
+
+export function syncTextareaHeight(ta: TextareaHeightLike, draft: string): void {
+  if (draft.length === 0 || ta.clientWidth <= 0) {
+    ta.style.height = "";
+    return;
+  }
+  ta.style.height = "auto";
+  const nextHeight = Math.min(ta.scrollHeight, MAX_COMPOSER_HEIGHT_PX);
+  ta.style.height = nextHeight > 0 ? `${nextHeight}px` : "";
+}
+
 export function Composer({
   paneId,
   draft,
@@ -108,6 +128,8 @@ export function Composer({
   const dragDepthRef = useRef(0);
   const paneIdRef = useRef<string | null>(paneId);
   paneIdRef.current = paneId;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
@@ -197,9 +219,25 @@ export function Composer({
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 192)}px`;
+    syncTextareaHeight(ta, draft);
   }, [draft, paneId]);
+
+  // Recalculate textarea height on width changes (e.g., Offstage 0px -> 390px reveal or rotation)
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta || typeof ResizeObserver === "undefined") return;
+    let lastWidth = ta.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = ta.clientWidth;
+      if (nextWidth === lastWidth) return;
+      lastWidth = nextWidth;
+      syncTextareaHeight(ta, draftRef.current);
+    });
+    ro.observe(ta);
+    return () => {
+      ro.disconnect();
+    };
+  }, []);
 
   // Desktop-only auto-focus on pane switch (never pop soft keyboard on touch/mobile)
   useEffect(() => {
