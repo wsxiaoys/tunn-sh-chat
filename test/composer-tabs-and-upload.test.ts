@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../web/src/Composer.tsx";
-import { UploadIcon } from "../web/src/Icons.tsx";
+import { PlusIcon } from "../web/src/Icons.tsx";
 
 function baseComposerProps(
   overrides: Partial<React.ComponentProps<typeof Composer>> = {},
@@ -26,22 +26,20 @@ function baseComposerProps(
   };
 }
 
-describe("UploadIcon", () => {
-  it("renders a crisp 24x24 upload tray SVG with expected stroke attributes", () => {
-    const html = renderToStaticMarkup(React.createElement(UploadIcon, { size: 16 }));
+describe("PlusIcon", () => {
+  it("renders a crisp 16x16 plus SVG with expected stroke attributes", () => {
+    const html = renderToStaticMarkup(React.createElement(PlusIcon, { size: 16 }));
     expect(html).toContain('width="16"');
     expect(html).toContain('height="16"');
-    expect(html).toContain('viewBox="0 0 24 24"');
-    expect(html).toContain('stroke-width="1.9"');
+    expect(html).toContain('viewBox="0 0 16 16"');
+    expect(html).toContain('stroke-width="1.75"');
     expect(html).toContain('stroke-linecap="round"');
     expect(html).toContain('stroke-linejoin="round"');
-    expect(html).toContain('d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"');
-    expect(html).toContain('points="17 8 12 3 7 8"');
-    expect(html).toContain('<line x1="12" y1="3" x2="12" y2="15"></line>');
+    expect(html).toContain('d="M8 3.25v9.5M3.25 8h9.5"');
   });
 });
 
-describe("Composer [N] Tabs button and UploadIcon", () => {
+describe("Composer [N] Tabs button and PlusIcon", () => {
   it("renders the bottom-left [N] Tabs link in embed mode when tabCount is provided", () => {
     const html = renderToStaticMarkup(
       React.createElement(Composer, baseComposerProps({ embed: true, tabCount: 3 })),
@@ -100,18 +98,23 @@ describe("Composer [N] Tabs button and UploadIcon", () => {
     expect(desktopHtml).not.toContain("/__tunn_tabs");
   });
 
-  it("renders crisp 24x24 UploadIcon (size 16) inside .attach-btn instead of PaperclipIcon", () => {
+  it("renders crisp 16x16 PlusIcon (size 16) inside .attach-btn instead of UploadIcon or PaperclipIcon", () => {
     const html = renderToStaticMarkup(
       React.createElement(Composer, baseComposerProps({ embed: false })),
     );
 
-    const attachMatch = /<button[^>]*class="attach-btn"[^>]*>([\s\S]*?)<\/button>/.exec(html);
+    const attachMatch = /<button([^>]*)class="attach-btn"([^>]*)>([\s\S]*?)<\/button>/.exec(html);
     expect(attachMatch).not.toBeNull();
-    const attachInner = attachMatch![1]!;
+    const attachAttrs = `${attachMatch![1]!}${attachMatch![2]!}`;
+    const attachInner = attachMatch![3]!;
+    expect(attachAttrs).toContain('aria-label="Attach image or file"');
+    expect(attachAttrs).toContain('title="Attach image or file"');
     expect(attachInner).toContain('width="16"');
     expect(attachInner).toContain('height="16"');
-    expect(attachInner).toContain('viewBox="0 0 24 24"');
-    expect(attachInner).toContain('points="17 8 12 3 7 8"');
-    expect(attachInner).not.toContain('viewBox="0 0 16 16"');
+    expect(attachInner).toContain('viewBox="0 0 16 16"');
+    expect(attachInner).toContain('stroke-width="1.75"');
+    expect(attachInner).toContain('d="M8 3.25v9.5M3.25 8h9.5"');
+    expect(attachInner).not.toContain('viewBox="0 0 24 24"');
+    expect(attachInner).not.toContain('M12.25 7.25');
   });
 });
