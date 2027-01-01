@@ -5,6 +5,7 @@ export interface MuxerTabStatus {
   state: string;
   kind?: string;
   msg?: string;
+  prev_msg?: boolean;
   since?: string;
 }
 
@@ -91,12 +92,16 @@ export const SUPPORTED_MUXER_KEYS = new Map<string, string>([
   ["bspace", "Backspace"],
   ["space", "Space"],
   ["ctrl-c", "Ctrl-C"],
+  ["ctrl+c", "Ctrl-C"],
   ["c-c", "Ctrl-C"],
   ["ctrl-d", "Ctrl-D"],
+  ["ctrl+d", "Ctrl-D"],
   ["c-d", "Ctrl-D"],
   ["ctrl-u", "Ctrl-U"],
+  ["ctrl+u", "Ctrl-U"],
   ["c-u", "Ctrl-U"],
   ["ctrl-k", "Ctrl-K"],
+  ["ctrl+k", "Ctrl-K"],
   ["c-k", "Ctrl-K"],
 ]);
 
@@ -131,9 +136,13 @@ export function resolveDaemonSock(
   return join(home, ".local", "state", "tunn.sh", "daemon.sock");
 }
 
+export const DEFAULT_MUXER_TIMEOUT_MS = 5_000;
+export const DEFAULT_MUXER_INPUT_TIMEOUT_MS = 15_000;
+
 export interface MuxerClientOptions {
   sockPath?: string;
   timeoutMs?: number;
+  inputTimeoutMs?: number;
 }
 
 export interface MuxerClientLike {
@@ -150,10 +159,21 @@ export interface MuxerClientLike {
 export class MuxerClient implements MuxerClientLike {
   readonly sockPath: string;
   readonly #timeoutMs: number;
+  readonly #inputTimeoutMs: number;
 
   constructor(options: MuxerClientOptions = {}) {
     this.sockPath = resolveDaemonSock(options.sockPath);
-    this.#timeoutMs = options.timeoutMs ?? 5_000;
+    this.#timeoutMs = options.timeoutMs ?? DEFAULT_MUXER_TIMEOUT_MS;
+    this.#inputTimeoutMs =
+      options.inputTimeoutMs ?? options.timeoutMs ?? DEFAULT_MUXER_INPUT_TIMEOUT_MS;
+  }
+
+  get timeoutMs(): number {
+    return this.#timeoutMs;
+  }
+
+  get inputTimeoutMs(): number {
+    return this.#inputTimeoutMs;
   }
 
   async listTabs(): Promise<MuxerTabsResponse> {
@@ -193,7 +213,7 @@ export class MuxerClient implements MuxerClientLike {
 
   async sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse> {
     const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}/input`;
-    const data = await this.#request<unknown>("POST", path, req);
+    const data = await this.#request<unknown>("POST", path, req, this.#inputTimeoutMs);
     if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["ok"] !== "boolean") {
       throw new MuxerClientError(
         "invalid_response",
@@ -204,7 +224,12 @@ export class MuxerClient implements MuxerClientLike {
     return { ok: Boolean((data as Record<string, unknown>)["ok"]) };
   }
 
-  async #request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  async #request<T>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    timeoutMs: number = this.#timeoutMs,
+  ): Promise<T> {
     let response: Response;
     try {
       response = await fetch(`http://localhost${path}`, {
@@ -212,7 +237,7 @@ export class MuxerClient implements MuxerClientLike {
         unix: this.sockPath,
         headers: body !== undefined ? { "content-type": "application/json" } : undefined,
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(this.#timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs),
       } as RequestInit & { unix: string });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

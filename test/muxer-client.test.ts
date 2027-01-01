@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_MUXER_INPUT_TIMEOUT_MS,
+  DEFAULT_MUXER_TIMEOUT_MS,
   MuxerClient,
   MuxerClientError,
   type MuxerInputRequest,
@@ -84,6 +86,10 @@ describe("normalizeMuxerKey", () => {
     expect(normalizeMuxerKey("enter")).toBe("Enter");
     expect(normalizeMuxerKey("ESC")).toBe("Escape");
     expect(normalizeMuxerKey("c-c")).toBe("Ctrl-C");
+    expect(normalizeMuxerKey("ctrl+c")).toBe("Ctrl-C");
+    expect(normalizeMuxerKey("ctrl+d")).toBe("Ctrl-D");
+    expect(normalizeMuxerKey("ctrl+u")).toBe("Ctrl-U");
+    expect(normalizeMuxerKey("ctrl+k")).toBe("Ctrl-K");
     expect(normalizeMuxerKey("Backspace")).toBe("Backspace");
     expect(normalizeMuxerKey("bad-key")).toBeNull();
   });
@@ -193,5 +199,89 @@ describe("MuxerClient over Unix domain socket", () => {
     }
     expect(caught).toBeInstanceOf(MuxerClientError);
     expect((caught as MuxerClientError).kind).toBe("offline");
+  });
+
+  it("uses 15s default timeout for sendInput (vs 5s for reads) while respecting explicit overrides", async () => {
+    const dir = makeTempDir("tunn-chat-timeout-");
+    const sockPath = join(dir, "daemon.sock");
+    let delayInputMs = 0;
+
+    const server = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+          return Response.json({
+            muxer: "fake-mux",
+            tabs: [
+              {
+                id: "t1",
+                title: "agy",
+                app: "agy",
+                workspace: "ws",
+                workspace_label: "dev",
+                cwd: "/tmp",
+                cwd_label: "tmp",
+                active: true,
+                status: { state: "working", msg: "Old turn reply", prev_msg: true },
+              },
+            ],
+          });
+        }
+        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/t1/screen") {
+          return Response.json({ id: "t1", ansi: true, screen: "ok" });
+        }
+        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs/t1/input") {
+          if (delayInputMs > 0) await Bun.sleep(delayInputMs);
+          return Response.json({ ok: true });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    const recordedTimeouts: number[] = [];
+    const origTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = ((ms: number) => {
+      recordedTimeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    }) as typeof AbortSignal.timeout;
+
+    try {
+      const defaultClient = new MuxerClient({ sockPath });
+      expect(defaultClient.timeoutMs).toBe(DEFAULT_MUXER_TIMEOUT_MS);
+      expect(defaultClient.timeoutMs).toBe(5_000);
+      expect(defaultClient.inputTimeoutMs).toBe(DEFAULT_MUXER_INPUT_TIMEOUT_MS);
+      expect(defaultClient.inputTimeoutMs).toBe(15_000);
+
+      const listed = await defaultClient.listTabs();
+      expect(listed.tabs[0]?.status?.prev_msg).toBe(true);
+      await defaultClient.getScreen("t1");
+      await defaultClient.sendInput("t1", { text: "hello", submit: true });
+
+      expect(recordedTimeouts).toEqual([5_000, 5_000, 15_000]);
+
+      // Explicit timeoutMs override is respected for both reads and sendInput
+      const fastClient = new MuxerClient({ sockPath, timeoutMs: 80 });
+      expect(fastClient.timeoutMs).toBe(80);
+      expect(fastClient.inputTimeoutMs).toBe(80);
+
+      delayInputMs = 250;
+      let err: unknown = null;
+      try {
+        await fastClient.sendInput("t1", { text: "slow", submit: true });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(MuxerClientError);
+      expect((err as MuxerClientError).kind).toBe("offline");
+
+      // Explicit inputTimeoutMs overrides only sendInput
+      const splitClient = new MuxerClient({ sockPath, timeoutMs: 1_000, inputTimeoutMs: 4_000 });
+      expect(splitClient.timeoutMs).toBe(1_000);
+      expect(splitClient.inputTimeoutMs).toBe(4_000);
+    } finally {
+      AbortSignal.timeout = origTimeout;
+      server.stop(true);
+    }
   });
 });

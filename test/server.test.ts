@@ -79,6 +79,18 @@ describe("HTTP & SSE Server", () => {
         status: { state: "idle" },
         foreground: { pid: 888, name: "claude", argv: ["claude"], cwd: repoDir },
       },
+      {
+        id: "t-shell",
+        title: "zsh",
+        app: "",
+        workspace: "ws-1",
+        workspace_label: "workstation-a",
+        cwd: repoDir,
+        cwd_label: "demo-repo",
+        active: false,
+        status: { state: "idle" },
+        foreground: { pid: 889, name: "zsh", argv: ["-zsh"], cwd: repoDir },
+      },
     ];
 
     const fakeDaemon = Bun.serve({
@@ -92,7 +104,11 @@ describe("HTTP & SSE Server", () => {
           screenRequests++;
           return Response.json({ id: "t15g", ansi: true, screen: "Pong from assistant." });
         }
-        if (url.pathname === "/v1/muxer/tabs/t15g/input" && req.method === "POST") {
+        if (
+          (url.pathname === "/v1/muxer/tabs/t15g/input" ||
+            url.pathname === "/v1/muxer/tabs/t-shell/input") &&
+          req.method === "POST"
+        ) {
           inputs.push((await req.json()) as MuxerInputRequest);
           return Response.json({ ok: true });
         }
@@ -120,7 +136,7 @@ describe("HTTP & SSE Server", () => {
       const panesRes = await fetch(`${srv.url}/api/panes`);
       expect(panesRes.status).toBe(200);
       const panes = (await panesRes.json()) as { panes: Array<{ id: string; has_transcript: boolean }> };
-      expect(panes.panes).toHaveLength(1);
+      expect(panes.panes).toHaveLength(2);
       expect(panes.panes[0]?.has_transcript).toBe(true);
       expect(screenRequests).toBe(0);
 
@@ -214,13 +230,21 @@ describe("HTTP & SSE Server", () => {
       });
       expect(emptySend.status).toBe(400);
 
-      // Action (interrupt & keys)
+      // Action (interrupt uses Escape for Claude Code, Ctrl-C fallback for plain shell)
       const interruptRes = await fetch(`${srv.url}/api/panes/t15g/action`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ interrupt: true }),
       });
       expect(interruptRes.status).toBe(200);
+      expect(inputs.at(-1)).toEqual({ keys: ["Escape"] });
+
+      const shellInterruptRes = await fetch(`${srv.url}/api/panes/t-shell/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ interrupt: true }),
+      });
+      expect(shellInterruptRes.status).toBe(200);
       expect(inputs.at(-1)).toEqual({ interrupt: true });
 
       const keyRes = await fetch(`${srv.url}/api/panes/t15g/action`, {

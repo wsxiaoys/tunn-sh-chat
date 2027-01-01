@@ -108,7 +108,12 @@ function writeStoredDraft(paneId: string, value: string, memory: Map<string, str
   }
 }
 
-function entriesSignature(entries: readonly ChatEntry[]): string {
+export interface EntriesBaseline {
+  paneId: string | null;
+  sig: string;
+}
+
+export function entriesSignature(entries: readonly ChatEntry[]): string {
   const last = entries.at(-1);
   if (!last) return "0";
   const tailLen =
@@ -118,6 +123,24 @@ function entriesSignature(entries: readonly ChatEntry[]): string {
         ? `${last.ok}:${last.tool_detail?.output?.length ?? 0}`
         : last.changed.length;
   return `${entries.length}:${last.id}:${tailLen}`;
+}
+
+export function hasConversationAdvanced(
+  prev: EntriesBaseline,
+  paneId: string,
+  nextSig: string,
+): boolean {
+  return prev.paneId === paneId && prev.sig !== "" && prev.sig !== nextSig;
+}
+
+export function resolveActionErrorOnSnapshot(
+  currentError: string | null,
+  prev: EntriesBaseline,
+  paneId: string,
+  nextSig: string,
+): string | null {
+  if (currentError === null) return null;
+  return hasConversationAdvanced(prev, paneId, nextSig) ? null : currentError;
 }
 
 export interface ViewportStyleTarget {
@@ -346,6 +369,7 @@ export function App() {
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
+      setActionError(null);
       if (route.paneId) {
         writeStoredDraft(route.paneId, next, draftsRef.current);
       }
@@ -543,14 +567,12 @@ export function App() {
 
       const nextSig = entriesSignature(data.entries);
       const prev = lastSigRef.current;
-      if (
-        prev.paneId === currentPaneId &&
-        prev.sig !== "" &&
-        prev.sig !== nextSig &&
-        !stickRef.current
-      ) {
+      if (hasConversationAdvanced(prev, currentPaneId, nextSig) && !stickRef.current) {
         setHasNewOutput(true);
       }
+      setActionError((prevErr) =>
+        resolveActionErrorOnSnapshot(prevErr, prev, currentPaneId, nextSig),
+      );
       lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
 
       chatCache.set(currentPaneId, data);
@@ -827,6 +849,7 @@ export function App() {
       const target = pendingMessages.find((m) => m.id === pendingId);
       if (!target) return;
       const entries = chat?.pane.id === target.paneId ? chat.entries : [];
+      setActionError(null);
       setPendingMessages((prev) => markPendingRetrying(prev, pendingId, entries));
       void transmitPending(target.paneId, target.id, target.text);
     },

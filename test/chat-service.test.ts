@@ -6,6 +6,8 @@ import { basename, dirname, join } from "node:path";
 import {
   ChatService,
   ChatServiceError,
+  deriveStatus,
+  FRESH_SUBMIT_GRACE_MS,
   formatUploadDateDir,
   identifyAgent,
   resolveUploadRootDir,
@@ -1383,5 +1385,500 @@ describe("ChatService upload root resolution and atomic collision naming", () =>
     expect(hexFallback.name).toBe(basename(hexFallback.path));
     expect(readFileSync(hexFallback.path, "utf8")).toBe("hex-payload");
     expect(statSync(hexFallback.path).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe("deriveStatus Ovis precedence, agy activity, prev_msg, sentAtByTab grace, and stop keys", () => {
+  const RULE = "─".repeat(60);
+
+  const agyIdleScreen = [
+    "✦ Done! All unit tests pass.",
+    RULE,
+    "> ",
+    RULE,
+    "? for shortcuts                         Gemini 3 Pro (High)",
+  ].join("\n");
+
+  const agyIdleWithTasksScreen = [
+    "✦ Launched background watcher.",
+    RULE,
+    "> ",
+    RULE,
+    "? for shortcuts · 2 task(s) · /tasks    Gemini 3 Pro (High)",
+  ].join("\n");
+
+  const agyWorkingScreen = [
+    "⠋ Running bun test...",
+    RULE,
+    "> ",
+    RULE,
+    "esc to cancel                           Gemini 3 Pro (High)",
+  ].join("\n");
+
+  const agyQueuedScreen = [
+    "⠋ Applying patch...",
+    RULE,
+    "> ",
+    RULE,
+    "Press up to edit queued messages        Gemini 3 Pro (High)",
+  ].join("\n");
+
+  function makeAgyTab(status?: MuxerTab["status"], cwd = "/tmp/demo"): MuxerTab {
+    return {
+      id: "agy-1",
+      title: "Antigravity CLI · demo",
+      app: "agy",
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd,
+      cwd_label: "demo",
+      active: true,
+      ...(status ? { status } : {}),
+      foreground: { pid: 4001, name: "agy", argv: ["agy"], cwd },
+    };
+  }
+
+  it("overrides stale hc working with agy screen ground truth (? for shortcuts vs esc to cancel)", () => {
+    const agyAgent = agentOf("agy")!;
+    expect(agyAgent).toBeDefined();
+
+    // Stale working from hc + idle agy footer -> idle (no assistant entries) or done (with assistant entries)
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+      }),
+    ).toBe("idle");
+
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+        hasCompletedAssistantEntry: true,
+      }),
+    ).toBe("done");
+
+    // Idle agy footer with background tasks still rests cleanly (no phantom spinner)
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleWithTasksScreen,
+        hasCompletedAssistantEntry: true,
+      }),
+    ).toBe("done");
+
+    // Active agy footer (esc to cancel / queued messages) -> working even if hc says idle
+    expect(
+      deriveStatus(makeAgyTab({ state: "idle" }), agyAgent, {
+        screen: agyWorkingScreen,
+      }),
+    ).toBe("working");
+
+    expect(
+      deriveStatus(makeAgyTab({ state: "idle" }), agyAgent, {
+        screen: agyQueuedScreen,
+      }),
+    ).toBe("working");
+  });
+
+  it("enforces full Ovis precedence across hasQuestion, blocked/error, work.activity, screen cross-check, and background.shown", () => {
+    const agyAgent = agentOf("agy")!;
+    const claudeAgent = agentOf("claude")!;
+
+    // 1. Live question always wins -> blocked
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyWorkingScreen,
+        hasQuestion: true,
+        workActivity: { type: "activity", working: false, failed: true, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("blocked");
+
+    // 2. Runtime blocked / error take precedence over work.activity
+    expect(
+      deriveStatus(makeAgyTab({ state: "blocked" }), agyAgent, {
+        screen: agyIdleScreen,
+        workActivity: { type: "activity", working: false, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("blocked");
+
+    expect(
+      deriveStatus(makeAgyTab({ state: "error" }), agyAgent, {
+        screen: agyWorkingScreen,
+        workActivity: { type: "activity", working: true, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("error");
+
+    // 3a. work.activity.failed === true -> error (overrides stale hc working)
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+        workActivity: { type: "activity", working: false, failed: true, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("error");
+
+    // 3b. work.activity.working === false overrides stale hc working when screen has no spinner
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: "",
+        workActivity: { type: "activity", working: false, at: 1_000, prompt: 900 },
+        hasCompletedAssistantEntry: true,
+      }),
+    ).toBe("done");
+
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: "",
+        workActivity: { type: "activity", working: false, at: 1_000, prompt: 900 },
+        hasCompletedAssistantEntry: false,
+      }),
+    ).toBe("idle");
+
+    // 3c. work.activity.working === false BUT screen explicitly shows esc to cancel -> working
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyWorkingScreen,
+        workActivity: { type: "activity", working: false, at: 1_000, prompt: 900 },
+        hasCompletedAssistantEntry: true,
+      }),
+    ).toBe("working");
+
+    // 3d. work.activity.working === false BUT agent.turn(screen).seconds !== null -> working
+    const claudeWorkingStub: Agent = {
+      ...claudeAgent,
+      turn: () => ({ seconds: 7, stops: 0 }),
+    };
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), claudeWorkingStub, {
+        screen: "working",
+        workActivity: { type: "activity", working: false, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("working");
+
+    // 3e. work.activity.working === true cross-checked against idle screen -> rests instead of phantom working
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleWithTasksScreen,
+        workActivity: { type: "activity", working: true, at: 1_000, prompt: 900 },
+        hasCompletedAssistantEntry: true,
+      }),
+    ).toBe("done");
+
+    // 3f. work.activity.working === true with no screen or working screen -> working
+    expect(
+      deriveStatus(makeAgyTab({ state: "idle" }), agyAgent, {
+        screen: "",
+        workActivity: { type: "activity", working: true, at: 1_000, prompt: 900 },
+      }),
+    ).toBe("working");
+
+    // 4. Claude background.shown(screen) === true with no active turn timer overrides stale hc working
+    const claudeBgIdleScreen = [
+      "● Started the watcher in the background.",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "  1 shell · /tasks",
+    ].join("\n");
+    expect(claudeAgent.background?.shown?.(claudeBgIdleScreen)).toBe(true);
+    expect(
+      deriveStatus(
+        {
+          id: "c-bg",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: "/tmp/demo",
+          cwd_label: "demo",
+          active: true,
+          status: { state: "working" },
+          foreground: { pid: 4002, name: "claude", argv: ["claude"], cwd: "/tmp/demo" },
+        },
+        claudeAgent,
+        {
+          screen: claudeBgIdleScreen,
+          hasCompletedAssistantEntry: true,
+        },
+      ),
+    ).toBe("done");
+
+    // Fresh-submission grace: holds working within 1_000ms when sentAt > workActivity.at
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+        workActivity: { type: "activity", working: false, at: 10_000, prompt: 9_000 },
+        hasCompletedAssistantEntry: true,
+        sentAt: 12_000,
+        nowMs: 12_000 + FRESH_SUBMIT_GRACE_MS - 1,
+      }),
+    ).toBe("working");
+
+    // After grace expires -> falls back to rest
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+        workActivity: { type: "activity", working: false, at: 10_000, prompt: 9_000 },
+        hasCompletedAssistantEntry: true,
+        sentAt: 12_000,
+        nowMs: 12_000 + FRESH_SUBMIT_GRACE_MS,
+      }),
+    ).toBe("done");
+
+    // If a new turn already finished AFTER sentAt (workActivity.at >= sentAt), grace does not keep working
+    expect(
+      deriveStatus(makeAgyTab({ state: "working" }), agyAgent, {
+        screen: agyIdleScreen,
+        workActivity: { type: "activity", working: false, at: 12_400, prompt: 12_050 },
+        hasCompletedAssistantEntry: true,
+        sentAt: 12_000,
+        nowMs: 12_500,
+      }),
+    ).toBe("done");
+  });
+
+  it("omits status_msg on prev_msg: true, resolves agy JSONL work.activity after work loads, and honors sentAtByTab grace end-to-end", async () => {
+    const root = makeTempDir("tunn-chat-agy-");
+    const agyHome = join(root, "agy-home");
+    const sessionId = "99999999-aaaa-bbbb-cccc-dddddddddddd";
+    const logDir = join(agyHome, "brain", sessionId, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    setTempEnv("ANTIGRAVITY_APP_DATA_DIR", agyHome);
+
+    const tUser = Date.parse("2027-01-01T10:00:00.000Z");
+    const tDone = Date.parse("2027-01-01T10:00:05.000Z");
+    const transcriptPath = join(logDir, "transcript_full.jsonl");
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(tUser).toISOString(),
+          content: "<USER_REQUEST>\nCheck the build status\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date(tDone).toISOString(),
+          content: "Build is green and all checks passed.",
+          model: "gemini-3-pro",
+          tool_calls: [],
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const prevMsgTab = makeAgyTab(
+      {
+        state: "working",
+        msg: "Build is green and all checks passed.",
+        prev_msg: true,
+      },
+      root,
+    );
+    const liveMsgTab: MuxerTab = {
+      ...makeAgyTab(
+        {
+          state: "working",
+          msg: "Running live verification",
+          prev_msg: false,
+        },
+        root,
+      ),
+      id: "agy-live",
+    };
+    const absentPrevMsgTab: MuxerTab = {
+      ...makeAgyTab(
+        {
+          state: "working",
+          msg: "Compiling bundle",
+        },
+        root,
+      ),
+      id: "agy-absent",
+    };
+
+    const muxer = new MemoryMuxer(
+      [prevMsgTab, liveMsgTab, absentPrevMsgTab],
+      {
+        // Even with empty screen, JSONL work.activity.working === false overrides stale working
+        "agy-1": "",
+        "agy-live": agyWorkingScreen,
+        "agy-absent": agyWorkingScreen,
+      },
+    );
+
+    let nowMs = tDone + 5_000;
+    const service = new ChatService(muxer, { now: () => new Date(nowMs) });
+
+    // listPanes omits status_msg when prev_msg === true and preserves when false/absent
+    const panesBefore = await service.listPanes();
+    const byIdBefore = new Map(panesBefore.panes.map((p) => [p.id, p]));
+    expect(byIdBefore.get("agy-1")?.status_msg).toBeUndefined();
+    expect(byIdBefore.get("agy-live")?.status_msg).toBe("Running live verification");
+    expect(byIdBefore.get("agy-absent")?.status_msg).toBe("Compiling bundle");
+
+    // getPaneChat resolves work.activity first -> overrides stale working to "done" AND omits prev_msg
+    const chatIdle = await service.getPaneChat("agy-1");
+    expect(chatIdle.from).toBe("record");
+    expect(chatIdle.pane.status).toBe("done");
+    expect(chatIdle.pane.status_msg).toBeUndefined();
+
+    // After getPaneChat cached transcript, listPanes also reflects resting status (not stale working)
+    const panesCached = await service.listPanes();
+    expect(panesCached.panes.find((p) => p.id === "agy-1")?.status).toBe("idle");
+
+    // Live working tab preserves status_msg and stays working
+    const chatLive = await service.getPaneChat("agy-live");
+    expect(chatLive.pane.status).toBe("working");
+    expect(chatLive.pane.status_msg).toBe("Running live verification");
+
+    // sendMessage records sentAtByTab -> holds "working" during 1_000ms grace while JSONL hasn't flushed
+    await service.sendMessage("agy-1", "Run another check");
+    nowMs += 400;
+    const chatInGrace = await service.getPaneChat("agy-1");
+    expect(chatInGrace.pane.status).toBe("working");
+
+    // Past 1_000ms grace -> reverts cleanly to "done" when JSONL still has old finished turn
+    nowMs += 700;
+    const chatAfterGrace = await service.getPaneChat("agy-1");
+    expect(chatAfterGrace.pane.status).toBe("done");
+  });
+
+  it("handles sendAction({ interrupt: true }) using agent.stop(screen), Escape default, and Ctrl-C fallback only for unknown or ctrl-c agents", async () => {
+    const agyAgent = agentOf("agy")!;
+    const opencodeAgent = agentOf("opencode")!;
+    const hermesAgent = agentOf("hermes")!;
+    const geminiAgent = agentOf("gemini")!;
+
+    const customStopAgent = (id: string, stopFn: Agent["stop"]): Agent => ({
+      id,
+      name: id,
+      stop: stopFn,
+    });
+
+    const tabs: MuxerTab[] = [
+      makeAgyTab({ state: "working" }),
+      {
+        id: "t-opencode",
+        title: "opencode",
+        app: "opencode",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp",
+        cwd_label: "tmp",
+        active: false,
+        foreground: { pid: 5001, name: "opencode", argv: ["opencode"], cwd: "/tmp" },
+      },
+      {
+        id: "t-hermes-busy",
+        title: "hermes",
+        app: "hermes",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp",
+        cwd_label: "tmp",
+        active: false,
+      },
+      {
+        id: "t-hermes-idle",
+        title: "hermes",
+        app: "hermes",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp",
+        cwd_label: "tmp",
+        active: false,
+      },
+      {
+        id: "t-gemini-idle",
+        title: "gemini",
+        app: "gemini",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp",
+        cwd_label: "tmp",
+        active: false,
+      },
+      {
+        id: "t-shell",
+        title: "zsh",
+        app: "",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp",
+        cwd_label: "tmp",
+        active: false,
+        foreground: { pid: 5009, name: "zsh", argv: ["-zsh"], cwd: "/tmp" },
+      },
+    ];
+
+    const muxer = new MemoryMuxer(tabs, {
+      "agy-1": agyWorkingScreen,
+      "t-opencode": "opencode running",
+      "t-hermes-busy": "working",
+      "t-hermes-idle": "at rest",
+      "t-gemini-idle": "gemini prompt at rest",
+      "t-shell": "$ sleep 100",
+    });
+
+    const service = new ChatService(muxer, {
+      resolveAgent: (tab) => {
+        if (tab.id === "agy-1") return { info: { id: "agy", name: "Antigravity" }, agent: agyAgent };
+        if (tab.id === "t-opencode") return { info: { id: "opencode", name: "OpenCode" }, agent: opencodeAgent };
+        if (tab.id === "t-hermes-busy") {
+          return {
+            info: { id: "hermes", name: hermesAgent.name },
+            agent: customStopAgent("hermes", () => "ctrl+c"),
+          };
+        }
+        if (tab.id === "t-hermes-idle") {
+          return {
+            info: { id: "hermes", name: hermesAgent.name },
+            agent: customStopAgent("hermes", () => null),
+          };
+        }
+        if (tab.id === "t-gemini-idle") {
+          return {
+            info: { id: "gemini", name: geminiAgent.name },
+            agent: geminiAgent,
+          };
+        }
+        return { info: null, agent: undefined };
+      },
+    });
+
+    // agy (default stop = "esc") -> Escape key, NOT Ctrl-C
+    await service.sendAction("agy-1", { interrupt: true });
+    expect(muxer.inputs.at(-1)).toEqual({ id: "agy-1", req: { keys: ["Escape"] } });
+
+    // opencode (stop = () => "esc esc") -> double Escape
+    await service.sendAction("t-opencode", { interrupt: true });
+    expect(muxer.inputs.at(-1)).toEqual({ id: "t-opencode", req: { keys: ["Escape", "Escape"] } });
+
+    // hermes while working (stop -> "ctrl+c") -> explicit interrupt: true
+    await service.sendAction("t-hermes-busy", { interrupt: true });
+    expect(muxer.inputs.at(-1)).toEqual({ id: "t-hermes-busy", req: { interrupt: true } });
+
+    // hermes / gemini at rest (stop -> null) -> safe no-op, never sends Ctrl-C
+    const countBeforeIdleStop = muxer.inputs.length;
+    await service.sendAction("t-hermes-idle", { interrupt: true });
+    await service.sendAction("t-gemini-idle", { interrupt: true });
+    expect(muxer.inputs.length).toBe(countBeforeIdleStop);
+
+    // Unknown agent (plain shell) -> falls back to interrupt: true
+    await service.sendAction("t-shell", { interrupt: true });
+    expect(muxer.inputs.at(-1)).toEqual({ id: "t-shell", req: { interrupt: true } });
+
+    // Missing tab -> 404 ChatServiceError
+    let missingErr: unknown = null;
+    try {
+      await service.sendAction("missing-tab", { interrupt: true });
+    } catch (e) {
+      missingErr = e;
+    }
+    expect(missingErr).toBeInstanceOf(ChatServiceError);
+    expect((missingErr as ChatServiceError).status).toBe(404);
   });
 });
