@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
-import { ChatService } from "../src/chat-service.ts";
+import { ChatService, MAX_UPLOAD_BYTES } from "../src/chat-service.ts";
 import { createPaneWatcherHub, startServer } from "../src/server.ts";
 import type { Agent } from "../vendor/ovis/packages/agents/agent.ts";
 import type { ChatResponse } from "../src/types.ts";
@@ -298,6 +298,12 @@ describe("HTTP & SSE Server", () => {
         body: JSON.stringify({ model: "gpt-5.4" }),
       });
       expect(modelPostOffRes.status).toBe(503);
+
+      const uploadOffRes = await fetch(`${srv.url}/api/panes/t1/upload?name=test.png`, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(uploadOffRes.status).toBe(503);
     } finally {
       srv.stop();
     }
@@ -563,6 +569,157 @@ describe("HTTP & SSE Server", () => {
       expect(okJson.ok).toBe(true);
       expect(okJson.confirmed).toBe(true);
       expect(okJson.runs?.effort).toBe("xhigh");
+    } finally {
+      srv.stop();
+      fakeDaemon.stop(true);
+    }
+  });
+
+  it("serves POST /api/panes/:id/upload with safe paths, permissions, agent.names formatting, and 400/404/405/413 checks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-upload-srv-"));
+    cleanupDirs.push(dir);
+    const sockPath = join(dir, "daemon.sock");
+    const uploadRoot = join(dir, "uploads");
+
+    const tabs: MuxerTab[] = [
+      {
+        id: "u-claude",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: dir,
+        cwd_label: "demo",
+        active: true,
+        status: { state: "idle" },
+        foreground: { pid: 401, name: "claude", argv: ["claude"], cwd: dir },
+      },
+      {
+        id: "u-custom",
+        title: "custom",
+        app: "custom",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: dir,
+        cwd_label: "demo",
+        active: false,
+        status: { state: "idle" },
+        foreground: { pid: 402, name: "custom", argv: ["custom"], cwd: dir },
+      },
+    ];
+
+    const fakeDaemon = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/muxer/tabs") {
+          return Response.json({ muxer: "fake-mux", tabs });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    const customAgent: Agent = {
+      id: "custom",
+      name: "Custom",
+      names: (p) => `FILE:${p}`,
+    };
+
+    const { MuxerClient } = await import("../src/muxer-client.ts");
+    const service = new ChatService(new MuxerClient({ sockPath }), {
+      uploadRootDir: uploadRoot,
+      resolveAgent: (tab) =>
+        tab.id === "u-custom"
+          ? { info: { id: "custom", name: "Custom" }, agent: customAgent }
+          : { info: { id: "claude", name: "Claude Code" }, agent: undefined },
+    });
+
+    const srv = startServer({ port: 0, service });
+    try {
+      // Wrong method -> 405
+      const badMethod = await fetch(`${srv.url}/api/panes/u-claude/upload?name=a.png`);
+      expect(badMethod.status).toBe(405);
+      expect(badMethod.headers.get("allow")).toBe("POST");
+
+      // Empty body -> 400
+      const emptyRes = await fetch(`${srv.url}/api/panes/u-claude/upload?name=a.png`, {
+        method: "POST",
+        body: new Uint8Array(0),
+      });
+      expect(emptyRes.status).toBe(400);
+
+      // Missing pane -> 404
+      const missingRes = await fetch(`${srv.url}/api/panes/missing-pane/upload?name=a.png`, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3, 4]),
+      });
+      expect(missingRes.status).toBe(404);
+
+      // Oversize body (> 20 MiB) -> 413
+      const oversizeRes = await fetch(`${srv.url}/api/panes/u-claude/upload?name=big.bin`, {
+        method: "POST",
+        body: new Uint8Array(MAX_UPLOAD_BYTES + 1),
+      });
+      expect(oversizeRes.status).toBe(413);
+
+      // Valid upload using fallback behindAt formatting (including space quoting)
+      const payload = new TextEncoder().encode("PNG-FAKE-BYTES");
+      const okRes = await fetch(
+        `${srv.url}/api/panes/u-claude/upload?name=${encodeURIComponent("my screenshot.png")}`,
+        {
+          method: "POST",
+          body: payload,
+        },
+      );
+      expect(okRes.status).toBe(200);
+      const okJson = (await okRes.json()) as {
+        path: string;
+        name: string;
+        reference: string;
+        size: number;
+      };
+      expect(okJson.name).toBe("my screenshot.png");
+      expect(okJson.size).toBe(payload.byteLength);
+      expect(okJson.path.startsWith(uploadRoot)).toBe(true);
+      expect(okJson.reference).toBe(`@"${okJson.path}"`);
+      expect(readFileSync(okJson.path)).toEqual(Buffer.from(payload));
+      expect(statSync(okJson.path).mode & 0o777).toBe(0o600);
+      expect(statSync(uploadRoot).mode & 0o777).toBe(0o700);
+
+      // Agent-specific names() formatter
+      const customRes = await fetch(`${srv.url}/api/panes/u-custom/upload?name=spec.txt`, {
+        method: "POST",
+        body: "hello",
+      });
+      expect(customRes.status).toBe(200);
+      const customJson = (await customRes.json()) as { path: string; reference: string };
+      expect(customJson.reference).toBe(`FILE:${customJson.path}`);
+
+      // Path traversal filenames are neutralized strictly inside uploadRoot
+      const traversalRes = await fetch(
+        `${srv.url}/api/panes/u-claude/upload?name=${encodeURIComponent("../../etc/passwd")}`,
+        {
+          method: "POST",
+          body: "safe-content",
+        },
+      );
+      expect(traversalRes.status).toBe(200);
+      const traversalJson = (await traversalRes.json()) as { path: string; name: string };
+      expect(traversalJson.name).toBe("passwd");
+      expect(traversalJson.path.startsWith(join(uploadRoot, "u-claude") + "/")).toBe(true);
+      expect(traversalJson.path).not.toContain("..");
+
+      const dotDotRes = await fetch(
+        `${srv.url}/api/panes/u-claude/upload?name=${encodeURIComponent("../..")}`,
+        {
+          method: "POST",
+          body: "safe-dotdot",
+        },
+      );
+      expect(dotDotRes.status).toBe(200);
+      const dotDotJson = (await dotDotRes.json()) as { path: string; name: string };
+      expect(dotDotJson.name).toBe("attachment");
+      expect(dotDotJson.path.startsWith(join(uploadRoot, "u-claude") + "/")).toBe(true);
     } finally {
       srv.stop();
       fakeDaemon.stop(true);

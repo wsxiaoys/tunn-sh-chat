@@ -144,6 +144,7 @@ export interface ChatResponse {
   helper?: string;
   task?: ChatTask;
   question: PendingQuestion | null;
+  suggestion?: string;
   updated_at: number;
 }
 
@@ -202,4 +203,11 @@ export interface ModelChangeResponse {
   ok: true;
   confirmed: boolean;
   runs?: ChatRuns;
+}
+
+export interface UploadResponse {
+  path: string;
+  name: string;
+  reference: string;
+  size: number;
 }

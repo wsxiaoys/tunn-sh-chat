@@ -1,5 +1,8 @@
-import { basename } from "node:path";
-import type { Agent, Asked, Claim, Records, Running } from "../vendor/ovis/packages/agents/agent.ts";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, extname, join, resolve, sep } from "node:path";
+import { behindAt, type Agent, type Asked, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
 import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
 import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
 import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
@@ -30,6 +33,7 @@ import type {
   PendingQuestion,
   SlashCommand,
   ToolDetail,
+  UploadResponse,
 } from "./types.ts";
 
 const MAX_CANDIDATES = 8;
@@ -43,11 +47,14 @@ const COMMANDS_CACHE_TTL_MS = 30_000;
 const MAX_COMMANDS_CACHE = 64;
 const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
+export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_BASENAME = 120;
 
 export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   modelPollMs?: number;
   modelPollMax?: number;
+  uploadRootDir?: string;
 }
 
 interface CachedTranscript {
@@ -468,11 +475,70 @@ function mergeLiveRuns(
   return extractRuns(merged);
 }
 
+export function sanitizeUploadPaneId(rawPaneId: string): string {
+  const cleaned = rawPaneId
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 64);
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "pane";
+  }
+  return cleaned;
+}
+
+export function sanitizeUploadFilename(rawName: string): string {
+  const segments = rawName.split(/[\/\\]+/).filter(Boolean);
+  let base = (segments.at(-1) ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!base || base === "." || base === "..") {
+    return "attachment";
+  }
+  base = base
+    .replace(/\.\./g, "_")
+    .replace(/[^A-Za-z0-9._ -]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .trim();
+
+  if (!base || base === "." || base === ".." || /^[_ .-]+$/.test(base)) {
+    return "attachment";
+  }
+
+  if (base.length > MAX_UPLOAD_BASENAME) {
+    const ext = extname(base);
+    const safeExt = ext.length > 0 && ext.length <= 16 ? ext : "";
+    const stemLimit = Math.max(1, MAX_UPLOAD_BASENAME - safeExt.length);
+    const stem = base.slice(0, base.length - safeExt.length).slice(0, stemLimit).trim();
+    base = `${stem || "attachment"}${safeExt}`;
+  }
+
+  return base;
+}
+
+function extractSuggestion(
+  agent: Agent | undefined,
+  screen: string,
+  status: PaneStatus,
+): string | undefined {
+  if (!screen || !agent?.suggestion || status === "working" || status === "blocked") {
+    return undefined;
+  }
+  try {
+    const raw = agent.suggestion(screen);
+    if (typeof raw !== "string") return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class ChatService {
   readonly #muxer: MuxerClientLike;
   readonly #resolveAgent: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   readonly #modelPollMs: number;
   readonly #modelPollMax: number;
+  readonly #uploadRootDir: string;
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
@@ -482,6 +548,7 @@ export class ChatService {
     this.#resolveAgent = options.resolveAgent ?? identifyAgent;
     this.#modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
     this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
+    this.#uploadRootDir = options.uploadRootDir ?? join(tmpdir(), "tunn-sh-chat-uploads");
   }
 
   async health(): Promise<HealthResponse> {
@@ -613,6 +680,9 @@ export class ChatService {
       };
     }
 
+    const statusForSuggestion = deriveStatus(tab, agent, screen, question !== null);
+    const suggestion = extractSuggestion(agent, screen, statusForSuggestion);
+
     if (!agent?.records) {
       const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
@@ -623,6 +693,7 @@ export class ChatService {
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
+        ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
       };
     }
@@ -638,6 +709,7 @@ export class ChatService {
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
+        ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
       };
     }
@@ -657,6 +729,7 @@ export class ChatService {
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
         question,
+        ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
       };
     }
@@ -672,6 +745,7 @@ export class ChatService {
       ...(workData.tasks ? { tasks: workData.tasks } : {}),
       ...(workData.plan ? { plan: workData.plan } : {}),
       question,
+      ...(suggestion ? { suggestion } : {}),
       updated_at: Date.now(),
     };
   }
@@ -1057,6 +1131,61 @@ export class ChatService {
       ok: true,
       confirmed,
       ...(nextRuns ? { runs: nextRuns } : {}),
+    };
+  }
+
+  async uploadFile(tabId: string, rawName: string, data: Uint8Array): Promise<UploadResponse> {
+    if (data.byteLength === 0) {
+      throw new ChatServiceError(400, "Upload body cannot be empty");
+    }
+    if (data.byteLength > MAX_UPLOAD_BYTES) {
+      throw new ChatServiceError(413, `Upload exceeds ${MAX_UPLOAD_BYTES} byte limit`);
+    }
+
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = this.#resolveAgent(tab);
+    const safePaneDir = sanitizeUploadPaneId(tab.id);
+    const safeName = sanitizeUploadFilename(rawName);
+    const rootDir = resolve(this.#uploadRootDir);
+    const paneDir = resolve(rootDir, safePaneDir);
+    if (!paneDir.startsWith(rootDir + sep)) {
+      throw new ChatServiceError(400, "Invalid upload pane directory");
+    }
+
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    chmodSync(rootDir, 0o700);
+    mkdirSync(paneDir, { recursive: true, mode: 0o700 });
+    chmodSync(paneDir, 0o700);
+
+    const uniqueName = `${Date.now()}-${randomBytes(6).toString("hex")}-${safeName}`;
+    const savedPath = resolve(paneDir, uniqueName);
+    if (!savedPath.startsWith(paneDir + sep)) {
+      throw new ChatServiceError(400, "Invalid upload filename");
+    }
+
+    writeFileSync(savedPath, data, { mode: 0o600, flag: "wx" });
+    chmodSync(savedPath, 0o600);
+
+    const reference = agent?.names ? agent.names(savedPath) : behindAt(savedPath);
+    return {
+      path: savedPath,
+      name: safeName,
+      reference,
+      size: data.byteLength,
     };
   }
 

@@ -279,6 +279,73 @@ export function AlertIcon(props: IconProps) {
   );
 }
 
+export function PaperclipIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12.25 7.25 6.9 12.6a2.65 2.65 0 0 1-3.75-3.75l6.2-6.2a1.75 1.75 0 0 1 2.48 2.48l-5.85 5.85a.85.85 0 0 1-1.2-1.2l5.15-5.15" />
+    </Svg>
+  );
+}
+
+export function CornerDownRightIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 3.5v4.25a2 2 0 0 0 2 2h7" />
+      <path d="m9.75 7 2.75 2.75-2.75 2.75" />
+    </Svg>
+  );
+}
+
+export function InfoIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 7.25v3.5" />
+      <circle cx="8" cy="5.1" r="0.65" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function LightbulbIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6 11.75h4" />
+      <path d="M6.75 13.75h2.5" />
+      <path d="M5.75 9.75c-.9-.75-1.5-1.85-1.5-3.1a3.75 3.75 0 1 1 7.5 0c0 1.25-.6 2.35-1.5 3.1-.45.38-.75.92-.75 1.5v.5h-3v-.5c0-.58-.3-1.12-.75-1.5Z" />
+    </Svg>
+  );
+}
+
+export function ImportantIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 4.25A1.75 1.75 0 0 1 4.75 2.5h6.5A1.75 1.75 0 0 1 13 4.25v5.5a1.75 1.75 0 0 1-1.75 1.75H7.4l-2.9 2.25V11.5h-.25A1.25 1.25 0 0 1 3 10.25v-6Z" />
+      <path d="M8 5v2.5" />
+      <circle cx="8" cy="9.4" r="0.6" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function WarningIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M7.15 3.15a1 1 0 0 1 1.7 0l4.6 7.95a1 1 0 0 1-.86 1.5H3.41a1 1 0 0 1-.86-1.5l4.6-7.95Z" />
+      <path d="M8 6.25v2.75" />
+      <circle cx="8" cy="10.85" r="0.6" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function CautionIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M5.75 2.5h4.5L13.5 5.75v4.5l-3.25 3.25h-4.5L2.5 10.25v-4.5L5.75 2.5Z" />
+      <path d="M8 5.25v3.25" />
+      <circle cx="8" cy="10.85" r="0.65" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
 export function ToolCategoryIcon({ name, size = 14, className }: { name: string; size?: number; className?: string }) {
   const n = name.toLowerCase();
   if (/^(?:read|read_file|view|view_file|cat|open)$/.test(n)) {

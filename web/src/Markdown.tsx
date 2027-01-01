@@ -1,6 +1,30 @@
 import { marked, type Token, type Tokens } from "marked";
 import React, { useMemo, useState } from "react";
-import { CheckIcon, CopyIcon } from "./Icons.tsx";
+import {
+  CautionIcon,
+  CheckIcon,
+  CopyIcon,
+  ImportantIcon,
+  InfoIcon,
+  LightbulbIcon,
+  WarningIcon,
+} from "./Icons.tsx";
+import { type MarkdownAlertKind, parseBlockquoteAlert } from "./markdown-alerts.ts";
+
+function AlertKindIcon({ kind }: { kind: MarkdownAlertKind }) {
+  switch (kind) {
+    case "note":
+      return <InfoIcon size={14} className="md-alert-icon" />;
+    case "tip":
+      return <LightbulbIcon size={14} className="md-alert-icon" />;
+    case "important":
+      return <ImportantIcon size={14} className="md-alert-icon" />;
+    case "warning":
+      return <WarningIcon size={14} className="md-alert-icon" />;
+    case "caution":
+      return <CautionIcon size={14} className="md-alert-icon" />;
+  }
+}
 
 function CodeBlock({ lang, text }: { lang: string; text: string }) {
   const [copied, setCopied] = useState(false);
@@ -101,6 +125,20 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
       }
       case "blockquote": {
         const bq = token as Tokens.Blockquote;
+        const alert = parseBlockquoteAlert(bq.tokens);
+        if (alert) {
+          return (
+            <div key={key} className={`md-alert md-alert-${alert.kind}`} role="note">
+              <div className="md-alert-title">
+                <AlertKindIcon kind={alert.kind} />
+                <span>{alert.label}</span>
+              </div>
+              {alert.tokens.length > 0 && (
+                <div className="md-alert-body">{renderBlocks(alert.tokens, `${key}-alert`)}</div>
+              )}
+            </div>
+          );
+        }
         return <blockquote key={key}>{renderBlocks(bq.tokens, key)}</blockquote>;
       }
       case "list": {
