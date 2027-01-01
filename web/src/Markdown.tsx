@@ -55,7 +55,27 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
   );
 }
 
-function renderInline(tokens: readonly Token[] | undefined, keyPrefix: string): React.ReactNode {
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const SAFE_EXTERNAL_HREF_RE = /^(?:https?:\/\/|mailto:)/i;
+const FILE_HREF_RE = /^file:\/\//i;
+
+export function resolveMarkdownHref(rawHref: string, embed: boolean): string | undefined {
+  if (!rawHref || CONTROL_CHAR_RE.test(rawHref)) return undefined;
+  if (SAFE_EXTERNAL_HREF_RE.test(rawHref)) return rawHref;
+  if (embed && FILE_HREF_RE.test(rawHref)) {
+    const rest = rawHref.slice("file://".length);
+    const pathPart = rest.split(/[?#]/, 1)[0] ?? "";
+    if (!/[^/\s]/.test(pathPart)) return undefined;
+    return `/__tunn_file?uri=${encodeURIComponent(rawHref)}`;
+  }
+  return undefined;
+}
+
+function renderInline(
+  tokens: readonly Token[] | undefined,
+  keyPrefix: string,
+  embed: boolean,
+): React.ReactNode {
   if (!tokens || tokens.length === 0) return null;
   return tokens.map((token, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -63,17 +83,19 @@ function renderInline(tokens: readonly Token[] | undefined, keyPrefix: string): 
       case "text": {
         const t = token as Tokens.Text;
         return t.tokens ? (
-          <React.Fragment key={key}>{renderInline(t.tokens, key)}</React.Fragment>
+          <React.Fragment key={key}>{renderInline(t.tokens, key, embed)}</React.Fragment>
         ) : (
           <React.Fragment key={key}>{t.text}</React.Fragment>
         );
       }
       case "strong":
-        return <strong key={key}>{renderInline((token as Tokens.Strong).tokens, key)}</strong>;
+        return (
+          <strong key={key}>{renderInline((token as Tokens.Strong).tokens, key, embed)}</strong>
+        );
       case "em":
-        return <em key={key}>{renderInline((token as Tokens.Em).tokens, key)}</em>;
+        return <em key={key}>{renderInline((token as Tokens.Em).tokens, key, embed)}</em>;
       case "del":
-        return <del key={key}>{renderInline((token as Tokens.Del).tokens, key)}</del>;
+        return <del key={key}>{renderInline((token as Tokens.Del).tokens, key, embed)}</del>;
       case "codespan":
         return (
           <code key={key} className="inline-code">
@@ -84,13 +106,13 @@ function renderInline(tokens: readonly Token[] | undefined, keyPrefix: string): 
         return <br key={key} />;
       case "link": {
         const link = token as Tokens.Link;
-        const safeHref = /^https?:\/\/|^mailto:/i.test(link.href) ? link.href : undefined;
+        const safeHref = resolveMarkdownHref(link.href, embed);
         return safeHref ? (
           <a key={key} href={safeHref} target="_blank" rel="noopener noreferrer">
-            {renderInline(link.tokens, key)}
+            {renderInline(link.tokens, key, embed)}
           </a>
         ) : (
-          <span key={key}>{renderInline(link.tokens, key)}</span>
+          <span key={key}>{renderInline(link.tokens, key, embed)}</span>
         );
       }
       case "escape":
@@ -101,7 +123,11 @@ function renderInline(tokens: readonly Token[] | undefined, keyPrefix: string): 
   });
 }
 
-function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactNode {
+function renderBlocks(
+  tokens: readonly Token[],
+  keyPrefix: string,
+  embed: boolean,
+): React.ReactNode {
   return tokens.map((token, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (token.type) {
@@ -109,7 +135,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
         return null;
       case "heading": {
         const h = token as Tokens.Heading;
-        const children = renderInline(h.tokens, key);
+        const children = renderInline(h.tokens, key, embed);
         if (h.depth === 1) return <h1 key={key}>{children}</h1>;
         if (h.depth === 2) return <h2 key={key}>{children}</h2>;
         if (h.depth === 3) return <h3 key={key}>{children}</h3>;
@@ -117,7 +143,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
       }
       case "paragraph": {
         const p = token as Tokens.Paragraph;
-        return <p key={key}>{renderInline(p.tokens, key)}</p>;
+        return <p key={key}>{renderInline(p.tokens, key, embed)}</p>;
       }
       case "code": {
         const c = token as Tokens.Code;
@@ -134,12 +160,14 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
                 <span>{alert.label}</span>
               </div>
               {alert.tokens.length > 0 && (
-                <div className="md-alert-body">{renderBlocks(alert.tokens, `${key}-alert`)}</div>
+                <div className="md-alert-body">
+                  {renderBlocks(alert.tokens, `${key}-alert`, embed)}
+                </div>
               )}
             </div>
           );
         }
-        return <blockquote key={key}>{renderBlocks(bq.tokens, key)}</blockquote>;
+        return <blockquote key={key}>{renderBlocks(bq.tokens, key, embed)}</blockquote>;
       }
       case "list": {
         const list = token as Tokens.List;
@@ -151,7 +179,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
           >
             {list.items.map((item, i) => (
               <li key={`${key}-li-${i}`}>
-                {item.tokens ? renderBlocks(item.tokens, `${key}-li-${i}`) : item.text}
+                {item.tokens ? renderBlocks(item.tokens, `${key}-li-${i}`, embed) : item.text}
               </li>
             ))}
           </Tag>
@@ -160,7 +188,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
       case "text": {
         const t = token as Tokens.Text;
         return t.tokens ? (
-          <React.Fragment key={key}>{renderInline(t.tokens, key)}</React.Fragment>
+          <React.Fragment key={key}>{renderInline(t.tokens, key, embed)}</React.Fragment>
         ) : (
           <React.Fragment key={key}>{t.text}</React.Fragment>
         );
@@ -173,7 +201,9 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
               <thead>
                 <tr>
                   {tbl.header.map((cell, ci) => (
-                    <th key={`${key}-h-${ci}`}>{renderInline(cell.tokens, `${key}-h-${ci}`)}</th>
+                    <th key={`${key}-h-${ci}`}>
+                      {renderInline(cell.tokens, `${key}-h-${ci}`, embed)}
+                    </th>
                   ))}
                 </tr>
               </thead>
@@ -182,7 +212,7 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
                   <tr key={`${key}-r-${ri}`}>
                     {row.map((cell, ci) => (
                       <td key={`${key}-c-${ri}-${ci}`}>
-                        {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`)}
+                        {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`, embed)}
                       </td>
                     ))}
                   </tr>
@@ -200,7 +230,13 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
   });
 }
 
-export const Markdown = React.memo(function Markdown({ text }: { text: string }) {
+export const Markdown = React.memo(function Markdown({
+  text,
+  embed = false,
+}: {
+  text: string;
+  embed?: boolean;
+}) {
   const tokens = useMemo(() => marked.lexer(text, { gfm: true, breaks: false }), [text]);
-  return <div className="md">{renderBlocks(tokens, "md")}</div>;
+  return <div className="md">{renderBlocks(tokens, "md", embed)}</div>;
 });

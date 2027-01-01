@@ -10,14 +10,14 @@ import {
   type WorkItemEntry,
 } from "./work-groups.ts";
 
-function ThinkingStep({ text }: { text: string }) {
+function ThinkingStep({ text, embed = false }: { text: string; embed?: boolean }) {
   const clampable = shouldClampThinkingText(text);
   const [expanded, setExpanded] = useState(false);
 
   return (
     <div className="work-thinking">
       <div className={`work-thinking-content${clampable && !expanded ? " clamped" : ""}`}>
-        <Markdown text={text} />
+        <Markdown text={text} embed={embed} />
       </div>
       {clampable && (
         <button
@@ -74,10 +74,12 @@ export const WorkGroup = React.memo(
     entries,
     active,
     cwd,
+    embed = false,
   }: {
     entries: readonly WorkItemEntry[];
     active: boolean;
     cwd?: string | null;
+    embed?: boolean;
   }) {
     const [open, setOpen] = useState(false);
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -118,7 +120,7 @@ export const WorkGroup = React.memo(
           <div className="work-group-body">
             {entries.map((entry) => {
               if (entry.type === "thinking") {
-                return <ThinkingStep key={entry.id} text={entry.text} />;
+                return <ThinkingStep key={entry.id} text={entry.text} embed={embed} />;
               }
               if (entry.type === "tool") {
                 return <ToolRow key={entry.id} entry={entry} cwd={cwd} />;
@@ -146,5 +148,6 @@ export const WorkGroup = React.memo(
   (prev, next) =>
     prev.active === next.active &&
     prev.cwd === next.cwd &&
+    prev.embed === next.embed &&
     areWorkEntriesEqual(prev.entries, next.entries),
 );

@@ -7,10 +7,12 @@ import { formatTokens } from "./work-groups.ts";
 export function SubagentView({
   paneId,
   task,
+  embed = false,
   onBack,
 }: {
   paneId: string;
   task: ChatTask;
+  embed?: boolean;
   onBack: () => void;
 }) {
   const [data, setData] = useState<ChatResponse | null>(null);
@@ -112,6 +114,7 @@ export function SubagentView({
             status={effectiveStatus}
             paneId={`${paneId}:${task.id}`}
             cwd={data.pane.cwd}
+            embed={embed}
             scrollContainerRef={scrollRef}
           />
         ) : (
