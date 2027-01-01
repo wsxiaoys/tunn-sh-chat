@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
+import { AlertIcon, CheckIcon, ChevronIcon, MinusIcon, XIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { formatTokens } from "./work-groups.ts";
 
@@ -61,7 +62,7 @@ function TaskNote({ entry }: { entry: NoteEntry }) {
   const statusClass = isFailed ? "fail" : isCancelled ? "muted" : "ok";
 
   return (
-    <div className={`note-task-card${isFailed ? " failed" : ""}`}>
+    <div className="note-task-row">
       <button
         type="button"
         className="note-task-head"
@@ -69,16 +70,18 @@ function TaskNote({ entry }: { entry: NoteEntry }) {
         aria-expanded={open}
         onClick={() => hasBody && setOpen((v) => !v)}
       >
-        <span className={`note-task-glyph ${statusClass}`} aria-hidden="true">
-          {isFailed ? "✕" : isCancelled ? "–" : "✓"}
+        <span className={`note-task-icon ${statusClass}`} aria-hidden="true">
+          {isFailed ? (
+            <XIcon size={13} />
+          ) : isCancelled ? (
+            <MinusIcon size={13} />
+          ) : (
+            <CheckIcon size={13} />
+          )}
         </span>
         <span className="note-task-title">{entry.title || "Background task"}</span>
-        <span className={`note-task-badge ${statusClass}`}>{statusText}</span>
-        {hasBody && (
-          <span className={`tool-chevron${open ? " open" : ""}`} aria-hidden="true">
-            ▸
-          </span>
-        )}
+        <span className={`note-task-status ${statusClass}`}>{statusText}</span>
+        {hasBody && <ChevronIcon open={open} size={12} />}
       </button>
       {open && hasBody && (
         <div className="note-task-body">
@@ -98,8 +101,10 @@ function FailedNote({ entry }: { entry: NoteEntry }) {
   return (
     <div className="note-error-card" role="alert">
       <div className="note-error-head">
-        <span className="note-error-dot" aria-hidden="true" />
-        <span className="note-error-title">{expandable && !open ? headline : entry.title || "Error"}</span>
+        <AlertIcon size={14} className="note-error-icon" />
+        <span className="note-error-title">
+          {expandable && !open ? headline : entry.title || "Error"}
+        </span>
         {expandable && (
           <button
             type="button"

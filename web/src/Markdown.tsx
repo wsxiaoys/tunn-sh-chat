@@ -1,5 +1,6 @@
 import { marked, type Token, type Tokens } from "marked";
 import React, { useMemo, useState } from "react";
+import { CheckIcon, CopyIcon } from "./Icons.tsx";
 
 function CodeBlock({ lang, text }: { lang: string; text: string }) {
   const [copied, setCopied] = useState(false);
@@ -19,7 +20,8 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
       <div className="code-block-head">
         <span>{lang || "code"}</span>
         <button type="button" className="copy-btn" onClick={handleCopy}>
-          {copied ? "Copied" : "Copy"}
+          {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+          <span>{copied ? "Copied" : "Copy"}</span>
         </button>
       </div>
       <pre>
@@ -105,7 +107,10 @@ function renderBlocks(tokens: readonly Token[], keyPrefix: string): React.ReactN
         const list = token as Tokens.List;
         const Tag = list.ordered ? "ol" : "ul";
         return (
-          <Tag key={key} start={list.ordered && typeof list.start === "number" ? list.start : undefined}>
+          <Tag
+            key={key}
+            start={list.ordered && typeof list.start === "number" ? list.start : undefined}
+          >
             {list.items.map((item, i) => (
               <li key={`${key}-li-${i}`}>
                 {item.tokens ? renderBlocks(item.tokens, `${key}-li-${i}`) : item.text}

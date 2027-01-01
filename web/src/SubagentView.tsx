@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChatResponse, ChatTask, PaneStatus } from "../../src/types.ts";
+import { BackIcon } from "./Icons.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatTokens } from "./work-groups.ts";
 
@@ -72,22 +73,24 @@ export function SubagentView({
 
   const modelName = data?.runs?.model?.name ?? liveTask.model;
   const tokensUsed = data?.runs?.context?.used ?? liveTask.tokens;
+  const metaParts: string[] = [];
+  if (modelName) metaParts.push(modelName);
+  if (tokensUsed !== undefined && tokensUsed > 0) metaParts.push(`${formatTokens(tokensUsed)} tok`);
 
   return (
     <div className="subagent-view">
       <div className="subagent-header">
         <button type="button" className="subagent-back-btn" onClick={onBack}>
-          <span aria-hidden="true">←</span>
-          <span>Back to main chat</span>
+          <BackIcon size={14} />
+          <span>Back</span>
         </button>
         <div className="subagent-title-wrap">
           <span className={`dot dot-${effectiveStatus}`} />
           <span className="subagent-title" title={liveTask.title}>
             {liveTask.title}
           </span>
-          {modelName && <span className="agent-chip">{modelName}</span>}
-          {tokensUsed !== undefined && tokensUsed > 0 && (
-            <span className="subagent-meta">{formatTokens(tokensUsed)} tok</span>
+          {metaParts.length > 0 && (
+            <span className="subagent-meta">· {metaParts.join(" · ")}</span>
           )}
         </div>
         <span className="subagent-readonly">Read-only</span>

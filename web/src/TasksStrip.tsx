@@ -1,49 +1,20 @@
 import { useEffect, useState } from "react";
 import type { ChatTask, ChatTaskKind, ChatTaskState } from "../../src/types.ts";
+import { ChevronIcon, MonitorIcon, SubagentIcon, TerminalIcon, WorkflowIcon } from "./Icons.tsx";
 import { formatDuration } from "./work-groups.ts";
 
 function KindIcon({ kind, talks }: { kind?: ChatTaskKind; talks?: true }) {
   const effective = kind ?? (talks ? "helper" : "command");
   switch (effective) {
     case "helper":
-      return (
-        <svg className="task-kind-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path
-            d="M8 2.2 9.4 6l3.8 1.4-3.8 1.4L8 12.6 6.6 8.8 2.8 7.4 6.6 6 8 2.2Z"
-            stroke="currentColor"
-            strokeWidth="1.35"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
+      return <SubagentIcon size={14} />;
     case "monitor":
-      return (
-        <svg className="task-kind-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.35" />
-          <circle cx="8" cy="8" r="2" fill="currentColor" />
-        </svg>
-      );
+      return <MonitorIcon size={14} />;
     case "workflow":
-      return (
-        <svg className="task-kind-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <rect x="2" y="3" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.3" />
-          <rect x="10" y="9" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.3" />
-          <path d="M6 5h2.5a1.5 1.5 0 0 1 1.5 1.5V9" stroke="currentColor" strokeWidth="1.3" />
-        </svg>
-      );
+      return <WorkflowIcon size={14} />;
     case "command":
     default:
-      return (
-        <svg className="task-kind-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path
-            d="M3.5 5 6.5 8l-3 3M8 11h4.5"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
+      return <TerminalIcon size={14} />;
   }
 }
 
@@ -112,8 +83,8 @@ export function TasksStrip({
 
   const summaryText = hasRunning
     ? activeTasks.length === 1
-      ? `1 background task running`
-      : `${activeTasks.length} background tasks running`
+      ? "1 background task"
+      : `${activeTasks.length} background tasks`
     : `${tasks.length} background ${tasks.length === 1 ? "task" : "tasks"}`;
 
   const singleRunningTitle = activeTasks.length === 1 ? activeTasks[0]!.title : null;
@@ -128,7 +99,7 @@ export function TasksStrip({
           onClick={() => setOpen((v) => !v)}
         >
           {hasRunning ? (
-            <span className="dot dot-working" aria-hidden="true" />
+            <span className="dot dot-behind" aria-hidden="true" />
           ) : (
             <span className={`tasks-done-dot${failedCount > 0 ? " fail" : ""}`} aria-hidden="true" />
           )}
@@ -143,9 +114,7 @@ export function TasksStrip({
             {hasRunning && activeElapsed && (
               <span className="tasks-strip-elapsed">{activeElapsed}</span>
             )}
-            <span className={`work-chevron${open ? " open" : ""}`} aria-hidden="true">
-              ▸
-            </span>
+            <ChevronIcon open={open} size={13} />
           </span>
         </button>
 
@@ -164,17 +133,13 @@ export function TasksStrip({
                   <div className="task-item-main">
                     <div className="task-item-top">
                       <span className="task-item-title">{task.title}</span>
-                      {task.model && <span className="task-model-chip">{task.model}</span>}
+                      {task.model && <span className="task-model-meta">· {task.model}</span>}
                     </div>
                     {task.step && <div className="task-item-step">{task.step}</div>}
                   </div>
                   <div className="task-item-right">
                     <span className={`task-state-text state-${task.state}`}>{metaRight}</span>
-                    {isHelper && (
-                      <span className="task-inspect-arrow" aria-hidden="true">
-                        ›
-                      </span>
-                    )}
+                    {isHelper && <ChevronIcon size={12} />}
                   </div>
                 </>
               );

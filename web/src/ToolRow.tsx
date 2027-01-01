@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
+import { CheckIcon, ChevronIcon, SpinnerIcon, ToolCategoryIcon, XIcon } from "./Icons.tsx";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
 
@@ -13,7 +14,9 @@ function DiffBlock({ diff }: { diff: string }) {
             ? "diff-line add"
             : line.startsWith("-") && !line.startsWith("---")
               ? "diff-line del"
-              : "diff-line ctx";
+              : line.startsWith("@@")
+                ? "diff-line hunk"
+                : "diff-line ctx";
         return (
           <div key={idx} className={cls}>
             {line || " "}
@@ -24,7 +27,7 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
-export function ToolRow({ entry, compact = false }: { entry: ToolEntry; compact?: boolean }) {
+export function ToolRow({ entry }: { entry: ToolEntry; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const detail = entry.tool_detail;
   const expandable = Boolean(
@@ -32,10 +35,9 @@ export function ToolRow({ entry, compact = false }: { entry: ToolEntry; compact?
   );
 
   const stateClass = entry.ok === true ? "ok" : entry.ok === false ? "fail" : "pending";
-  const stateGlyph = entry.ok === true ? "✓" : entry.ok === false ? "✕" : "⋯";
 
   return (
-    <div className={`tool-card${compact ? " compact" : ""}`}>
+    <div className="tool-row">
       <button
         type="button"
         className="tool-head"
@@ -43,14 +45,21 @@ export function ToolRow({ entry, compact = false }: { entry: ToolEntry; compact?
         aria-expanded={open}
         onClick={() => expandable && setOpen((prev) => !prev)}
       >
-        <span className={`tool-state ${stateClass}`}>{stateGlyph}</span>
+        <ToolCategoryIcon name={entry.name} size={14} className="tool-cat-icon" />
         <span className="tool-name">{entry.name}</span>
         <span className="tool-summary">{entry.summary || detail?.path || detail?.command || ""}</span>
-        {expandable && (
-          <span className={`tool-chevron${open ? " open" : ""}`} aria-hidden="true">
-            ▸
+        <span className="tool-right">
+          <span className={`tool-state ${stateClass}`} aria-hidden="true">
+            {entry.ok === true ? (
+              <CheckIcon size={13} />
+            ) : entry.ok === false ? (
+              <XIcon size={13} />
+            ) : (
+              <SpinnerIcon size={13} />
+            )}
           </span>
-        )}
+          {expandable && <ChevronIcon open={open} size={12} />}
+        </span>
       </button>
       {open && detail && (
         <div className="tool-body">
