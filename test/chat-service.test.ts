@@ -778,10 +778,10 @@ describe("ChatService.listCommands and free-text question replies", () => {
     const cachedAgain = await service.listCommands("t-claude");
     expect(cachedAgain.commands.some((c) => c.name === "after-cache")).toBe(false);
 
-    // Codex commands include slash built-ins and exclude `$` skills
+    // Codex commands include slash built-ins and `$`-signed skills
     const codexCmds = await service.listCommands("t-codex");
-    expect(codexCmds.commands.some((c) => c.name === "compact")).toBe(true);
-    expect(codexCmds.commands.some((c) => c.name === "my-skill")).toBe(false);
+    expect(codexCmds.commands.some((c) => c.name === "compact" && c.sign === undefined)).toBe(true);
+    expect(codexCmds.commands.some((c) => c.name === "my-skill" && c.sign === "$")).toBe(true);
 
     // Plain shell returns empty list
     expect(await service.listCommands("t-shell")).toEqual({ commands: [] });

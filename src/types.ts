@@ -8,6 +8,7 @@ export interface AgentInfo {
 export interface PaneSummary {
   id: string;
   title: string;
+  topic?: string;
   app: string;
   workspace: string;
   workspace_label: string;
@@ -18,6 +19,25 @@ export interface PaneSummary {
   status: PaneStatus;
   status_msg?: string;
   has_transcript: boolean;
+}
+
+export type RefusalCode =
+  | "no_input"
+  | "draft"
+  | "command"
+  | "conversation"
+  | "question"
+  | "working"
+  | "no_agent"
+  | "no_queue"
+  | "unclear"
+  | "failed";
+
+export interface ApiErrorResponse {
+  error: string;
+  code?: RefusalCode;
+  draft?: string;
+  no_enter?: boolean;
 }
 
 export interface ToolDetail {
@@ -133,16 +153,30 @@ export interface PendingQuestionOption {
   label: string;
   detail: string | null;
   key?: string;
+  away?: boolean;
+  shows?: boolean;
 }
 
 export interface PendingQuestion {
   text: string;
   about: string | null;
   command?: string;
+  plan?: boolean;
+  prose?: boolean;
   topic?: string;
   place?: string;
   many: boolean;
   write: boolean;
+  optional?: boolean;
+  sends?: boolean;
+  away?: boolean;
+  back?: string;
+  left?: number;
+  ends?: number;
+  given?: { options: string[]; text: string | null };
+  unreadable?: boolean;
+  screen_snippet?: string;
+  keys?: readonly string[];
   options: PendingQuestionOption[];
 }
 
@@ -177,6 +211,15 @@ export interface ChatResponse {
   worked?: number;
   worked_whole?: boolean;
   pages?: ChatPage[];
+  queue?: string[];
+  queued_count?: number;
+  waits?: boolean;
+  clears?: boolean;
+  now?: boolean;
+  asides?: number;
+  reply_to?: string;
+  scrolled_up?: boolean;
+  beside?: boolean;
   helper?: string;
   task?: ChatTask;
   question: PendingQuestion | null;
@@ -212,18 +255,53 @@ export interface PanesResponse {
   error?: string;
 }
 
+export interface SendMessageOptions {
+  conversation?: string | null;
+  over?: string | boolean;
+}
+
+export interface SendMessageRequest extends SendMessageOptions {
+  text: string;
+}
+
+export interface SendMessageResponse {
+  ok: true;
+  queued?: boolean;
+}
+
+export interface ReadNowRequest {
+  conversation?: string;
+}
+
+export interface ReadNowResponse {
+  ok: true;
+  triggered: boolean;
+}
+
 export interface ActionRequest {
   keys?: string[];
   text?: string;
   submit?: boolean;
   interrupt?: boolean;
   option_id?: string;
+  options?: string[];
   answer_text?: string;
+  back?: boolean;
+  skip?: boolean;
+  screen_key?: string;
+  conversation?: string;
+}
+
+export interface ActionResponse {
+  ok: true;
+  shows?: boolean;
 }
 
 export interface SlashCommand {
   name: string;
   about: string;
+  sign?: "$" | "@";
+  inside?: true;
 }
 
 export interface CommandsResponse {
@@ -246,6 +324,7 @@ export interface ModelsResponse {
 export interface ModelChangeRequest {
   model?: string;
   effort?: string;
+  conversation?: string;
 }
 
 export interface ModelChangeResponse {

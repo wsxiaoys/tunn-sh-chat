@@ -1,0 +1,927 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ChatService,
+  ChatServiceError,
+  deriveStatus,
+  extractPaneTitleAndTopic,
+  matchesPastedText,
+} from "../src/chat-service.ts";
+import {
+  type MuxerClientLike,
+  type MuxerInputRequest,
+  type MuxerInputResponse,
+  type MuxerScreenResponse,
+  type MuxerTab,
+  type MuxerTabsResponse,
+  normalizeMuxerKey,
+} from "../src/muxer-client.ts";
+import { startServer } from "../src/server.ts";
+import type { Agent, Asked } from "../vendor/ovis/packages/agents/agent.ts";
+import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
+import { MORE, UNREADABLE } from "../vendor/ovis/packages/agents/screen.ts";
+import { Work } from "../vendor/ovis/packages/agents/work.ts";
+import { KEYS } from "../vendor/ovis/packages/wire/v1.ts";
+import { resolveEmptyStateKind } from "../web/src/loading-placeholder.ts";
+import { formatPaneDisplay } from "../web/src/pane-display.ts";
+import { formatCountdown, screenKeyLabel } from "../web/src/QuestionBar.tsx";
+import { extractCommandQuery, filterSlashCommands } from "../web/src/slash-commands.ts";
+
+const cleanupDirs: string[] = [];
+
+afterEach(() => {
+  while (cleanupDirs.length > 0) {
+    rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+class ScriptedMuxer implements MuxerClientLike {
+  readonly sockPath = "/tmp/scripted.sock";
+  tabs: MuxerTab[];
+  screens: Record<string, string>;
+  inputs: Array<{ id: string; req: MuxerInputRequest }> = [];
+  onSendInput?: (id: string, req: MuxerInputRequest, muxer: ScriptedMuxer) => void;
+
+  constructor(tabs: MuxerTab[], screens: Record<string, string>) {
+    this.tabs = tabs;
+    this.screens = { ...screens };
+  }
+
+  async listTabs(): Promise<MuxerTabsResponse> {
+    return { muxer: "scripted", tabs: this.tabs };
+  }
+
+  async getScreen(tabId: string): Promise<MuxerScreenResponse> {
+    return { id: tabId, ansi: true, screen: this.screens[tabId] ?? "" };
+  }
+
+  async sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse> {
+    this.inputs.push({ id: tabId, req });
+    this.onSendInput?.(tabId, req, this);
+    return { ok: true };
+  }
+}
+
+function makeTab(id: string, overrides: Partial<MuxerTab> = {}): MuxerTab {
+  return {
+    id,
+    title: "agent",
+    app: "claude",
+    workspace: "ws-1",
+    workspace_label: "dev",
+    cwd: "/tmp/repo",
+    cwd_label: "repo",
+    active: true,
+    status: { state: "idle" },
+    foreground: { pid: 1001, name: "claude", argv: ["claude"], cwd: "/tmp/repo" },
+    ...overrides,
+  };
+}
+
+describe("normalizeMuxerKey extended keys", () => {
+  it("normalizes modifier and navigation keys used by Ovis agents", () => {
+    expect(normalizeMuxerKey("shift+tab")).toBe("Shift-Tab");
+    expect(normalizeMuxerKey("ctrl+enter")).toBe("Ctrl-Enter");
+    expect(normalizeMuxerKey("alt+enter")).toBe("Alt-Enter");
+    expect(normalizeMuxerKey("ctrl+q")).toBe("Ctrl-Q");
+    expect(normalizeMuxerKey("alt+q")).toBe("Alt-Q");
+    expect(normalizeMuxerKey("ctrl+x")).toBe("Ctrl-X");
+    expect(normalizeMuxerKey("ctrl+s")).toBe("Ctrl-S");
+    expect(normalizeMuxerKey("ctrl+end")).toBe("Ctrl-End");
+    expect(normalizeMuxerKey("pageup")).toBe("PageUp");
+    expect(normalizeMuxerKey("delete")).toBe("Delete");
+  });
+});
+
+describe("sendMessage safety guards & terminal input verification", () => {
+  it("refuses with no_input when modal covers prompt and draft with existing draft text, allowing explicit override", async () => {
+    const tab = makeTab("t1");
+    const muxer = new ScriptedMuxer([tab], {
+      t1: "CONFIG MODAL OPEN",
+    });
+
+    const mockAgent: Agent = {
+      id: "mock",
+      name: "Mock",
+      shell: " ",
+      input: (s) => (s.includes("MODAL") ? null : s.includes("DRAFT:") ? "draft" : "empty"),
+      typed: (s) => (s.includes("DRAFT:") ? s.split("DRAFT:")[1]!.trim() : ""),
+      written: (s) => (s.includes("DRAFT:") ? s.split("DRAFT:")[1]!.trim() : ""),
+    };
+
+    const sleeps: number[] = [];
+    const service = new ChatService(muxer, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      resolveAgent: () => ({ info: { id: "mock", name: "Mock" }, agent: mockAgent }),
+    });
+
+    // 1. Modal covers prompt -> 409 no_input
+    let err: unknown = null;
+    try {
+      await service.sendMessage("t1", "Hello");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("no_input");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 2. Existing draft -> 409 draft with draft payload
+    muxer.screens["t1"] = "PROMPT DRAFT: unfinished thought";
+    err = null;
+    try {
+      await service.sendMessage("t1", "New message");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("draft");
+    expect((err as ChatServiceError).draft).toBe("unfinished thought");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // 3. Mismatched `over` string still refuses
+    err = null;
+    try {
+      await service.sendMessage("t1", "New message", { over: "different text" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).code).toBe("draft");
+
+    // 4. Matching `over` clears draft via Ctrl-U/Ctrl-K then sends
+    muxer.onSendInput = (id, req, m) => {
+      if (req.keys?.includes("Ctrl-U")) {
+        m.screens[id] = "PROMPT EMPTY";
+      }
+    };
+    const res = await service.sendMessage("t1", "New message", { over: "unfinished thought" });
+    expect(res).toEqual({ ok: true });
+    expect(muxer.inputs[0]?.req).toEqual({ keys: ["Ctrl-U", "Ctrl-K"] });
+    expect(muxer.inputs[1]?.req).toEqual({ text: "New message", submit: true });
+  });
+
+  it("enforces mayRun / asWords for shell-prefixed messages (`!` and custom `signs`)", async () => {
+    const tabUnsafe = makeTab("t-unsafe");
+    const tabSafe = makeTab("t-safe");
+    const muxer = new ScriptedMuxer([tabUnsafe, tabSafe], {
+      "t-unsafe": "READY",
+      "t-safe": "READY",
+    });
+
+    const unsafeAgent: Agent = { id: "unsafe", name: "Unsafe" }; // shell === undefined
+    const safeAgent: Agent = {
+      id: "safe",
+      name: "Safe",
+      shell: " ",
+      signs: /^\s*[!$]/,
+    };
+
+    const service = new ChatService(muxer, {
+      resolveAgent: (t) =>
+        t.id === "t-unsafe"
+          ? { info: { id: "unsafe", name: "Unsafe" }, agent: unsafeAgent }
+          : { info: { id: "safe", name: "Safe" }, agent: safeAgent },
+    });
+
+    // Unsafe agent refuses `!rm -rf /`
+    let err: unknown = null;
+    try {
+      await service.sendMessage("t-unsafe", "!ls -la");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+    expect((err as ChatServiceError).code).toBe("command");
+    expect(muxer.inputs).toHaveLength(0);
+
+    // Safe agent escapes `!` and custom `$` via asWords
+    await service.sendMessage("t-safe", "!ls -la");
+    expect(muxer.inputs.at(-1)?.req).toEqual({ text: " !ls -la", submit: true });
+
+    await service.sendMessage("t-safe", "$echo hi");
+    expect(muxer.inputs.at(-1)?.req).toEqual({ text: " $echo hi", submit: true });
+  });
+
+  it("respects entersAfter delay and agent.pasted / typed verification (withholding Enter on failure)", async () => {
+    const tab = makeTab("t1");
+    const muxer = new ScriptedMuxer([tab], { t1: "EMPTY" });
+    const sleeps: number[] = [];
+    let pastedResult: boolean | undefined = false;
+
+    const agent: Agent = {
+      id: "timed",
+      name: "Timed",
+      shell: "",
+      entersAfter: 100,
+      input: (s) => (s === "EMPTY" ? "empty" : "draft"),
+      typed: (s) => (s.startsWith("TYPED:") ? s.slice(6) : ""),
+      pasted: () => pastedResult,
+    };
+
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) m.screens[id] = `TYPED:${req.text}`;
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      resolveAgent: () => ({ info: { id: "timed", name: "Timed" }, agent }),
+    });
+
+    // When pasted returns false -> Enter is withheld with code: "unclear", noEnter: true
+    let err: unknown = null;
+    try {
+      await service.sendMessage("t1", "hello world");
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).code).toBe("unclear");
+    expect((err as ChatServiceError).noEnter).toBe(true);
+    expect(sleeps).toContain(100);
+    expect(muxer.inputs).toEqual([{ id: "t1", req: { text: "hello world" } }]);
+
+    // When pasted returns true -> pastes, waits 100ms, then sends Enter
+    muxer.screens["t1"] = "EMPTY";
+    muxer.inputs = [];
+    sleeps.length = 0;
+    pastedResult = true;
+
+    const res = await service.sendMessage("t1", "hello world");
+    expect(res).toEqual({ ok: true });
+    expect(sleeps).toContain(100);
+    expect(muxer.inputs).toEqual([
+      { id: "t1", req: { text: "hello world" } },
+      { id: "t1", req: { keys: ["Enter"] } },
+    ]);
+
+    // matchesPastedText handles paste summaries and normalized text
+    expect(matchesPastedText("[paste #1 +12 lines]", "line1\nline2")).toBe(true);
+    expect(matchesPastedText("completely different", "hello world")).toBe(false);
+  });
+
+  it("handles slash command completion safety (hasRow, takes, writesDown, opensList: anywhere) and @skill picks", async () => {
+    const tab = makeTab("t1");
+    const muxer = new ScriptedMuxer([tab], { t1: "EMPTY" });
+    let listOpen = false;
+    let pickStep = 0;
+
+    const agent: Agent = {
+      id: "cmd-agent",
+      name: "CmdAgent",
+      shell: "",
+      opensList: "anywhere",
+      writesDown: true,
+      input: (s) => (s === "EMPTY" ? "empty" : "draft"),
+      typed: (s) => (s.startsWith("TYPED:") ? s.slice(6) : ""),
+      hasRow: async (name) => {
+        if (name === "deploy") return "/skill:deploy";
+        if (name === "wrong") return "none";
+        return "own";
+      },
+      takes: (s, name) => {
+        if (!listOpen) return null;
+        if (name === "wrong") return 0;
+        return 1;
+      },
+      commands: async () => [{ name: "my-skill", about: "My skill", sign: "@" }],
+      picks: (s, name) => {
+        if (!s.includes(`@${name}`)) return null;
+        if (pickStep === 0) return { at: "0", key: "down" };
+        if (pickStep === 1) return { at: "1", key: "tab", last: true };
+        return "taken";
+      },
+    };
+
+    muxer.onSendInput = (id, req, m) => {
+      if (req.text) {
+        m.screens[id] = `TYPED:${req.text}`;
+        if (req.text.trimStart().startsWith("/") || req.text.includes("/foo")) {
+          listOpen = true;
+        }
+      }
+      if (req.keys?.includes("Escape") || req.text === " ") {
+        listOpen = false;
+      }
+      if (req.keys?.includes("Enter")) {
+        if (listOpen) {
+          listOpen = false;
+        } else {
+          m.screens[id] = "EMPTY";
+        }
+      }
+      if (req.keys?.includes("Down")) pickStep = 1;
+      if (req.keys?.includes("Tab")) pickStep = 2;
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "cmd-agent", name: "CmdAgent" }, agent }),
+    });
+
+    // 1. hasRow rewrites /deploy -> /skill:deploy, writesDown sends double Enter
+    await service.sendMessage("t1", "/deploy");
+    expect(muxer.inputs[0]?.req).toEqual({ text: "/skill:deploy" });
+    expect(muxer.inputs.filter((i) => i.req.keys?.includes("Enter"))).toHaveLength(2);
+
+    // 2. opensList: "anywhere" dismisses accidental list on trailing /foo before Enter
+    muxer.screens["t1"] = "EMPTY";
+    muxer.inputs = [];
+    listOpen = false;
+    await service.sendMessage("t1", "check /foo");
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { text: "check /foo" },
+      { keys: ["Escape"] },
+      { keys: ["Enter"] },
+    ]);
+
+    // 3. @skill picks navigates Down -> Tab -> Enter
+    muxer.screens["t1"] = "EMPTY";
+    muxer.inputs = [];
+    listOpen = false;
+    pickStep = 0;
+    await service.sendMessage("t1", "use @my-skill");
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { text: "use @my-skill" },
+      { keys: ["Down"] },
+      { keys: ["Tab"] },
+      { keys: ["Enter"] },
+    ]);
+  });
+
+  it("enforces optional conversation assertion (409) on /send, /action, /model, and /now", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-conv-check-"));
+    cleanupDirs.push(dir);
+    const activeRecord = join(dir, "conv-actual.jsonl");
+
+    const tab = makeTab("t1", { status: { state: "idle" } });
+    const muxer = new ScriptedMuxer([tab], { t1: "EMPTY" });
+    const agent: Agent = {
+      id: "mock",
+      name: "Mock",
+      shell: " ",
+      input: () => "empty",
+      typed: () => "",
+      readsNow: () => "ctrl+x ctrl+s",
+      models: {
+        list: async () => [{ id: "m1", name: "M1", efforts: ["high"], usual: "high" }],
+        change: () => ({ words: "/model m1", done: /M1/ }),
+      },
+      records: {
+        of: async () => [activeRecord],
+        own: async () => activeRecord,
+        read: async () => ({ entries: [], shown: [], before: null, after: "0" }),
+        detail: async () => null,
+        mark: async () => "1",
+        about: async () => null,
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "mock", name: "Mock" }, agent }),
+    });
+    const srv = startServer({ port: 0, service });
+
+    try {
+      for (const [path, body] of [
+        ["/api/panes/t1/send", { text: "hi", conversation: "conv-stale.jsonl" }],
+        ["/api/panes/t1/action", { interrupt: true, conversation: "conv-stale.jsonl" }],
+        ["/api/panes/t1/model", { model: "m1", conversation: "conv-stale.jsonl" }],
+        ["/api/panes/t1/now", { conversation: "conv-stale.jsonl" }],
+      ] as const) {
+        const res = await fetch(`${srv.url}${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(409);
+        const payload = (await res.json()) as { code?: string };
+        expect(payload.code).toBe("conversation");
+      }
+
+      // Matching conversation succeeds on /send
+      const okRes = await fetch(`${srv.url}/api/panes/t1/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "hi", conversation: "conv-actual.jsonl" }),
+      });
+      expect(okRes.status).toBe(200);
+    } finally {
+      srv.stop();
+    }
+  });
+});
+
+describe("working-turn message queueing & POST /api/panes/:id/now", () => {
+  it("surfaces queue, queued_count, clears, now on ChatResponse, sends queueKey while working (respecting queuesWords & replyTo), and executes /now", async () => {
+    const recordPath = "/tmp/queue-conv.jsonl";
+    const tab = makeTab("t1", { status: { state: "working" } });
+    const muxer = new ScriptedMuxer([tab], {
+      t1: "RUNNING_BASH\nQueued · ctrl+enter to send now",
+    });
+
+    const work = new Work(true, false);
+    work.take({ type: "call", call: "c1", name: "Bash", input: { command: "bun test" }, at: 1000 });
+    work.take({ type: "queued", text: "/clear", at: 1001 });
+    work.take({ type: "queued", text: "then fix lint", at: 1002 });
+
+    let replyPrompt: string | null = null;
+    let allowReadNow = true;
+
+    const agent: Agent = {
+      id: "q-agent",
+      name: "QueueAgent",
+      shell: " ",
+      input: () => "empty",
+      typed: () => "",
+      queueKey: "tab",
+      queuesWords: true,
+      queued: () => 2,
+      clears: (words) => /^\/clear\b/.test(words),
+      readsNow: (screen, calls) =>
+        allowReadNow && calls.includes("Bash") && screen.includes("Queued")
+          ? "ctrl+x ctrl+s"
+          : null,
+      replyTo: () => replyPrompt,
+      asides: () => (replyPrompt ? 1 : 0),
+      records: {
+        of: async () => [recordPath],
+        own: async () => recordPath,
+        read: async () => ({ entries: [], shown: [], before: null, after: "0" }),
+        work: async () => work,
+        detail: async () => null,
+        mark: async () => "m1",
+        about: async () => null,
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "q-agent", name: "QueueAgent" }, agent }),
+    });
+    const srv = startServer({ port: 0, service });
+
+    try {
+      const chat = await service.getPaneChat("t1");
+      expect(chat.queue).toEqual(["/clear", "then fix lint"]);
+      expect(chat.queued_count).toBe(2);
+      expect(chat.waits).toBe(true);
+      expect(chat.clears).toBe(true);
+      expect(chat.now).toBe(true);
+
+      // 1. Follow-up message while working uses queueKey ("Tab")
+      const queuedRes = await service.sendMessage("t1", "follow up note");
+      expect(queuedRes).toEqual({ ok: true, queued: true });
+      expect(muxer.inputs.slice(-2).map((i) => i.req)).toEqual([
+        { text: "follow up note" },
+        { keys: ["Tab"] },
+      ]);
+
+      // 2. Slash command while working with `queuesWords: true` still uses Enter
+      muxer.inputs = [];
+      const cmdRes = await service.sendMessage("t1", "/status");
+      expect(cmdRes).toEqual({ ok: true });
+      expect(muxer.inputs.at(-1)?.req).toEqual({ text: "/status", submit: true });
+
+      // 3. When `replyTo` is active, reply goes directly with Enter (not queued)
+      replyPrompt = "Which port should I bind?";
+      const chatWithReply = await service.getPaneChat("t1");
+      expect(chatWithReply.reply_to).toBe("Which port should I bind?");
+      expect(chatWithReply.asides).toBe(1);
+      muxer.inputs = [];
+      const directRes = await service.sendMessage("t1", "Use port 8080");
+      expect(directRes).toEqual({ ok: true });
+      expect(muxer.inputs.at(-1)?.req).toEqual({ text: "Use port 8080", submit: true });
+      replyPrompt = null;
+
+      // 4. POST /api/panes/:id/now triggers readsNow keys ["Ctrl-X", "Ctrl-S"]
+      muxer.inputs = [];
+      const nowRes = await fetch(`${srv.url}/api/panes/t1/now`, { method: "POST" });
+      expect(nowRes.status).toBe(200);
+      expect(await nowRes.json()).toEqual({ ok: true, triggered: true });
+      expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Ctrl-X", "Ctrl-S"] });
+
+      // 5. When readsNow returns null while messages are still queued -> 409 no_queue
+      allowReadNow = false;
+      const blockedNow = await fetch(`${srv.url}/api/panes/t1/now`, { method: "POST" });
+      expect(blockedNow.status).toBe(409);
+      expect(((await blockedNow.json()) as { code?: string }).code).toBe("no_queue");
+    } finally {
+      srv.stop();
+    }
+  });
+});
+
+describe("Question / Approval card parity", () => {
+  it("hydrates truncated questions via asksIn & records.detail, renders Markdown plans, supports multi-select, back, skip, shows, away, asksMore, and UNREADABLE keys", async () => {
+    const recordPath = "/tmp/q-conv.jsonl";
+    const tab = makeTab("t1", { status: { state: "blocked" } });
+    const muxer = new ScriptedMuxer([tab], { t1: "QUESTION_MULTI" });
+
+    let currentAsked: Asked | null = {
+      text: "Which checks should run…",
+      about: null,
+      topic: "Checks",
+      place: "1/2",
+      many: true,
+      write: true,
+      optional: true,
+      back: "left",
+      left: 90,
+      cut: true,
+      options: [
+        { id: "1", label: "Unit…", detail: null },
+        { id: "2", label: "E2E…", detail: null },
+      ],
+    };
+
+    const recordedChoices: Array<{ options: string[]; text: string | null; many?: boolean }> = [];
+    let asksMorePrompt = false;
+
+    const agent: Agent = {
+      id: "q-full",
+      name: "FullQ",
+      question: () => currentAsked,
+      press: (_screen, choice) => {
+        recordedChoices.push({
+          options: [...choice.options],
+          text: choice.text,
+          ...(choice.many ? { many: choice.many } : {}),
+        });
+        if (choice.options[0] === "show-opt") {
+          return { at: "show", key: "right", last: true, shows: true };
+        }
+        if (choice.options[0] === "reject-opt") {
+          asksMorePrompt = true;
+          return { at: "rej", key: "2", last: true };
+        }
+        return { at: "done", key: "enter", last: true };
+      },
+      asksMore: (_screen, label) => (asksMorePrompt && label === "Reject" ? "enter" : undefined),
+      records: {
+        of: async () => [recordPath],
+        own: async () => recordPath,
+        read: async () => ({
+          entries: [
+            {
+              type: "tool",
+              id: "call-ask",
+              at: 1000,
+              name: "AskUserQuestion",
+              summary: "Checks",
+              ok: null,
+              detail: true,
+            },
+            {
+              type: "tool",
+              id: "call-plan",
+              at: 1001,
+              name: "ExitPlanMode",
+              summary: "Plan",
+              ok: null,
+              detail: true,
+            },
+          ],
+          shown: [],
+          before: null,
+          after: "2",
+        }),
+        detail: async (_rec, entryId) => {
+          if (entryId === "call-ask") {
+            return {
+              given: {
+                questions: [
+                  {
+                    id: "q1",
+                    header: "Checks",
+                    question: "Which checks should run before opening the PR?",
+                    multiSelect: true,
+                    options: [
+                      { label: "Unit tests", description: "Run bun test across all suites" },
+                      { label: "E2E visual QA", description: "Capture Playwright screenshots" },
+                    ],
+                  },
+                ],
+              },
+              answer: null,
+            };
+          }
+          if (entryId === "call-plan") {
+            return {
+              given: { plan: "# Rollout Plan\n\n- Step 1\n- Step 2" },
+              answer: null,
+            };
+          }
+          return null;
+        },
+        mark: async () => "m1",
+        about: async () => null,
+      },
+    };
+
+    const fixedNow = 1_700_000_000_000;
+    const service = new ChatService(muxer, {
+      now: () => new Date(fixedNow),
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "q-full", name: "FullQ" }, agent }),
+    });
+
+    // 1. Hydrated multi-select question with countdown & back & optional
+    const chat1 = await service.getPaneChat("t1");
+    expect(chat1.question?.text).toBe("Which checks should run before opening the PR?");
+    expect(chat1.question?.options.map((o) => o.label)).toEqual(["Unit tests", "E2E visual QA"]);
+    expect(chat1.question?.options[0]?.detail).toBe("Run bun test across all suites");
+    expect(chat1.question?.many).toBe(true);
+    expect(chat1.question?.optional).toBe(true);
+    expect(chat1.question?.back).toBe("left");
+    expect(chat1.question?.ends).toBe(fixedNow + 90_000);
+
+    // Multi-select submission
+    await service.sendAction("t1", { options: ["1", "2"], answer_text: "fast mode" });
+    expect(recordedChoices.at(-1)).toEqual({
+      options: ["1", "2"],
+      text: "fast mode",
+      many: true,
+    });
+
+    // Back action sends asked.back key ("Left")
+    muxer.inputs = [];
+    await service.sendAction("t1", { back: true });
+    expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Left"] });
+
+    // Skip optional question
+    await service.sendAction("t1", { skip: true });
+    expect(recordedChoices.at(-1)).toEqual({ options: [], text: null, many: true });
+
+    // 2. Markdown plan hydration (`asked.plan`)
+    currentAsked = {
+      text: "Ready to code?",
+      about: "truncated plan…",
+      plan: true,
+      cut: true,
+      many: false,
+      write: true,
+      options: [{ id: "1", label: "Approve", detail: null }],
+    };
+    const chatPlan = await service.getPaneChat("t1");
+    expect(chatPlan.question?.plan).toBe(true);
+    expect(chatPlan.question?.about).toBe("# Rollout Plan\n\n- Step 1\n- Step 2");
+
+    // 3. Two-stage `press.shows`, `under` + `away` option refusal, and `asksMore` confirmation
+    currentAsked = {
+      text: "Permission required",
+      about: "rm -rf build",
+      many: false,
+      write: false,
+      options: [
+        { id: "show-opt", label: "Always allow", detail: null },
+        { id: "away-opt", label: "Allow all", detail: null },
+        { id: "reject-opt", label: "Reject", detail: null },
+      ],
+      under: {
+        "away-opt": `Allows everything${MORE}`,
+      },
+    };
+    const chatUnder = await service.getPaneChat("t1");
+    expect(chatUnder.question?.options.find((o) => o.id === "show-opt")?.shows).toBe(true);
+    const awayOpt = chatUnder.question?.options.find((o) => o.label === "Allow all");
+    expect(awayOpt?.away).toBe(true);
+
+    // Clicking `shows` returns `{ ok: true, shows: true }` without confirming
+    const showRes = await service.sendAction("t1", { option_id: "show-opt" });
+    expect(showRes).toEqual({ ok: true, shows: true });
+
+    // Clicking `away` option is refused with 409
+    let awayErr: unknown = null;
+    try {
+      await service.sendAction("t1", { option_id: awayOpt!.id });
+    } catch (e) {
+      awayErr = e;
+    }
+    expect(awayErr).toBeInstanceOf(ChatServiceError);
+    expect((awayErr as ChatServiceError).status).toBe(409);
+
+    // Clicking Reject triggers `asksMore` confirmation Enter
+    muxer.inputs = [];
+    asksMorePrompt = false;
+    await service.sendAction("t1", { option_id: "reject-opt" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([{ text: "2" }, { keys: ["Enter"] }]);
+
+    // 4. UNREADABLE fallback dialog + screen_key
+    currentAsked = UNREADABLE;
+    muxer.screens["t1"] = "Some custom TUI modal\n[1] Yes  [2] No";
+    const chatUnreadable = await service.getPaneChat("t1");
+    expect(chatUnreadable.question?.unreadable).toBe(true);
+    expect(chatUnreadable.question?.screen_snippet).toContain("[1] Yes  [2] No");
+    expect(chatUnreadable.question?.keys).toEqual([...KEYS]);
+
+    muxer.inputs = [];
+    await service.sendAction("t1", { screen_key: "1" });
+    await service.sendAction("t1", { screen_key: "down" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([{ text: "1" }, { keys: ["Down"] }]);
+
+    let badScreenKeyErr: unknown = null;
+    try {
+      await service.sendAction("t1", { screen_key: "ctrl+z" });
+    } catch (e) {
+      badScreenKeyErr = e;
+    }
+    expect((badScreenKeyErr as ChatServiceError).status).toBe(400);
+  });
+});
+
+describe("Interrupt & status/title parity", () => {
+  it("handles agent.turn(screen).open overlay absorption and agent.forgets double-stop window", async () => {
+    const tabOpen = makeTab("t-open", { status: { state: "working" } });
+    const tabForgets = makeTab("t-forgets", { status: { state: "working" } });
+    const muxer = new ScriptedMuxer([tabOpen, tabForgets], {
+      "t-open": "OVERLAY_OPEN",
+      "t-forgets": "WORKING",
+    });
+
+    const sleeps: number[] = [];
+    let nowMs = 10_000;
+
+    const openAgent: Agent = {
+      id: "open-agent",
+      name: "OpenAgent",
+      turn: (s) =>
+        s === "OVERLAY_OPEN"
+          ? { seconds: 12, stops: 0, open: true }
+          : { seconds: 12, stops: 0, open: false },
+    };
+
+    const forgetsAgent: Agent = {
+      id: "forgets-agent",
+      name: "ForgetsAgent",
+      stop: () => "esc esc",
+      forgets: 5_000,
+    };
+
+    muxer.onSendInput = (id, req, m) => {
+      if (id === "t-open" && req.keys?.includes("Escape")) {
+        m.screens[id] = "WORKING_CLEAN";
+      }
+    };
+
+    const service = new ChatService(muxer, {
+      now: () => new Date(nowMs),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        nowMs += ms;
+      },
+      resolveAgent: (t) =>
+        t.id === "t-open"
+          ? { info: { id: "open-agent", name: "OpenAgent" }, agent: openAgent }
+          : { info: { id: "forgets-agent", name: "ForgetsAgent" }, agent: forgetsAgent },
+    });
+
+    // turn.open sends first Escape to dismiss overlay, then second Escape to interrupt
+    await service.sendAction("t-open", { interrupt: true });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { keys: ["Escape"] },
+      { keys: ["Escape"] },
+    ]);
+
+    // forgets: first double-stop fires immediately; second right near 5000ms boundary waits to reset window
+    muxer.inputs = [];
+    sleeps.length = 0;
+    await service.sendAction("t-forgets", { interrupt: true });
+    expect(sleeps).toHaveLength(0);
+    expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Escape", "Escape"] });
+
+    nowMs += 4_850; // 150ms left before forgets expires -> wait 170ms
+    await service.sendAction("t-forgets", { interrupt: true });
+    expect(sleeps).toContain(170);
+  });
+
+  it("handles fails(screen), isRemote(argv) -> reason cloud, isUp/isBeside, and topic(title)", async () => {
+    const agyAgent = agentOf("agy")!;
+    const codexAgent = agentOf("codex")!;
+
+    // isRemote on real agy agent (`agy --remote-agent`)
+    const cloudTab = makeTab("t-cloud", {
+      app: "agy",
+      title: "Antigravity CLI · Cloud Task",
+      foreground: { pid: 2001, name: "agy", argv: ["agy", "--remote-agent"], cwd: "/tmp/repo" },
+    });
+    const failTab = makeTab("t-fail", {
+      app: "omo",
+      title: "pi · Fix auth",
+      status: { state: "idle" },
+      foreground: { pid: 2002, name: "omo", argv: ["omo"], cwd: "/tmp/repo" },
+    });
+    const upBesideTab = makeTab("t-up", {
+      app: "codex",
+      title: "Refactor auth | repo",
+      status: { state: "idle" },
+    });
+
+    const muxer = new ScriptedMuxer([cloudTab, failTab, upBesideTab], {
+      "t-cloud": "Connected to remote cloud agent",
+      "t-fail": "  Error: API key invalid",
+      "t-up": "SCROLLED_UP_AND_BESIDE",
+    });
+
+    const upAgent: Agent = {
+      ...codexAgent,
+      isUp: (s) => s.includes("SCROLLED_UP"),
+      isBeside: (s) => s.includes("BESIDE"),
+      records: undefined,
+    };
+
+    const service = new ChatService(muxer, {
+      resolveAgent: (t) => {
+        if (t.id === "t-cloud") return { info: { id: "agy", name: "Antigravity" }, agent: agyAgent };
+        if (t.id === "t-fail") return { info: { id: "omo", name: "OmO" }, agent: agentOf("omo") };
+        return { info: { id: "codex", name: "Codex" }, agent: upAgent };
+      },
+    });
+
+    // Cloud session returns reason: "cloud" and clean extracted topic
+    const cloudChat = await service.getPaneChat("t-cloud");
+    expect(cloudChat.from).toBe("none");
+    expect(cloudChat.reason).toBe("cloud");
+    expect(cloudChat.pane.topic).toBe("Cloud Task");
+    expect(cloudChat.pane.title).toBe("Cloud Task");
+    expect(
+      resolveEmptyStateKind({
+        paneId: "t-cloud",
+        chat: cloudChat,
+        chatError: null,
+        daemonOffline: false,
+        showLoadingPlaceholder: false,
+      }),
+    ).toBe("cloud");
+
+    // agent.fails(screen) -> status: "error" before transcript exists
+    expect(deriveStatus(failTab, agentOf("omo"), { screen: "  Error: API key invalid" })).toBe(
+      "error",
+    );
+
+    // isUp & isBeside surfaced + codex topic extracted cleanly
+    const upChat = await service.getPaneChat("t-up");
+    expect(upChat.scrolled_up).toBe(true);
+    expect(upChat.beside).toBe(true);
+    expect(upChat.pane.topic).toBe("Refactor auth");
+    expect(upChat.pane.title).toBe("Refactor auth");
+
+    // Transient status-only title (codex `[ ! ] Action Required`) falls back cleanly to cwd_label
+    const fallbackTitle = extractPaneTitleAndTopic(
+      makeTab("t-status-title", { title: "[ ! ] Action Required", cwd_label: "my-repo" }),
+      codexAgent,
+    );
+    expect(fallbackTitle).toEqual({ title: "my-repo" });
+  });
+});
+
+describe("Frontend helpers for commands, display topic, and question controls", () => {
+  it("extracts and filters /, @, and $ commands including inline triggers", () => {
+    const cmds = [
+      { name: "compact", about: "Compact history" },
+      { name: "review-pr", about: "Review skill", sign: "@" as const },
+      { name: "deploy", about: "Deploy skill", sign: "$" as const, inside: true as const },
+    ];
+
+    expect(extractCommandQuery("/com", cmds)).toEqual({ sign: "/", query: "com", start: 0 });
+    expect(extractCommandQuery("please run @rev", cmds)).toEqual({
+      sign: "@",
+      query: "rev",
+      start: 11,
+    });
+    expect(extractCommandQuery("run $dep", cmds)).toEqual({ sign: "$", query: "dep", start: 4 });
+    expect(filterSlashCommands(cmds, "rev", 10, "@").map((c) => c.name)).toEqual(["review-pr"]);
+    expect(filterSlashCommands(cmds, "dep", 10, "$").map((c) => c.name)).toEqual(["deploy"]);
+  });
+
+  it("prefers pane.topic in formatPaneDisplay and formats question countdown & key labels", () => {
+    const display = formatPaneDisplay({
+      id: "p1",
+      title: "Antigravity CLI · Fix login",
+      topic: "Fix login",
+      app: "agy",
+      workspace: "ws",
+      workspace_label: "Main",
+      cwd: "/tmp/app",
+      cwd_label: "app",
+      active: true,
+      agent: { id: "agy", name: "Antigravity" },
+      status: "idle",
+      has_transcript: true,
+    });
+    expect(display.title).toBe("Fix login");
+    expect(formatCountdown(125)).toBe("2:05");
+    expect(formatCountdown(0)).toBe("0:00");
+    expect(screenKeyLabel("enter")).toBe("Enter");
+    expect(screenKeyLabel("3")).toBe("3");
+  });
+});

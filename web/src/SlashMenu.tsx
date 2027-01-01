@@ -24,12 +24,13 @@ export function SlashMenu({
   if (commands.length === 0) return null;
 
   return (
-    <div className="slash-menu" role="listbox" aria-label="Slash commands">
+    <div className="slash-menu" role="listbox" aria-label="Commands">
       {commands.map((cmd, idx) => {
         const selected = idx === activeIndex;
+        const prefix = cmd.sign ?? "/";
         return (
           <button
-            key={cmd.name}
+            key={`${prefix}:${cmd.name}`}
             ref={(node) => {
               itemRefs.current[idx] = node;
             }}
@@ -41,7 +42,10 @@ export function SlashMenu({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onSelect(cmd)}
           >
-            <span className="slash-name">/{cmd.name}</span>
+            <span className="slash-name">
+              {prefix}
+              {cmd.name}
+            </span>
             {cmd.about && <span className="slash-about">{cmd.about}</span>}
           </button>
         );
