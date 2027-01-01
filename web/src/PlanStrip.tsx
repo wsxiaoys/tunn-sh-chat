@@ -4,13 +4,18 @@ import { CheckIcon, ChecklistIcon, ChevronIcon, CircleIcon, SpinnerIcon } from "
 
 type PlanStepKind = "done" | "active" | "pending";
 
-function classifyStepState(state: string): PlanStepKind {
+export function classifyPlanStepState(state: string): PlanStepKind {
   const normalized = state.trim().toLowerCase();
   if (normalized === "done" || normalized === "completed") return "done";
   if (normalized === "now" || normalized === "in_progress" || normalized === "active") {
     return "active";
   }
   return "pending";
+}
+
+export function shouldRenderPlanStrip(plan: ChatPlan | null | undefined): boolean {
+  if (!plan?.steps || plan.steps.length === 0) return false;
+  return plan.steps.some((step) => classifyPlanStepState(step.state) !== "done");
 }
 
 function StepStateIcon({ kind }: { kind: PlanStepKind }) {
@@ -31,11 +36,12 @@ export function PlanStrip({ plan }: { plan: ChatPlan }) {
 
   const classified: Array<{ step: ChatPlanStep; kind: PlanStepKind }> = plan.steps.map((step) => ({
     step,
-    kind: classifyStepState(step.state),
+    kind: classifyPlanStepState(step.state),
   }));
 
   const doneCount = classified.filter((item) => item.kind === "done").length;
   const totalCount = classified.length;
+  if (doneCount === totalCount) return null;
   const activeStep =
     classified.find((item) => item.kind === "active")?.step ??
     classified.find((item) => item.kind === "pending")?.step ??
