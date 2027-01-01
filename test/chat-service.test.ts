@@ -1687,6 +1687,7 @@ describe("deriveStatus Ovis precedence, agy activity, prev_msg, sentAtByTab grac
         root,
       ),
       id: "agy-live",
+      foreground: { pid: 4002, name: "agy", argv: ["agy"], cwd: root },
     };
     const absentPrevMsgTab: MuxerTab = {
       ...makeAgyTab(
@@ -1697,20 +1698,36 @@ describe("deriveStatus Ovis precedence, agy activity, prev_msg, sentAtByTab grac
         root,
       ),
       id: "agy-absent",
+      foreground: { pid: 4003, name: "agy", argv: ["agy"], cwd: root },
     };
 
     const muxer = new MemoryMuxer(
       [prevMsgTab, liveMsgTab, absentPrevMsgTab],
       {
-        // Even with empty screen, JSONL work.activity.working === false overrides stale working
+        // Even with empty screen, an owned agy transcript resolves JSONL work.activity.working === false to override stale working
         "agy-1": "",
         "agy-live": agyWorkingScreen,
         "agy-absent": agyWorkingScreen,
       },
     );
 
+    const realAgy = agentOf("agy")!;
+    const agyWithOwnedLock: Agent = {
+      ...realAgy,
+      records: {
+        ...realAgy.records!,
+        own: async (running) => (running.processes[0]?.pid === 4001 ? transcriptPath : undefined),
+      },
+    };
+
     let nowMs = tDone + 5_000;
-    const service = new ChatService(muxer, { now: () => new Date(nowMs) });
+    const service = new ChatService(muxer, {
+      now: () => new Date(nowMs),
+      resolveAgent: () => ({
+        info: { id: realAgy.id, name: realAgy.name },
+        agent: agyWithOwnedLock,
+      }),
+    });
 
     // listPanes omits status_msg when prev_msg === true and preserves when false/absent
     const panesBefore = await service.listPanes();
@@ -1729,8 +1746,9 @@ describe("deriveStatus Ovis precedence, agy activity, prev_msg, sentAtByTab grac
     const panesCached = await service.listPanes();
     expect(panesCached.panes.find((p) => p.id === "agy-1")?.status).toBe("idle");
 
-    // Live working tab preserves status_msg and stays working
+    // Live working tab preserves status_msg, stays working, and never steals agy-1's owned transcript
     const chatLive = await service.getPaneChat("agy-live");
+    expect(chatLive.from).toBe("none");
     expect(chatLive.pane.status).toBe("working");
     expect(chatLive.pane.status_msg).toBe("Running live verification");
 
@@ -1880,5 +1898,766 @@ describe("deriveStatus Ovis precedence, agy activity, prev_msg, sentAtByTab grac
     }
     expect(missingErr).toBeInstanceOf(ChatServiceError);
     expect((missingErr as ChatServiceError).status).toBe(404);
+  });
+});
+
+
+describe("ChatService transcript ownership, fresh pane isolation, and screen hygiene", () => {
+  type RecordFixture = {
+    shown: string[];
+    entries: Array<{ type: "user"; id: string; at: number; text: string; files: string[] } | { type: "text"; id: string; at: number; text: string }>;
+    runs?: { model?: { id: string; name: string }; effort?: string | null };
+    working?: boolean;
+    helpers?: Record<string, { entries: Array<{ type: "text"; id: string; at: number; text: string }> }>;
+  };
+
+  function makeTab(id: string, pid: number, cwd: string, app = "stub-agent"): MuxerTab {
+    return {
+      id,
+      title: app,
+      app,
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd,
+      cwd_label: basename(cwd),
+      active: true,
+      status: { state: "idle" },
+      foreground: { pid, name: app, argv: [app], cwd },
+    };
+  }
+
+  function makeStubAgent(opts: {
+    id?: string;
+    namesAtOnce?: true;
+    fixtures: Record<string, RecordFixture>;
+    order?: () => string[];
+    own?: NonNullable<NonNullable<Agent["records"]>["own"]>;
+    unsaid?: Agent["unsaid"];
+    since?: Agent["since"];
+    said?: Agent["said"];
+    written?: Agent["written"];
+    typed?: Agent["typed"];
+    commands?: Agent["commands"];
+    models?: Agent["models"];
+  }): Agent {
+    const id = opts.id ?? "stub-agent";
+    const fixtures = opts.fixtures;
+    const lineHooks = opts.typed
+      ? {
+          input: () => "draft" as const,
+          typed: opts.typed,
+          ...(opts.written ? { written: opts.written } : {}),
+        }
+      : {};
+    return {
+      id,
+      name: "Stub Agent",
+      ...(opts.namesAtOnce ? { namesAtOnce: true as const } : {}),
+      ...(opts.unsaid ? { unsaid: opts.unsaid } : {}),
+      ...(opts.since ? { since: opts.since } : {}),
+      ...(opts.said ? { said: opts.said } : {}),
+      ...(opts.commands ? { commands: opts.commands } : {}),
+      ...(opts.models ? { models: opts.models } : {}),
+      ...lineHooks,
+      records: {
+        of: async () => (opts.order ? opts.order() : Object.keys(fixtures)),
+        ...(opts.own ? { own: opts.own } : {}),
+        known: async (recordPath) => fixtures[recordPath]?.shown ?? [],
+        read: async (recordPath) => {
+          const direct = fixtures[recordPath];
+          if (direct) {
+            return {
+              entries: direct.entries,
+              shown: direct.shown,
+              before: null,
+              after: "end",
+              ...(direct.runs ? { runs: direct.runs } : {}),
+            };
+          }
+          for (const parent of Object.values(fixtures)) {
+            const helper = parent.helpers?.[recordPath];
+            if (helper) {
+              return { entries: helper.entries, shown: [], before: null, after: "end" };
+            }
+          }
+          return null;
+        },
+        work: async (recordPath) => ({
+          goesOn: () => ({}),
+          tasks: () => [],
+          plan: [],
+          made: new Set<string>(),
+          titles: new Map<string, string>(),
+          calls: new Map<string, string>(),
+          queue: () => [],
+          rings: () => false,
+          goal: undefined,
+          worked: 0,
+          whole: true,
+          ...(fixtures[recordPath]?.working !== undefined
+            ? {
+                activity: {
+                  type: "activity" as const,
+                  working: fixtures[recordPath]!.working!,
+                  at: 1_000,
+                  prompt: 900,
+                },
+              }
+            : {}),
+        }),
+        helper: async (recordPath, taskId) => {
+          const helperPath = `${recordPath}#helper:${taskId}`;
+          return fixtures[recordPath]?.helpers?.[helperPath] ? helperPath : null;
+        },
+        detail: async () => null,
+        mark: async (recordPath) => recordPath,
+        about: async () => null,
+      },
+    };
+  }
+
+  it("handles { begun } from records.own by clearing stale cache, returning clean empty chat, and binding once written", async () => {
+    const cwd = "/tmp/fresh-begun-repo";
+    const otherPath = "/tmp/sessions/other-pane-session.jsonl";
+    const newPath = "/tmp/sessions/brand-new-session.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [otherPath]: {
+        shown: ["Other pane prompt about production deploy"],
+        entries: [
+          { type: "user", id: "u-other", at: 1, text: "Other pane prompt about production deploy", files: [] },
+          { type: "text", id: "a-other", at: 2, text: "Deploy finished cleanly." },
+        ],
+      },
+    };
+
+    let ownResult: unknown = otherPath;
+    const agent = makeStubAgent({
+      fixtures,
+      own: async () => ownResult as never,
+    });
+    const tab = makeTab("p-fresh", 1001, cwd);
+    const muxer = new MemoryMuxer([tab], { "p-fresh": "Other pane prompt about production deploy" });
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: agent.id, name: agent.name }, agent }),
+    });
+
+    // Seed cache with an earlier conversation on the same tab
+    const seeded = await service.getPaneChat("p-fresh");
+    expect(seeded.from).toBe("record");
+    expect(seeded.conversation).toBe("other-pane-session.jsonl");
+    expect(seeded.entries).toHaveLength(2);
+
+    // Transition to a brand-new unwritten session ({ begun }) -> cache evicted, clean empty conversation
+    ownResult = { begun: newPath };
+    const fresh = await service.getPaneChat("p-fresh");
+    expect(fresh.from).toBe("record");
+    expect(fresh.entries).toEqual([]);
+    expect(fresh.conversation).toBe("brand-new-session.jsonl");
+    expect(fresh.pane.has_transcript).toBe(false);
+
+    // Empty begun string produces conversation: null
+    ownResult = { begun: "" };
+    const emptyBegun = await service.getPaneChat("p-fresh");
+    expect(emptyBegun.from).toBe("record");
+    expect(emptyBegun.entries).toEqual([]);
+    expect(emptyBegun.conversation).toBeNull();
+
+    // Once user sends first message and transcript is written, own() returns newPath -> binds cleanly
+    fixtures[newPath] = {
+      shown: ["First message in brand new pane"],
+      entries: [
+        { type: "user", id: "u-new", at: 10, text: "First message in brand new pane", files: [] },
+        { type: "text", id: "a-new", at: 11, text: "Hello from the new session!" },
+      ],
+    };
+    ownResult = newPath;
+    muxer.screens["p-fresh"] = "First message in brand new pane";
+
+    const bound = await service.getPaneChat("p-fresh");
+    expect(bound.from).toBe("record");
+    expect(bound.conversation).toBe("brand-new-session.jsonl");
+    expect(bound.entries.some((e) => e.type === "text" && e.text === "Hello from the new session!")).toBe(true);
+  });
+
+  it("checks agent.unsaid(plainScreen) for fresh welcome screens and /clear transitions across real Claude and agy agents, and respects namesAtOnce", async () => {
+    const root = makeTempDir("tunn-chat-unsaid-");
+    const claudeHome = join(root, "claude-home");
+    const projectDir = join(root, "shared-repo");
+    mkdirSync(projectDir, { recursive: true });
+    setTempEnv("CLAUDE_CONFIG_DIR", claudeHome);
+
+    const storageDir = join(claudeHome, "projects", projectOf(projectDir));
+    mkdirSync(storageDir, { recursive: true });
+    const existingPath = join(storageDir, "44444444-4444-4444-4444-444444444444.jsonl");
+    writeFileSync(
+      existingPath,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          timestamp: "2027-01-01T08:00:00.000Z",
+          cwd: projectDir,
+          message: { role: "user", content: "Existing conversation in shared repo" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a1",
+          timestamp: "2027-01-01T08:00:02.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Existing assistant reply." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const claudeWelcomeWithAnsi = [
+      "\x1b[1m ▐▛███▜▌   Claude Code v2.1.340\x1b[0m",
+      "▝▜█████▛▘  Opus 4.6 · Claude Max",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────────────────────────────────────",
+    ].join("\n");
+
+    const claudeTab: MuxerTab = {
+      id: "c-clear",
+      title: "claude",
+      app: "claude",
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd: projectDir,
+      cwd_label: "shared-repo",
+      active: true,
+      status: { state: "idle" },
+      foreground: { pid: 3100, name: "claude", argv: ["claude"], cwd: projectDir },
+    };
+
+    const muxer = new MemoryMuxer([claudeTab], {
+      "c-clear": "❯ Existing conversation in shared repo\n● Existing assistant reply.",
+    });
+    const service = new ChatService(muxer);
+
+    // Poll 1: bound to existing session via screen match
+    const beforeClear = await service.getPaneChat("c-clear");
+    expect(beforeClear.from).toBe("record");
+    expect(beforeClear.conversation).toBe("44444444-4444-4444-4444-444444444444.jsonl");
+    expect(beforeClear.entries.length).toBeGreaterThan(0);
+
+    // Poll 2: user runs /clear -> Claude welcome banner triggers agent.unsaid(plainScreen) -> cache evicted, empty chat
+    muxer.screens["c-clear"] = claudeWelcomeWithAnsi;
+    const afterClear = await service.getPaneChat("c-clear");
+    expect(afterClear.from).toBe("record");
+    expect(afterClear.entries).toEqual([]);
+    expect(afterClear.conversation).toBeNull();
+
+    // Poll 3: user sends first message in cleared pane and new transcript is written -> binds cleanly to new session
+    const nextPath = join(storageDir, "66666666-6666-6666-6666-666666666666.jsonl");
+    writeFileSync(
+      nextPath,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u2",
+          timestamp: "2027-01-01T08:05:00.000Z",
+          cwd: projectDir,
+          message: { role: "user", content: "Start fresh refactor of metrics collector" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a2",
+          timestamp: "2027-01-01T08:05:03.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Metrics refactor plan ready." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    muxer.screens["c-clear"] = [
+      " ▐▛███▜▌   Claude Code v2.1.340",
+      "❯ Start fresh refactor of metrics collector",
+      "● Metrics refactor plan ready.",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────────────────────────────────────",
+    ].join("\n");
+
+    const afterFirstMessage = await service.getPaneChat("c-clear");
+    expect(afterFirstMessage.from).toBe("record");
+    expect(afterFirstMessage.conversation).toBe("66666666-6666-6666-6666-666666666666.jsonl");
+    expect(afterFirstMessage.entries.some((e) => e.type === "text" && e.text === "Metrics refactor plan ready.")).toBe(true);
+
+    // Real agy welcome screen triggers agy.unsaid and never steals another brain transcript
+    const agyHome = join(root, "agy-home");
+    const agyLogDir = join(agyHome, "brain", "77777777-7777-7777-7777-777777777777", ".system_generated", "logs");
+    mkdirSync(agyLogDir, { recursive: true });
+    setTempEnv("ANTIGRAVITY_APP_DATA_DIR", agyHome);
+    writeFileSync(
+      join(agyLogDir, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        source: "USER",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2027-01-01T08:00:00.000Z",
+        content: "<USER_REQUEST>\nAnother pane secret conversation\n</USER_REQUEST>",
+      }) + "\n",
+    );
+    const agyFreshScreen = [
+      "  Antigravity CLI 1.2.3",
+      "────────────────────────────────────────────────────────────",
+      "> ",
+      "────────────────────────────────────────────────────────────",
+      "? for shortcuts                         Gemini 3 Pro (High)",
+    ].join("\n");
+    const agyTab: MuxerTab = {
+      id: "agy-fresh",
+      title: "agy",
+      app: "agy",
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd: projectDir,
+      cwd_label: "shared-repo",
+      active: true,
+      status: { state: "idle" },
+      foreground: { pid: 3101, name: "agy", argv: ["agy"], cwd: projectDir },
+    };
+    const agyMuxer = new MemoryMuxer([agyTab], { "agy-fresh": agyFreshScreen });
+    const agyChat = await new ChatService(agyMuxer).getPaneChat("agy-fresh");
+    expect(agyChat.from).toBe("record");
+    expect(agyChat.entries).toEqual([]);
+    expect(agyChat.conversation).toBeNull();
+
+    // namesAtOnce semantics: exact claim is suppressed when unsaid && !namesAtOnce, trusted when namesAtOnce === true
+    const recPath = "/tmp/sessions/proven.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [recPath]: {
+        shown: ["Proven transcript line"],
+        entries: [{ type: "text", id: "e1", at: 1, text: "Proven transcript line" }],
+      },
+    };
+    const tabUnsaid = makeTab("t-names", 3200, projectDir);
+    const unsaidMuxer = new MemoryMuxer([tabUnsaid], { "t-names": "WELCOME BANNER" });
+
+    const withoutNamesAtOnce = makeStubAgent({
+      fixtures,
+      own: async () => recPath,
+      unsaid: (scr) => (scr.includes("WELCOME BANNER") ? scr : null),
+    });
+    const resWithout = await new ChatService(unsaidMuxer, {
+      resolveAgent: () => ({ info: { id: withoutNamesAtOnce.id, name: withoutNamesAtOnce.name }, agent: withoutNamesAtOnce }),
+    }).getPaneChat("t-names");
+    expect(resWithout.from).toBe("record");
+    expect(resWithout.entries).toEqual([]);
+    expect(resWithout.conversation).toBeNull();
+
+    const withNamesAtOnce = makeStubAgent({
+      namesAtOnce: true,
+      fixtures,
+      own: async () => ({ path: recPath, as: "lock" }),
+      unsaid: (scr) => (scr.includes("WELCOME BANNER") ? scr : null),
+    });
+    const resWith = await new ChatService(unsaidMuxer, {
+      resolveAgent: () => ({ info: { id: withNamesAtOnce.id, name: withNamesAtOnce.name }, agent: withNamesAtOnce }),
+    }).getPaneChat("t-names");
+    expect(resWith.from).toBe("record");
+    expect(resWith.conversation).toBe("proven.jsonl");
+    expect(resWith.entries).toHaveLength(1);
+  });
+
+  it("never falls back blindly to candidates[0] on own === null or unmatched screens, while preserving same-pid cache under modals", async () => {
+    const cwd = "/tmp/no-fallback-repo";
+    const pathA = "/tmp/sessions/session-a.jsonl";
+    const pathB = "/tmp/sessions/session-b.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [pathA]: {
+        shown: ["Unique discussion about kernel scheduler tuning"],
+        entries: [{ type: "text", id: "ea", at: 1, text: "Unique discussion about kernel scheduler tuning" }],
+      },
+      [pathB]: {
+        shown: ["Another thread about postgres vacuum"],
+        entries: [{ type: "text", id: "eb", at: 2, text: "Another thread about postgres vacuum" }],
+      },
+    };
+
+    let ownValue: unknown = undefined;
+    const agent = makeStubAgent({
+      fixtures,
+      own: async () => ownValue as never,
+    });
+    const tab = makeTab("p1", 4001, cwd);
+    const muxer = new MemoryMuxer([tab], { p1: "Initializing workspace..." });
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: agent.id, name: agent.name }, agent }),
+    });
+
+    // 1. Fresh pane with unmatched screen and own === undefined -> from: "none", NEVER candidates[0]
+    const unmatched = await service.getPaneChat("p1");
+    expect(unmatched.from).toBe("none");
+    expect(unmatched.reason).toBe("no_transcript");
+    expect(unmatched.entries).toEqual([]);
+
+    // 2. Once screen matches session-b, it binds and caches with pid 4001
+    muxer.screens["p1"] = "Another thread about postgres vacuum";
+    const matched = await service.getPaneChat("p1");
+    expect(matched.from).toBe("record");
+    expect(matched.conversation).toBe("session-b.jsonl");
+
+    // 3. Same pid with temporary modal obscuring screen (unsaid === false) -> reuses same-pid cached record
+    muxer.screens["p1"] = "Settings modal — press Esc to close";
+    const underModal = await service.getPaneChat("p1");
+    expect(underModal.from).toBe("record");
+    expect(underModal.conversation).toBe("session-b.jsonl");
+
+    // 4. Explicit conflict (own === null) -> evicts cache and returns from: "none", NEVER falls back to candidates[0]
+    ownValue = null;
+    muxer.screens["p1"] = "Another thread about postgres vacuum";
+    const conflicted = await service.getPaneChat("p1");
+    expect(conflicted.from).toBe("none");
+    expect(conflicted.reason).toBe("no_transcript");
+
+    // Confirm cache was evicted: subsequent poll with own === undefined and modal screen stays "none"
+    ownValue = undefined;
+    muxer.screens["p1"] = "Settings modal — press Esc to close";
+    const afterConflict = await service.getPaneChat("p1");
+    expect(afterConflict.from).toBe("none");
+    expect(afterConflict.reason).toBe("no_transcript");
+  });
+
+  it("restricts candidate matching strictly to claim.among and uses claim.hint only as a safe tie-breaker", async () => {
+    const cwd = "/tmp/among-hint-repo";
+    const outsidePath = "/tmp/sessions/outside.jsonl";
+    const insideA = "/tmp/sessions/inside-a.jsonl";
+    const insideB = "/tmp/sessions/inside-b.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [outsidePath]: {
+        shown: ["Shared header line for tie test", "Extra outside match line that scores higher"],
+        entries: [{ type: "text", id: "eo", at: 1, text: "Outside transcript" }],
+      },
+      [insideA]: {
+        shown: ["Shared header line for tie test"],
+        entries: [{ type: "text", id: "ea", at: 2, text: "Inside A transcript" }],
+      },
+      [insideB]: {
+        shown: ["Shared header line for tie test"],
+        entries: [{ type: "text", id: "eb", at: 3, text: "Inside B transcript" }],
+      },
+    };
+
+    let ofCalls = 0;
+    let claimValue: unknown = { among: [insideA, insideB] };
+    const agent = makeStubAgent({
+      fixtures,
+      order: () => {
+        ofCalls++;
+        return [outsidePath, insideA, insideB];
+      },
+      own: async () => claimValue as never,
+      unsaid: (scr) => (scr.includes("FRESH_BANNER") ? scr : null),
+    });
+
+    const tab1 = makeTab("p-among", 5001, cwd);
+    const tab2 = makeTab("p-owner", 5002, cwd);
+    const muxer = new MemoryMuxer([tab1, tab2], {
+      "p-among": "Shared header line for tie test\nExtra outside match line that scores higher",
+      "p-owner": "Inside B transcript",
+    });
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: agent.id, name: agent.name }, agent }),
+    });
+
+    // 1. { among: [insideA, insideB] } never calls records.of and never picks higher-scoring outsidePath
+    const amongMatch = await service.getPaneChat("p-among");
+    expect(ofCalls).toBe(0);
+    expect(amongMatch.from).toBe("record");
+    expect(amongMatch.conversation).toBe("inside-a.jsonl");
+
+    // 2. Empty { among: [] } or non-matching screen returns "none" (never falls back to records.of or among[0])
+    claimValue = { among: [] };
+    const emptyAmong = await service.getPaneChat("p-among");
+    expect(ofCalls).toBe(0);
+    expect(emptyAmong.from).toBe("none");
+
+    claimValue = { among: [insideB] };
+    muxer.screens["p-among"] = "Completely unrelated screen text";
+    const unmatchedAmong = await service.getPaneChat("p-among");
+    expect(unmatchedAmong.from).toBe("none");
+
+    // 3. { hint: insideB } breaks an exact screen-score tie in favor of insideB
+    claimValue = { hint: insideB };
+    muxer.screens["p-among"] = "Shared header line for tie test";
+    const hintTie = await service.getPaneChat("p-among");
+    expect(hintTie.from).toBe("record");
+    expect(hintTie.conversation).toBe("inside-b.jsonl");
+
+    // 4. { hint } never overrides unsaid
+    muxer.screens["p-among"] = "FRESH_BANNER\nShared header line for tie test";
+    const hintUnsaid = await service.getPaneChat("p-among");
+    expect(hintUnsaid.from).toBe("record");
+    expect(hintUnsaid.entries).toEqual([]);
+    expect(hintUnsaid.conversation).toBeNull();
+
+    // 5. { hint } never steals another pane's proven record
+    claimValue = insideB;
+    const ownerChat = await service.getPaneChat("p-owner");
+    expect(ownerChat.from).toBe("record");
+    expect(ownerChat.conversation).toBe("inside-b.jsonl");
+
+    claimValue = { hint: insideB };
+    muxer.screens["p-among"] = "Shared header line for tie test";
+    const noStealHint = await service.getPaneChat("p-among");
+    expect(noStealHint.from).toBe("record");
+    expect(noStealHint.conversation).not.toBe("inside-b.jsonl");
+  });
+
+  it("invalidates cache on pid change across getPaneChat, listPanes, getHelperChat, listCommands, and changeModel", async () => {
+    const cwd = "/tmp/pid-invalidation-repo";
+    const oldPath = "/tmp/sessions/old-proc.jsonl";
+    const helperPath = `${oldPath}#helper:sub_1`;
+    const fixtures: Record<string, RecordFixture> = {
+      [oldPath]: {
+        shown: ["Old process session output line"],
+        entries: [{ type: "text", id: "e1", at: 1, text: "Old process session output line" }],
+        runs: { model: { id: "model-old", name: "Model Old" }, effort: "low" },
+        working: true,
+        helpers: {
+          [helperPath]: { entries: [{ type: "text", id: "h1", at: 2, text: "Old helper output" }] },
+        },
+      },
+    };
+
+    const commandRecordArgs: Array<string | undefined> = [];
+    let observedChangeRuns: unknown = null;
+    const agent = makeStubAgent({
+      fixtures,
+      unsaid: (scr) => (scr.includes("CLEARED_SCREEN") ? scr : null),
+      commands: async (_folder, _procs, recordPath) => {
+        commandRecordArgs.push(recordPath);
+        return [{ name: "status", about: "Show status" }];
+      },
+      models: {
+        list: async () => [
+          { id: "model-old", name: "Model Old", efforts: ["low"], usual: "low" },
+          { id: "model-new", name: "Model New", efforts: ["high"], usual: "high" },
+        ],
+        change: (to, current) => {
+          observedChangeRuns = current;
+          return { words: `/model ${"model" in to ? to.model : ""}`, done: /switched/i };
+        },
+      },
+    });
+
+    const tab = makeTab("p-restart", 6001, cwd);
+    const muxer = new MemoryMuxer([tab], {
+      "p-restart": "Old process session output line",
+    });
+    const service = new ChatService(muxer, {
+      modelPollMs: 1,
+      modelPollMax: 2,
+      resolveAgent: () => ({ info: { id: agent.id, name: agent.name }, agent }),
+    });
+
+    // Bind pid 6001 -> oldPath
+    const initial = await service.getPaneChat("p-restart");
+    expect(initial.from).toBe("record");
+    expect(initial.conversation).toBe("old-proc.jsonl");
+    expect(initial.pane.status).toBe("working");
+
+    // Verify helper and commands see oldPath while pid 6001 is active
+    const helperBefore = await service.getHelperChat("p-restart", "sub_1");
+    expect(helperBefore.entries[0]?.type).toBe("text");
+    await service.listCommands("p-restart");
+    expect(commandRecordArgs.at(-1)).toBe(oldPath);
+
+    // Case A: Same pid, user runs /clear (unsaid screen) -> getHelperChat 404, listCommands drops stale recordPath, changeModel not blocked by stale working=true
+    muxer.screens["p-restart"] = "CLEARED_SCREEN";
+    let clearHelperErr: unknown;
+    try {
+      await service.getHelperChat("p-restart", "sub_1");
+    } catch (e) {
+      clearHelperErr = e;
+    }
+    expect(clearHelperErr).toBeInstanceOf(ChatServiceError);
+    expect((clearHelperErr as ChatServiceError).status).toBe(404);
+
+    // Re-seed cache for pid 6001, then verify listCommands invalidates on CLEARED_SCREEN
+    muxer.screens["p-restart"] = "Old process session output line";
+    await service.getPaneChat("p-restart");
+    muxer.screens["p-restart"] = "CLEARED_SCREEN";
+    await service.listCommands("p-restart");
+    expect(commandRecordArgs.at(-1)).toBeUndefined();
+
+    // Re-seed cache for pid 6001 (working=true), then restart process with new pid 6002
+    muxer.screens["p-restart"] = "Old process session output line";
+    await service.getPaneChat("p-restart");
+
+    tab.foreground = { pid: 6002, name: "stub-agent", argv: ["stub-agent"], cwd };
+    muxer.screens["p-restart"] = "Fresh blank screen without match";
+
+    // listPanes prunes dead pid 6001 cache -> status is idle (not stale working=true from oldPath)
+    const panesAfterRestart = await service.listPanes();
+    expect(panesAfterRestart.panes[0]?.status).toBe("idle");
+
+    // getPaneChat returns "none" (does not inherit pid 6001's cached transcript)
+    const chatAfterRestart = await service.getPaneChat("p-restart");
+    expect(chatAfterRestart.from).toBe("none");
+
+    // getHelperChat rejects with 404 instead of leaking pid 6001's subagent
+    let restartHelperErr: unknown;
+    try {
+      await service.getHelperChat("p-restart", "sub_1");
+    } catch (e) {
+      restartHelperErr = e;
+    }
+    expect(restartHelperErr).toBeInstanceOf(ChatServiceError);
+    expect((restartHelperErr as ChatServiceError).status).toBe(404);
+
+    // listCommands passes recordPath === undefined for new pid 6002
+    await service.listCommands("p-restart");
+    expect(commandRecordArgs.at(-1)).toBeUndefined();
+
+    // changeModel is NOT blocked by stale working=true and does NOT read old-proc.jsonl runs
+    const switched = await service.changeModel("p-restart", { model: "model-new" });
+    expect(switched.ok).toBe(true);
+    expect(observedChangeRuns).toEqual({});
+  });
+
+  it("prevents cross-pane stealing of proven records and releases them when the owning pane closes", async () => {
+    const cwd = "/tmp/cross-pane-repo";
+    const sessionA = "/tmp/sessions/pane-a-owned.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [sessionA]: {
+        shown: ["Discussing distributed consensus Raft log compaction"],
+        entries: [{ type: "text", id: "ea", at: 1, text: "Discussing distributed consensus Raft log compaction" }],
+      },
+    };
+
+    const agent = makeStubAgent({
+      fixtures,
+      own: async (running) => (running.processes[0]?.pid === 7001 ? sessionA : undefined),
+    });
+
+    const tabA = makeTab("pane-a", 7001, cwd);
+    const tabB = makeTab("pane-b", 7002, cwd);
+    const muxer = new MemoryMuxer([tabA, tabB], {
+      "pane-a": "Discussing distributed consensus Raft log compaction",
+      "pane-b": "Discussing distributed consensus Raft log compaction",
+    });
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: agent.id, name: agent.name }, agent }),
+    });
+
+    // Pane A proves ownership of sessionA
+    const chatA = await service.getPaneChat("pane-a");
+    expect(chatA.from).toBe("record");
+    expect(chatA.conversation).toBe("pane-a-owned.jsonl");
+
+    // Pane B (without own) cannot steal sessionA even if its screen quotes sessionA's text
+    const chatB = await service.getPaneChat("pane-b");
+    expect(chatB.from).toBe("none");
+    expect(chatB.reason).toBe("no_transcript");
+
+    // When Pane A closes, cache is pruned on listPanes/getPaneChat and Pane B can now match sessionA
+    muxer.tabs = [tabB];
+    await service.listPanes();
+    const chatBAfterClose = await service.getPaneChat("pane-b");
+    expect(chatBAfterClose.from).toBe("record");
+    expect(chatBAfterClose.conversation).toBe("pane-a-owned.jsonl");
+  });
+
+  it("cleans screen text via agent.since, agent.said, and agent.written/agent.typed before scoring", async () => {
+    const cwd = "/tmp/screen-hygiene-repo";
+    const oldSession = "/tmp/sessions/old-session.jsonl";
+    const newSession = "/tmp/sessions/new-session.jsonl";
+    const fixtures: Record<string, RecordFixture> = {
+      [oldSession]: {
+        shown: ["Legacy billing migration rollback notes"],
+        entries: [{ type: "text", id: "eo", at: 1, text: "Legacy billing migration rollback notes" }],
+      },
+      [newSession]: {
+        shown: ["Current telemetry pipeline dashboard fix"],
+        entries: [{ type: "text", id: "en", at: 2, text: "Current telemetry pipeline dashboard fix" }],
+      },
+    };
+
+    // 1. agent.since slices off earlier session text above the session boundary
+    const sinceAgent = makeStubAgent({
+      fixtures,
+      since: (scr) => {
+        const idx = scr.lastIndexOf("=== NEW SESSION ===");
+        return idx >= 0 ? scr.slice(idx) : null;
+      },
+    });
+    const tabSince = makeTab("p-since", 8001, cwd);
+    const muxerSince = new MemoryMuxer([tabSince], {
+      "p-since": "Legacy billing migration rollback notes\n=== NEW SESSION ===\nWaiting for prompt...",
+    });
+    const resSince = await new ChatService(muxerSince, {
+      resolveAgent: () => ({ info: { id: sinceAgent.id, name: sinceAgent.name }, agent: sinceAgent }),
+    }).getPaneChat("p-since");
+    expect(resSince.from).toBe("none");
+
+    // 2. agent.said strips tool output / quoted lines so they cannot falsely bind
+    const saidAgent = makeStubAgent({
+      fixtures,
+      said: (scr) => scr.split("\n").filter((l) => !l.startsWith("  └ ")).join("\n"),
+    });
+    const tabSaid = makeTab("p-said", 8002, cwd);
+    const muxerSaid = new MemoryMuxer([tabSaid], {
+      "p-said": "• Read old-notes.md\n  └ Legacy billing migration rollback notes",
+    });
+    const resSaid = await new ChatService(muxerSaid, {
+      resolveAgent: () => ({ info: { id: saidAgent.id, name: saidAgent.name }, agent: saidAgent }),
+    }).getPaneChat("p-said");
+    expect(resSaid.from).toBe("none");
+
+    // 3. agent.written strips unsent composer draft text so typing words from another session does not steal it
+    const writtenAgent = makeStubAgent({
+      fixtures,
+      written: (scr) => {
+        const m = /^❯ (.+)$/m.exec(scr);
+        return m ? m[1]! : "";
+      },
+      typed: () => null,
+    });
+    const tabWritten = makeTab("p-written", 8003, cwd);
+    const muxerWritten = new MemoryMuxer([tabWritten], {
+      "p-written": "────────────────────────\n❯ Legacy billing migration rollback notes\n────────────────────────",
+    });
+    const resWritten = await new ChatService(muxerWritten, {
+      resolveAgent: () => ({ info: { id: writtenAgent.id, name: writtenAgent.name }, agent: writtenAgent }),
+    }).getPaneChat("p-written");
+    expect(resWritten.from).toBe("none");
+
+    // 4. Falls back to agent.typed when agent.written returns null (including multiline drafts)
+    const typedFallbackAgent = makeStubAgent({
+      fixtures,
+      written: () => null,
+      typed: () => "Legacy billing migration rollback notes\nsecond draft line",
+    });
+    const tabTyped = makeTab("p-typed", 8004, cwd);
+    const muxerTyped = new MemoryMuxer([tabTyped], {
+      "p-typed": "❯ Legacy billing migration rollback notes\n  second draft line",
+    });
+    const resTyped = await new ChatService(muxerTyped, {
+      resolveAgent: () => ({ info: { id: typedFallbackAgent.id, name: typedFallbackAgent.name }, agent: typedFallbackAgent }),
+    }).getPaneChat("p-typed");
+    expect(resTyped.from).toBe("none");
+
+    // While keeping real sent conversation lines above the composer intact
+    muxerTyped.screens["p-typed"] = [
+      "● Current telemetry pipeline dashboard fix",
+      "❯ Legacy billing migration rollback notes",
+      "  second draft line",
+    ].join("\n");
+    const resTypedReal = await new ChatService(muxerTyped, {
+      resolveAgent: () => ({ info: { id: typedFallbackAgent.id, name: typedFallbackAgent.name }, agent: typedFallbackAgent }),
+    }).getPaneChat("p-typed");
+    expect(resTypedReal.from).toBe("record");
+    expect(resTypedReal.conversation).toBe("new-session.jsonl");
   });
 });
