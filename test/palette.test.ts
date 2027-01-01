@@ -119,10 +119,10 @@ describe("buildPaletteCssVars", () => {
       "--on-primary": "#1e1e2e",
       "--panel": "#181825",
       "--input": "#181825",
-      "--code": "#181825",
+      "--code": "color-mix(in srgb, #181825 93%, #cdd6f4)",
       "--raised": "#313244",
-      "--bubble": "#313244",
-      "--code-word": "#313244",
+      "--bubble": "color-mix(in srgb, #1e1e2e 93%, #cdd6f4)",
+      "--code-word": "color-mix(in srgb, #1e1e2e 91%, #cdd6f4)",
       "--line": "#45475a",
       "--line-strong": "color-mix(in srgb, #45475a 75%, #cdd6f4)",
       "--strong": "#cdd6f4",
@@ -170,6 +170,60 @@ describe("buildPaletteCssVars", () => {
       "--chrome": "#fdf6e3",
       "--on-primary": "#fdf6e3",
     });
+
+    // panel & raised without fg -> direct non-mixed fallbacks
+    expect(buildPaletteCssVars({ panel: "#fcfcfd", raised: "#ffffff" })).toEqual({
+      "--panel": "#fcfcfd",
+      "--input": "#fcfcfd",
+      "--code": "#fcfcfd",
+      "--raised": "#ffffff",
+      "--bubble": "#ffffff",
+      "--code-word": "#ffffff",
+    });
+
+    // raised + fg without bg -> mixes raised toward fg
+    expect(buildPaletteCssVars({ raised: "#ffffff", fg: "#15171b" })).toMatchObject({
+      "--raised": "#ffffff",
+      "--bubble": "color-mix(in srgb, #ffffff 93%, #15171b)",
+      "--code-word": "color-mix(in srgb, #ffffff 91%, #15171b)",
+    });
+  });
+
+  it("keeps bg/panel/raised exact while deriving distinct --code, --code-word, and --bubble for Flutter Light & Dark palettes", () => {
+    const flutterLight = buildPaletteCssVars({
+      bg: "#f6f7f9",
+      panel: "#fcfcfd",
+      raised: "#ffffff",
+      line: "#e2e5ec",
+      fg: "#15171b",
+      dim: "#666e7d",
+    });
+    expect(flutterLight["--bg"]).toBe("#f6f7f9");
+    expect(flutterLight["--panel"]).toBe("#fcfcfd");
+    expect(flutterLight["--raised"]).toBe("#ffffff");
+    expect(flutterLight["--code"]).toBe("color-mix(in srgb, #fcfcfd 93%, #15171b)");
+    expect(flutterLight["--code"]).not.toBe(flutterLight["--panel"]);
+    expect(flutterLight["--code-word"]).toBe("color-mix(in srgb, #f6f7f9 91%, #15171b)");
+    expect(flutterLight["--code-word"]).not.toBe(flutterLight["--raised"]);
+    expect(flutterLight["--code-word"]).not.toBe(flutterLight["--bg"]);
+    expect(flutterLight["--bubble"]).toBe("color-mix(in srgb, #f6f7f9 93%, #15171b)");
+    expect(flutterLight["--bubble"]).not.toBe(flutterLight["--raised"]);
+
+    const flutterDark = buildPaletteCssVars({
+      bg: "#15171b",
+      panel: "#1b1e24",
+      raised: "#22262e",
+      line: "#2d323d",
+      fg: "#f4f7fb",
+      dim: "#98a1b2",
+    });
+    expect(flutterDark["--bg"]).toBe("#15171b");
+    expect(flutterDark["--panel"]).toBe("#1b1e24");
+    expect(flutterDark["--raised"]).toBe("#22262e");
+    expect(flutterDark["--code"]).toBe("color-mix(in srgb, #1b1e24 93%, #f4f7fb)");
+    expect(flutterDark["--code"]).not.toBe(flutterDark["--panel"]);
+    expect(flutterDark["--code-word"]).toBe("color-mix(in srgb, #15171b 91%, #f4f7fb)");
+    expect(flutterDark["--bubble"]).toBe("color-mix(in srgb, #15171b 93%, #f4f7fb)");
   });
 
   it("returns empty map for empty or invalid direct inputs and never emits semantic tokens", () => {
@@ -302,6 +356,13 @@ describe("web/index.html pre-paint inline script parity", () => {
         search: "?embed=1",
         hash: "#/pane/t177?theme=dark&bg=1e1e2e&panel=181825&raised=313244&line=45475a&fg=cdd6f4&dim=a6adc8",
         expectedTheme: "dark",
+      },
+      {
+        name: "Flutter Light hash",
+        pathname: "/",
+        search: "?embed=1",
+        hash: "#/pane/t1?theme=light&bg=f6f7f9&panel=fcfcfd&raised=ffffff&line=e2e5ec&fg=15171b&dim=666e7d",
+        expectedTheme: "light",
       },
       {
         name: "Solarized Light hash",

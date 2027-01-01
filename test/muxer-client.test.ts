@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   DEFAULT_MUXER_INPUT_TIMEOUT_MS,
   DEFAULT_MUXER_TIMEOUT_MS,
+  expandCursorForward,
   MuxerClient,
   MuxerClientError,
   type MuxerInputRequest,
@@ -12,6 +13,7 @@ import {
   normalizeMuxerKey,
   resolveDaemonSock,
 } from "../src/muxer-client.ts";
+import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
 
 const cleanupPaths: string[] = [];
 
@@ -281,6 +283,68 @@ describe("MuxerClient over Unix domain socket", () => {
       expect(splitClient.inputTimeoutMs).toBe(4_000);
     } finally {
       AbortSignal.timeout = origTimeout;
+      server.stop(true);
+    }
+  });
+
+  it("expands rex CSI cursor-forward escapes in getScreen so agy.typed, agy.pasted, and agy.runs work", async () => {
+    // Unit checks on expandCursorForward edge cases & SGR preservation
+    expect(expandCursorForward(">\x1b[1CReply...")).toBe("> Reply...");
+    expect(expandCursorForward(">\x1b[CReply")).toBe("> Reply");
+    expect(expandCursorForward(">\x1b[0CReply")).toBe("> Reply");
+    expect(expandCursorForward("a\x1b[9999Cb")).toBe(`a${" ".repeat(512)}b`);
+    expect(
+      expandCursorForward("\x1b[0m\x1b[38;5;8m? for shortcuts\x1b[4C\x1b[0m\x1b[2mGemini Neon\x1b[0m"),
+    ).toBe("\x1b[0m\x1b[38;5;8m? for shortcuts    \x1b[0m\x1b[2mGemini Neon\x1b[0m");
+
+    const rule = "─".repeat(80);
+    const idleFooter =
+      "\x1b[0m\x1b[38;5;8m? for shortcuts\x1b[45C\x1b[0m\x1b[2mGemini Neon · medium\x1b[0m";
+    const typingFooter =
+      "\x1b[60C\x1b[0m\x1b[2mGemini Neon · medium\x1b[0m";
+    const beforeRaw = [rule, ">", rule, idleFooter].join("\n");
+    const typedRaw = [rule, ">\x1b[1CReply...", rule, typingFooter].join("\n");
+
+    const agy = agentOf("agy")!;
+    // Without CSI cursor-forward expansion, rex screens break agy.typed, agy.pasted, and agy.runs
+    expect(agy.typed!(typedRaw)).toBeNull();
+    expect(agy.pasted!(beforeRaw, typedRaw, "Reply...")).toBe(false);
+    expect(agy.runs!(beforeRaw, null)).toEqual({});
+
+    const dir = makeTempDir("tunn-chat-rex-csi-");
+    const sockPath = join(dir, "daemon.sock");
+    let currentRaw = beforeRaw;
+
+    const server = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/t-rex/screen") {
+          return Response.json({ id: "t-rex", ansi: true, screen: currentRaw });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    try {
+      const client = new MuxerClient({ sockPath });
+
+      const beforeRes = await client.getScreen("t-rex", { ansi: true });
+      expect(agy.typed!(beforeRes.screen)).toBe("");
+      expect(agy.runs!(beforeRes.screen, null)).toEqual({
+        model: { id: "Gemini Neon", name: "Gemini Neon" },
+        effort: "medium",
+      });
+
+      currentRaw = typedRaw;
+      const typedRes = await client.getScreen("t-rex", { ansi: true });
+      expect(agy.typed!(typedRes.screen)).toBe("Reply...");
+      expect(agy.pasted!(beforeRes.screen, typedRes.screen, "Reply...")).toBe(true);
+      expect(agy.runs!(typedRes.screen, null)).toEqual({
+        model: { id: "Gemini Neon", name: "Gemini Neon" },
+        effort: "medium",
+      });
+    } finally {
       server.stop(true);
     }
   });

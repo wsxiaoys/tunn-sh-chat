@@ -162,6 +162,7 @@ export function Composer({
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
@@ -177,7 +178,7 @@ export function Composer({
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
 
-  const isWorking = status === "working" || status === "blocked";
+  const isWorking = status === "working";
   const hasDraft = draft.trim().length > 0;
   const readyReferences = useMemo(
     () =>
@@ -237,6 +238,22 @@ export function Composer({
       setModelMenuOpen(false);
     }
   }, [isWorking, hasModels, modelMenuOpen]);
+
+  // Dismiss SlashMenu on outside pointerdown (e.g. tapping the timeline on mobile without an Escape key)
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (slashMenuRef.current?.contains(target)) return;
+      if (textareaRef.current?.contains(target)) return;
+      setDismissedDraft(draftRef.current);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [menuOpen]);
 
   // Escape (capture phase so it deterministically wins over global Escape) and outside-click dismiss for ModelPicker
   useEffect(() => {
@@ -584,6 +601,7 @@ export function Composer({
       <div className="composer-shell">
         {menuOpen && (
           <SlashMenu
+            menuRef={slashMenuRef}
             commands={slashMatches}
             activeIndex={safeIndex}
             onHover={setActiveIndex}

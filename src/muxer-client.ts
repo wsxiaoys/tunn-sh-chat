@@ -168,6 +168,22 @@ export function resolveDaemonSock(
   return join(home, ".local", "state", "tunn.sh", "daemon.sock");
 }
 
+const MAX_CSI_FORWARD_SPACES = 512;
+const CSI_CURSOR_FORWARD_RE = /\x1b\[(\d*)C/g;
+
+/**
+ * Expand horizontal ANSI CSI cursor-forward sequences (`\x1b[<n>C`) into literal spaces
+ * so `Bun.stripANSI()` preserves real terminal column spacing on multiplexers such as `rex`
+ * without altering SGR color codes.
+ */
+export function expandCursorForward(screen: string): string {
+  return screen.replace(CSI_CURSOR_FORWARD_RE, (_match, count: string) => {
+    const parsed = count ? Number.parseInt(count, 10) : 1;
+    const n = Math.min(MAX_CSI_FORWARD_SPACES, Math.max(1, Number.isFinite(parsed) ? parsed : 1));
+    return " ".repeat(n);
+  });
+}
+
 export const DEFAULT_MUXER_TIMEOUT_MS = 5_000;
 export const DEFAULT_MUXER_INPUT_TIMEOUT_MS = 15_000;
 
@@ -239,7 +255,7 @@ export class MuxerClient implements MuxerClientLike {
     return {
       id: typeof obj["id"] === "string" ? obj["id"] : tabId,
       ansi: Boolean(obj["ansi"]),
-      screen: obj["screen"] as string,
+      screen: expandCursorForward(obj["screen"] as string),
     };
   }
 
