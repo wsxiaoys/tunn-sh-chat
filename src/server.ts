@@ -1,12 +1,18 @@
 import { type AssetResolver, createAssetResolver } from "./assets.ts";
 import { ChatService, ChatServiceError, MAX_UPLOAD_BYTES } from "./chat-service.ts";
 import { MuxerClient, type MuxerClientLike } from "./muxer-client.ts";
-import type { ActionRequest, ModelChangeRequest } from "./types.ts";
+import {
+  CHAT_SERVICE_NAME,
+  removeChatStateFileIfOwned,
+  writeChatStateFile,
+} from "./state-file.ts";
+import type { ActionRequest, ModelChangeRequest, QuickHealthResponse } from "./types.ts";
 
 export interface ServerOptions {
   host?: string;
   port?: number;
   sockPath?: string;
+  stateFile?: string | null;
   muxer?: MuxerClientLike;
   service?: ChatService;
   assets?: AssetResolver;
@@ -272,8 +278,9 @@ export function createPaneWatcherHub(
 export function startServer(options: ServerOptions = {}): RunningServer {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 7318;
-  const muxer = options.muxer ?? new MuxerClient({ sockPath: options.sockPath });
-  const service = options.service ?? new ChatService(muxer);
+  const stateFile = options.stateFile?.trim() || null;
+  const service =
+    options.service ?? new ChatService(options.muxer ?? new MuxerClient({ sockPath: options.sockPath }));
   const assets = options.assets ?? createAssetResolver(options.distDir);
   const ssePollMs = options.ssePollMs ?? 1_000;
 
@@ -308,6 +315,16 @@ export function startServer(options: ServerOptions = {}): RunningServer {
     try {
       if (pathname === "/api/health") {
         if (req.method !== "GET") return methodNotAllowed("GET");
+        const quick = url.searchParams.get("quick");
+        if (quick === "1" || quick === "true") {
+          const payload: QuickHealthResponse = {
+            ok: true,
+            service: CHAT_SERVICE_NAME,
+            pid: process.pid,
+            sock_path: service.sockPath,
+          };
+          return jsonResponse(payload);
+        }
         return jsonResponse(await service.health());
       }
 
@@ -438,12 +455,43 @@ export function startServer(options: ServerOptions = {}): RunningServer {
   const actualPort = bunServer.port ?? port;
   const resolvedHost = bunServer.hostname ?? host;
 
+  let stateWritten = false;
+  let stateCleaned = false;
+  const cleanupStateFile = () => {
+    if (stateCleaned || !stateWritten || !stateFile) return;
+    stateCleaned = true;
+    removeChatStateFileIfOwned(stateFile, { pid: process.pid, port: actualPort });
+  };
+
+  if (stateFile) {
+    try {
+      writeChatStateFile(stateFile, {
+        service: CHAT_SERVICE_NAME,
+        pid: process.pid,
+        port: actualPort,
+        host: resolvedHost,
+        started_at: new Date().toISOString(),
+      });
+      stateWritten = true;
+      process.once("exit", cleanupStateFile);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`Warning: failed to write state file ${stateFile}: ${msg}`);
+    }
+  }
+
+  let stopped = false;
+
   return {
     url: `http://${resolvedHost}:${actualPort}`,
     port: actualPort,
     host: resolvedHost,
     service,
     stop() {
+      if (stopped) return;
+      stopped = true;
+      process.off("exit", cleanupStateFile);
+      cleanupStateFile();
       hub.stopAll();
       bunServer.stop(true);
     },

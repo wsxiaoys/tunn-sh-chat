@@ -148,11 +148,24 @@ export interface ChatResponse {
   updated_at: number;
 }
 
-export interface HealthResponse {
+export interface ChatStateRecord {
+  service: "tunn-sh-chat";
+  pid: number;
+  port: number;
+  host: string;
+  started_at: string;
+}
+
+export interface QuickHealthResponse {
   ok: true;
+  service: "tunn-sh-chat";
+  pid: number;
+  sock_path: string;
+}
+
+export interface HealthResponse extends QuickHealthResponse {
   sock_connected: boolean;
   muxer: string;
-  sock_path: string;
   error?: string;
 }
 

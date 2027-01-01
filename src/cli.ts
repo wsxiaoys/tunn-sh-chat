@@ -1,5 +1,6 @@
 import { resolveDaemonSock } from "./muxer-client.ts";
 import { startServer } from "./server.ts";
+import { resolveChatStateFile } from "./state-file.ts";
 
 export interface CliConfig {
   host: string;
@@ -71,15 +72,28 @@ export function main(argv: readonly string[] = process.argv.slice(2)): void {
   }
 
   const sockPath = resolveDaemonSock(cfg.sock);
+  const stateFile = resolveChatStateFile(sockPath);
   const running = startServer({
     host: cfg.host,
     port: cfg.port,
     sockPath,
+    stateFile,
   });
 
   console.log(`tunn-sh-chat listening on ${running.url} (daemon.sock: ${sockPath})`);
 
+  const onExit = () => {
+    running.stop();
+  };
+  process.once("exit", onExit);
+
+  let shuttingDown = false;
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    process.off("exit", onExit);
     running.stop();
     process.exit(0);
   };
