@@ -297,7 +297,7 @@ export function App() {
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [chat?.entries.length, chat?.question?.text]);
+  }, [chat?.updated_at, chat?.entries.length, chat?.question?.text]);
 
   const handleScroll = () => {
     const el = timelineRef.current;

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
-import { startServer } from "../src/server.ts";
+import { createPaneWatcherHub, startServer } from "../src/server.ts";
+import type { ChatResponse } from "../src/types.ts";
 import { projectOf } from "../vendor/ovis/packages/agents/claude/projects.ts";
 
 const cleanupDirs: string[] = [];
@@ -222,6 +223,121 @@ describe("HTTP & SSE Server", () => {
       expect(p.panes).toEqual([]);
     } finally {
       srv.stop();
+    }
+  });
+
+  it("tears down PaneWatcher and stops polling when SSE enqueue throws or signal is already aborted", async () => {
+    let calls = 0;
+    let messageText = "initial";
+    const makeChat = (): ChatResponse => ({
+      pane: {
+        id: "p1",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "workstation-a",
+        cwd: "/tmp/demo",
+        cwd_label: "demo",
+        active: true,
+        agent: { id: "claude", name: "Claude" },
+        status: "idle",
+        has_transcript: true,
+      },
+      from: "record",
+      conversation: "conv-1",
+      entries: [{ type: "text", id: "e1", at: 1, text: messageText }],
+      question: null,
+      updated_at: Date.now(),
+    });
+
+    const hub = createPaneWatcherHub(
+      {
+        async getPaneChat() {
+          calls++;
+          return makeChat();
+        },
+      },
+      30,
+    );
+
+    try {
+      // 1. Already-aborted signal at subscription start: closes sink, creates no watcher, makes 0 polls
+      let abortedClosed = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            throw new Error("should not enqueue when already aborted");
+          },
+          close() {
+            abortedClosed = true;
+          },
+        },
+        AbortSignal.abort(),
+      );
+      expect(abortedClosed).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+      await Bun.sleep(90);
+      expect(calls).toBe(0);
+
+      // 2. Enqueue error on initial snapshot (before abort/cancel fires): cleans up subscriber & stops polling
+      const ac1 = new AbortController();
+      let closedOnInitialError = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            throw new TypeError("Controller is already closed");
+          },
+          close() {
+            closedOnInitialError = true;
+          },
+        },
+        ac1.signal,
+      );
+      expect(hub.activeWatcherCount()).toBe(1);
+      await Bun.sleep(20);
+      expect(closedOnInitialError).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+      const callsAfterInitialError = calls;
+      expect(callsAfterInitialError).toBe(1);
+      await Bun.sleep(100);
+      expect(calls).toBe(callsAfterInitialError);
+
+      // 3. Enqueue succeeds initially, then throws on a subsequent poll broadcast: cleans up watcher & stops polling
+      const ac2 = new AbortController();
+      let enqueueCount = 0;
+      let closedOnPollError = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            enqueueCount++;
+            if (enqueueCount > 1) {
+              throw new TypeError("Broken pipe");
+            }
+          },
+          close() {
+            closedOnPollError = true;
+          },
+        },
+        ac2.signal,
+      );
+      await Bun.sleep(20);
+      expect(enqueueCount).toBe(1);
+      expect(hub.activeWatcherCount()).toBe(1);
+
+      messageText = "updated reply";
+      await Bun.sleep(70);
+      expect(enqueueCount).toBe(2);
+      expect(closedOnPollError).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+
+      const callsAfterPollError = calls;
+      await Bun.sleep(100);
+      expect(calls).toBe(callsAfterPollError);
+    } finally {
+      hub.stopAll();
     }
   });
 });

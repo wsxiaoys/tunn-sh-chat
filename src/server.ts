@@ -63,22 +63,45 @@ function chatFingerprint(payload: Record<string, unknown>): string {
   return JSON.stringify(stable);
 }
 
-export function startServer(options: ServerOptions = {}): RunningServer {
-  const host = options.host ?? "127.0.0.1";
-  const port = options.port ?? 7318;
-  const muxer = options.muxer ?? new MuxerClient({ sockPath: options.sockPath });
-  const service = options.service ?? new ChatService(muxer);
-  const assets = options.assets ?? createAssetResolver(options.distDir);
-  const ssePollMs = options.ssePollMs ?? 1_000;
+export interface SseSink {
+  enqueue(chunk: Uint8Array): void;
+  close(): void;
+}
 
+export interface PaneWatcherHub {
+  attachSubscriber(tabId: string, sink: SseSink, signal: AbortSignal): () => void;
+  activeWatcherCount(): number;
+  stopAll(): void;
+}
+
+export function createPaneWatcherHub(
+  service: Pick<ChatService, "getPaneChat">,
+  ssePollMs = 1_000,
+): PaneWatcherHub {
+  const encoder = new TextEncoder();
   const watchers = new Map<string, PaneWatcher>();
 
-  function broadcast(watcher: PaneWatcher, event: string, data: string): void {
-    for (const send of watcher.subscribers) {
+  function removeSubscriber(
+    tabId: string,
+    watcher: PaneWatcher,
+    send: (event: string, data: string) => void,
+  ): void {
+    watcher.subscribers.delete(send);
+    if (watcher.subscribers.size === 0) {
+      clearInterval(watcher.timer);
+      clearInterval(watcher.keepalive);
+      if (watchers.get(tabId) === watcher) {
+        watchers.delete(tabId);
+      }
+    }
+  }
+
+  function broadcast(tabId: string, watcher: PaneWatcher, event: string, data: string): void {
+    for (const send of [...watcher.subscribers]) {
       try {
         send(event, data);
       } catch {
-        watcher.subscribers.delete(send);
+        removeSubscriber(tabId, watcher, send);
       }
     }
   }
@@ -88,104 +111,140 @@ export function startServer(options: ServerOptions = {}): RunningServer {
     watcher.polling = true;
     try {
       const chat = await service.getPaneChat(tabId);
+      if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
       const fp = chatFingerprint(chat as unknown as Record<string, unknown>);
       if (fp !== watcher.lastFingerprint) {
         watcher.lastFingerprint = fp;
-        broadcast(watcher, "chat", JSON.stringify(chat));
+        broadcast(tabId, watcher, "chat", JSON.stringify(chat));
       }
     } catch (error) {
+      if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
       const msg = error instanceof Error ? error.message : String(error);
       const status = error instanceof ChatServiceError ? error.status : 500;
       const errFp = `error:${status}:${msg}`;
       if (errFp !== watcher.lastFingerprint) {
         watcher.lastFingerprint = errFp;
-        broadcast(watcher, "error", JSON.stringify({ error: msg, status }));
+        broadcast(tabId, watcher, "error", JSON.stringify({ error: msg, status }));
       }
     } finally {
       watcher.polling = false;
     }
   }
 
+  function attachSubscriber(tabId: string, sink: SseSink, signal: AbortSignal): () => void {
+    let closed = false;
+    let attachedWatcher: PaneWatcher | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      signal.removeEventListener("abort", onAbort);
+      if (attachedWatcher) {
+        removeSubscriber(tabId, attachedWatcher, send);
+        attachedWatcher = null;
+      }
+      try {
+        sink.close();
+      } catch {
+        // already closed
+      }
+    };
+
+    const onAbort = () => {
+      cleanup();
+    };
+
+    const writeRaw = (chunk: string) => {
+      if (closed) return;
+      try {
+        sink.enqueue(encoder.encode(chunk));
+      } catch {
+        cleanup();
+      }
+    };
+
+    const send = (event: string, data: string) => {
+      writeRaw(`event: ${event}\ndata: ${data}\n\n`);
+    };
+
+    if (signal.aborted) {
+      cleanup();
+      return cleanup;
+    }
+
+    let watcher = watchers.get(tabId);
+    if (!watcher) {
+      const created: PaneWatcher = {
+        subscribers: new Set(),
+        lastFingerprint: null,
+        polling: false,
+        timer: setInterval(() => {
+          void pollPane(tabId, created);
+        }, ssePollMs),
+        keepalive: setInterval(() => {
+          broadcast(tabId, created, "ping", "{}");
+        }, 15_000),
+      };
+      watchers.set(tabId, created);
+      watcher = created;
+    }
+    attachedWatcher = watcher;
+    watcher.subscribers.add(send);
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    // Send initial snapshot immediately for this new subscriber
+    void service
+      .getPaneChat(tabId)
+      .then((chat) => {
+        if (closed) return;
+        const fp = chatFingerprint(chat as unknown as Record<string, unknown>);
+        if (watchers.get(tabId) === watcher) {
+          watcher.lastFingerprint = fp;
+        }
+        send("chat", JSON.stringify(chat));
+      })
+      .catch((error) => {
+        if (closed) return;
+        const msg = error instanceof Error ? error.message : String(error);
+        const status = error instanceof ChatServiceError ? error.status : 500;
+        send("error", JSON.stringify({ error: msg, status }));
+      });
+
+    return cleanup;
+  }
+
+  return {
+    attachSubscriber,
+    activeWatcherCount() {
+      return watchers.size;
+    },
+    stopAll() {
+      for (const watcher of watchers.values()) {
+        clearInterval(watcher.timer);
+        clearInterval(watcher.keepalive);
+      }
+      watchers.clear();
+    },
+  };
+}
+
+export function startServer(options: ServerOptions = {}): RunningServer {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 7318;
+  const muxer = options.muxer ?? new MuxerClient({ sockPath: options.sockPath });
+  const service = options.service ?? new ChatService(muxer);
+  const assets = options.assets ?? createAssetResolver(options.distDir);
+  const ssePollMs = options.ssePollMs ?? 1_000;
+
+  const hub = createPaneWatcherHub(service, ssePollMs);
+
   function subscribePane(tabId: string, signal: AbortSignal): Response {
-    const encoder = new TextEncoder();
     let cleanup: (() => void) | null = null;
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        let closed = false;
-        const writeRaw = (chunk: string) => {
-          if (closed) return;
-          try {
-            controller.enqueue(encoder.encode(chunk));
-          } catch {
-            closed = true;
-            cleanup?.();
-          }
-        };
-        const send = (event: string, data: string) => {
-          writeRaw(`event: ${event}\ndata: ${data}\n\n`);
-        };
-
-        let watcher = watchers.get(tabId);
-        if (!watcher) {
-          const created: PaneWatcher = {
-            subscribers: new Set(),
-            lastFingerprint: null,
-            polling: false,
-            timer: setInterval(() => {
-              void pollPane(tabId, created);
-            }, ssePollMs),
-            keepalive: setInterval(() => {
-              for (const sub of created.subscribers) {
-                try {
-                  sub("ping", "{}");
-                } catch {
-                  created.subscribers.delete(sub);
-                }
-              }
-            }, 15_000),
-          };
-          watchers.set(tabId, created);
-          watcher = created;
-        }
-        watcher.subscribers.add(send);
-
-        cleanup = () => {
-          if (closed) return;
-          closed = true;
-          const active = watchers.get(tabId);
-          if (active) {
-            active.subscribers.delete(send);
-            if (active.subscribers.size === 0) {
-              clearInterval(active.timer);
-              clearInterval(active.keepalive);
-              watchers.delete(tabId);
-            }
-          }
-          try {
-            controller.close();
-          } catch {
-            // already closed
-          }
-        };
-
-        signal.addEventListener("abort", () => cleanup?.(), { once: true });
-
-        // Send initial snapshot immediately for this new subscriber
-        void service
-          .getPaneChat(tabId)
-          .then((chat) => {
-            if (closed) return;
-            const fp = chatFingerprint(chat as unknown as Record<string, unknown>);
-            if (watcher) watcher.lastFingerprint = fp;
-            send("chat", JSON.stringify(chat));
-          })
-          .catch((error) => {
-            if (closed) return;
-            const msg = error instanceof Error ? error.message : String(error);
-            const status = error instanceof ChatServiceError ? error.status : 500;
-            send("error", JSON.stringify({ error: msg, status }));
-          });
+        cleanup = hub.attachSubscriber(tabId, controller, signal);
       },
       cancel() {
         cleanup?.();
@@ -308,11 +367,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
     host: resolvedHost,
     service,
     stop() {
-      for (const watcher of watchers.values()) {
-        clearInterval(watcher.timer);
-        clearInterval(watcher.keepalive);
-      }
-      watchers.clear();
+      hub.stopAll();
       bunServer.stop(true);
     },
   };
