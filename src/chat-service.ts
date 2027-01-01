@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { behindAt, type Agent, type Asked, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
 import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
@@ -49,12 +49,15 @@ const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_UPLOAD_BASENAME = 120;
+const MAX_UPLOAD_COLLISION_ATTEMPTS = 100;
+const MAX_UPLOAD_HEX_FALLBACK_ATTEMPTS = 16;
 
 export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   modelPollMs?: number;
   modelPollMax?: number;
   uploadRootDir?: string;
+  now?: () => Date;
 }
 
 interface CachedTranscript {
@@ -475,15 +478,90 @@ function mergeLiveRuns(
   return extractRuns(merged);
 }
 
-export function sanitizeUploadPaneId(rawPaneId: string): string {
-  const cleaned = rawPaneId
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^\.+/, "")
-    .slice(0, 64);
-  if (!cleaned || cleaned === "." || cleaned === "..") {
-    return "pane";
+export function resolveUploadRootDir(
+  uploadRootDir?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const explicit = uploadRootDir?.trim();
+  if (explicit) return explicit;
+  const fromEnv = env["TUNN_CHAT_UPLOAD_DIR"]?.trim();
+  if (fromEnv) return fromEnv;
+  return join(homedir(), ".cache", "tunn.sh", "uploads");
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+export function formatUploadDateDir(now: Date): string {
+  return `${String(now.getFullYear()).padStart(4, "0")}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+}
+
+function formatUploadTimeStamp(now: Date): string {
+  return `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+}
+
+function splitFilenameStemExt(safeName: string): { stem: string; ext: string } {
+  const dot = safeName.lastIndexOf(".");
+  if (dot > 0 && dot < safeName.length - 1) {
+    return { stem: safeName.slice(0, dot), ext: safeName.slice(dot) };
   }
-  return cleaned;
+  return { stem: safeName, ext: "" };
+}
+
+function isFileExistsError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "EEXIST"
+  );
+}
+
+function writeUploadExclusive(
+  datedDir: string,
+  safeName: string,
+  data: Uint8Array,
+  now: Date,
+): { savedPath: string; savedName: string } {
+  const tryWrite = (candidateName: string): { savedPath: string; savedName: string } | null => {
+    const candidatePath = resolve(datedDir, candidateName);
+    if (!candidatePath.startsWith(datedDir + sep)) {
+      throw new ChatServiceError(400, "Invalid upload filename");
+    }
+    try {
+      writeFileSync(candidatePath, data, { mode: 0o600, flag: "wx" });
+      chmodSync(candidatePath, 0o600);
+      return { savedPath: candidatePath, savedName: candidateName };
+    } catch (error) {
+      if (isFileExistsError(error)) {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  const first = tryWrite(safeName);
+  if (first) return first;
+
+  const { stem, ext } = splitFilenameStemExt(safeName);
+  const stamp = formatUploadTimeStamp(now);
+
+  const stamped = tryWrite(`${stem}-${stamp}${ext}`);
+  if (stamped) return stamped;
+
+  for (let counter = 2; counter <= MAX_UPLOAD_COLLISION_ATTEMPTS; counter++) {
+    const numbered = tryWrite(`${stem}-${stamp}-${counter}${ext}`);
+    if (numbered) return numbered;
+  }
+
+  for (let attempt = 0; attempt < MAX_UPLOAD_HEX_FALLBACK_ATTEMPTS; attempt++) {
+    const hex = randomBytes(4).toString("hex");
+    const fallback = tryWrite(`${stem}-${stamp}-${hex}${ext}`);
+    if (fallback) return fallback;
+  }
+
+  throw new ChatServiceError(409, "Could not allocate unique upload filename");
 }
 
 export function sanitizeUploadFilename(rawName: string): string {
@@ -539,6 +617,7 @@ export class ChatService {
   readonly #modelPollMs: number;
   readonly #modelPollMax: number;
   readonly #uploadRootDir: string;
+  readonly #now: () => Date;
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
@@ -548,7 +627,12 @@ export class ChatService {
     this.#resolveAgent = options.resolveAgent ?? identifyAgent;
     this.#modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
     this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
-    this.#uploadRootDir = options.uploadRootDir ?? join(tmpdir(), "tunn-sh-chat-uploads");
+    this.#uploadRootDir = resolveUploadRootDir(options.uploadRootDir);
+    this.#now = options.now ?? (() => new Date());
+  }
+
+  get uploadRootDir(): string {
+    return this.#uploadRootDir;
   }
 
   async health(): Promise<HealthResponse> {
@@ -1158,32 +1242,24 @@ export class ChatService {
     }
 
     const { agent } = this.#resolveAgent(tab);
-    const safePaneDir = sanitizeUploadPaneId(tab.id);
+    const now = this.#now();
+    const dateDir = formatUploadDateDir(now);
     const safeName = sanitizeUploadFilename(rawName);
     const rootDir = resolve(this.#uploadRootDir);
-    const paneDir = resolve(rootDir, safePaneDir);
-    if (!paneDir.startsWith(rootDir + sep)) {
-      throw new ChatServiceError(400, "Invalid upload pane directory");
+    const datedDir = resolve(rootDir, dateDir);
+    if (!datedDir.startsWith(rootDir + sep)) {
+      throw new ChatServiceError(400, "Invalid upload date directory");
     }
 
-    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-    chmodSync(rootDir, 0o700);
-    mkdirSync(paneDir, { recursive: true, mode: 0o700 });
-    chmodSync(paneDir, 0o700);
+    mkdirSync(datedDir, { recursive: true, mode: 0o700 });
+    chmodSync(datedDir, 0o700);
 
-    const uniqueName = `${Date.now()}-${randomBytes(6).toString("hex")}-${safeName}`;
-    const savedPath = resolve(paneDir, uniqueName);
-    if (!savedPath.startsWith(paneDir + sep)) {
-      throw new ChatServiceError(400, "Invalid upload filename");
-    }
-
-    writeFileSync(savedPath, data, { mode: 0o600, flag: "wx" });
-    chmodSync(savedPath, 0o600);
+    const { savedPath, savedName } = writeUploadExclusive(datedDir, safeName, data, now);
 
     const reference = agent?.names ? agent.names(savedPath) : behindAt(savedPath);
     return {
       path: savedPath,
-      name: safeName,
+      name: savedName,
       reference,
       size: data.byteLength,
     };

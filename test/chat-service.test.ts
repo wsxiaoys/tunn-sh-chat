@@ -1,9 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ChatService, ChatServiceError, identifyAgent } from "../src/chat-service.ts";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import {
+  ChatService,
+  ChatServiceError,
+  formatUploadDateDir,
+  identifyAgent,
+  resolveUploadRootDir,
+} from "../src/chat-service.ts";
 import type { Agent } from "../vendor/ovis/packages/agents/agent.ts";
 import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
 import type {
@@ -19,9 +25,10 @@ import { projectOf } from "../vendor/ovis/packages/agents/claude/projects.ts";
 const cleanupDirs: string[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 
-function setTempEnv(key: string, value: string): void {
+function setTempEnv(key: string, value: string | undefined): void {
   if (!(key in savedEnv)) savedEnv[key] = process.env[key];
-  process.env[key] = value;
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
 }
 
 afterEach(() => {
@@ -1258,5 +1265,123 @@ describe("ChatService live agent.suggestion(screen) extraction", () => {
     mode = "throws";
     const throwingChat = await service.getPaneChat("s1");
     expect(throwingChat.suggestion).toBeUndefined();
+  });
+});
+
+describe("ChatService upload root resolution and atomic collision naming", () => {
+  const makeMuxer = () =>
+    new MemoryMuxer(
+      [
+        {
+          id: "u1",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: "/tmp/demo",
+          cwd_label: "demo",
+          active: true,
+          status: { state: "idle" },
+          foreground: { pid: 501, name: "claude", argv: ["claude"], cwd: "/tmp/demo" },
+        },
+      ],
+      {},
+    );
+
+  it("resolves default upload root to ~/.cache/tunn.sh/uploads and honors TUNN_CHAT_UPLOAD_DIR and options.uploadRootDir", async () => {
+    const root = makeTempDir("tunn-chat-upload-env-");
+    const envDir = join(root, "from-env");
+    const explicitDir = join(root, "from-option");
+    const defaultExpected = join(homedir(), ".cache", "tunn.sh", "uploads");
+
+    setTempEnv("TUNN_CHAT_UPLOAD_DIR", undefined);
+    expect(resolveUploadRootDir()).toBe(defaultExpected);
+    expect(new ChatService(makeMuxer()).uploadRootDir).toBe(defaultExpected);
+
+    setTempEnv("TUNN_CHAT_UPLOAD_DIR", "   ");
+    expect(resolveUploadRootDir()).toBe(defaultExpected);
+    expect(new ChatService(makeMuxer()).uploadRootDir).toBe(defaultExpected);
+
+    setTempEnv("TUNN_CHAT_UPLOAD_DIR", `  ${envDir}  `);
+    const fixedNow = new Date(2027, 0, 5, 14, 35, 2);
+    const envService = new ChatService(makeMuxer(), { now: () => fixedNow });
+    expect(envService.uploadRootDir).toBe(envDir);
+
+    const uploaded = await envService.uploadFile("u1", "notes.txt", new TextEncoder().encode("env-override"));
+    expect(uploaded.path).toBe(join(envDir, "2027-01-05", "notes.txt"));
+    expect(uploaded.name).toBe("notes.txt");
+    expect(readFileSync(uploaded.path, "utf8")).toBe("env-override");
+
+    const explicitService = new ChatService(makeMuxer(), { uploadRootDir: explicitDir });
+    expect(explicitService.uploadRootDir).toBe(explicitDir);
+  });
+
+  it("saves into <yyyy-mm-dd>, resolves collisions via -HHMMSS / -HHMMSS-2 / hex fallback preserving extension, and keeps parent dir permissions intact", async () => {
+    const root = makeTempDir("tunn-chat-upload-collision-");
+    const parentCache = join(root, "tunn.sh");
+    mkdirSync(parentCache, { recursive: true, mode: 0o755 });
+    chmodSync(parentCache, 0o755);
+    const uploadRoot = join(parentCache, "uploads");
+
+    const fixedNow = new Date(2027, 0, 5, 14, 35, 2);
+    expect(formatUploadDateDir(fixedNow)).toBe("2027-01-05");
+    const expectedDatedDir = join(uploadRoot, "2027-01-05");
+
+    const service = new ChatService(makeMuxer(), {
+      uploadRootDir: uploadRoot,
+      now: () => fixedNow,
+    });
+
+    const first = await service.uploadFile("u1", "IMG_6543.jpeg", new TextEncoder().encode("first"));
+    expect(first.path).toBe(join(expectedDatedDir, "IMG_6543.jpeg"));
+    expect(first.name).toBe("IMG_6543.jpeg");
+    expect(statSync(first.path).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(first.path)).mode & 0o777).toBe(0o700);
+    // Parent directory outside uploadRootDir must not be chmodded to 0o700
+    expect(statSync(parentCache).mode & 0o777).toBe(0o755);
+
+    const second = await service.uploadFile("u1", "IMG_6543.jpeg", new TextEncoder().encode("second"));
+    expect(second.path).toBe(join(expectedDatedDir, "IMG_6543-143502.jpeg"));
+    expect(second.name).toBe("IMG_6543-143502.jpeg");
+    expect(statSync(second.path).mode & 0o777).toBe(0o600);
+
+    const third = await service.uploadFile("u1", "IMG_6543.jpeg", new TextEncoder().encode("third"));
+    expect(third.path).toBe(join(expectedDatedDir, "IMG_6543-143502-2.jpeg"));
+    expect(third.name).toBe("IMG_6543-143502-2.jpeg");
+
+    const fourth = await service.uploadFile("u1", "IMG_6543.jpeg", new TextEncoder().encode("fourth"));
+    expect(fourth.path).toBe(join(expectedDatedDir, "IMG_6543-143502-3.jpeg"));
+    expect(fourth.name).toBe("IMG_6543-143502-3.jpeg");
+
+    expect(readFileSync(first.path, "utf8")).toBe("first");
+    expect(readFileSync(second.path, "utf8")).toBe("second");
+    expect(readFileSync(third.path, "utf8")).toBe("third");
+    expect(readFileSync(fourth.path, "utf8")).toBe("fourth");
+
+    // Extensionless and multi-dot filenames preserve suffix rules cleanly
+    const noExt1 = await service.uploadFile("u1", "Makefile", new TextEncoder().encode("m1"));
+    const noExt2 = await service.uploadFile("u1", "Makefile", new TextEncoder().encode("m2"));
+    const noExt3 = await service.uploadFile("u1", "Makefile", new TextEncoder().encode("m3"));
+    expect(noExt1.name).toBe("Makefile");
+    expect(noExt2.name).toBe("Makefile-143502");
+    expect(noExt3.name).toBe("Makefile-143502-2");
+
+    const multiDot1 = await service.uploadFile("u1", "archive.tar.gz", new TextEncoder().encode("a1"));
+    const multiDot2 = await service.uploadFile("u1", "archive.tar.gz", new TextEncoder().encode("a2"));
+    expect(multiDot1.name).toBe("archive.tar.gz");
+    expect(multiDot2.name).toBe("archive.tar-143502.gz");
+
+    // Exhaust numbered attempts and verify random hex fallback preserves extension
+    writeFileSync(join(expectedDatedDir, "burst.log"), "0");
+    writeFileSync(join(expectedDatedDir, "burst-143502.log"), "1");
+    for (let i = 2; i <= 100; i++) {
+      writeFileSync(join(expectedDatedDir, `burst-143502-${i}.log`), String(i));
+    }
+    const hexFallback = await service.uploadFile("u1", "burst.log", new TextEncoder().encode("hex-payload"));
+    expect(dirname(hexFallback.path)).toBe(expectedDatedDir);
+    expect(basename(hexFallback.path)).toMatch(/^burst-143502-[0-9a-f]{8}\.log$/);
+    expect(hexFallback.name).toBe(basename(hexFallback.path));
+    expect(readFileSync(hexFallback.path, "utf8")).toBe("hex-payload");
+    expect(statSync(hexFallback.path).mode & 0o777).toBe(0o600);
   });
 });
