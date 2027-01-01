@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { prependOlderPage } from "../../src/chat-merge.ts";
 import type { ChatResponse, ChatTask, PaneStatus } from "../../src/types.ts";
 import { BackIcon } from "./Icons.tsx";
 import { TimelineList } from "./Timeline.tsx";
@@ -18,6 +19,8 @@ export function SubagentView({
   const [data, setData] = useState<ChatResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadEarlierError, setLoadEarlierError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const liveTask = data?.task ?? task;
@@ -41,7 +44,18 @@ export function SubagentView({
         }
         const json = (await res.json()) as ChatResponse;
         if (!cancelled) {
-          setData(json);
+          setData((prev) => {
+            if (!prev || prev.conversation !== json.conversation) return json;
+            // Preserve any older entries already paginated above the newest page
+            const freshIds = new Set(json.entries.map((e) => e.id));
+            const olderKept = prev.entries.filter((e) => !freshIds.has(e.id));
+            if (olderKept.length === 0) return json;
+            return {
+              ...json,
+              before: prev.before,
+              entries: [...olderKept, ...json.entries],
+            };
+          });
           setError(null);
           setLoading(false);
         }
@@ -66,6 +80,33 @@ export function SubagentView({
       window.clearInterval(timer);
     };
   }, [paneId, task.id, isRunning]);
+
+  const handleLoadEarlier = useCallback(() => {
+    if (!data?.before || loadingEarlier) return;
+    const beforeCursor = data.before;
+    setLoadingEarlier(true);
+    setLoadEarlierError(null);
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/panes/${encodeURIComponent(paneId)}/chat?helper=${encodeURIComponent(task.id)}&before=${encodeURIComponent(beforeCursor)}`,
+          { cache: "no-store" },
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          setLoadEarlierError(body.error ?? `Failed to load earlier (${res.status})`);
+          setLoadingEarlier(false);
+          return;
+        }
+        const older = (await res.json()) as ChatResponse;
+        setData((prev) => (prev ? prependOlderPage(prev, older) : prev));
+        setLoadingEarlier(false);
+      } catch (err) {
+        setLoadEarlierError(err instanceof Error ? err.message : "Failed to load earlier");
+        setLoadingEarlier(false);
+      }
+    })();
+  }, [data?.before, loadingEarlier, paneId, task.id]);
 
   const effectiveStatus: PaneStatus = isRunning
     ? "working"
@@ -112,10 +153,16 @@ export function SubagentView({
           <TimelineList
             entries={data.entries}
             status={effectiveStatus}
-            paneId={`${paneId}:${task.id}`}
+            paneId={paneId}
+            conversation={data.conversation}
+            helperId={task.id}
             cwd={data.pane.cwd}
             embed={embed}
             scrollContainerRef={scrollRef}
+            hasMoreBefore={Boolean(data.before)}
+            loadingEarlier={loadingEarlier}
+            loadEarlierError={loadEarlierError}
+            onLoadEarlier={handleLoadEarlier}
           />
         ) : (
           <div className="empty-state">

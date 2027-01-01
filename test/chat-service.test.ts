@@ -277,8 +277,13 @@ describe("ChatService with synthetic Claude Code JSONL fixture", () => {
     if (toolEntry?.type === "tool") {
       expect(toolEntry.name).toBe("Edit");
       expect(toolEntry.ok).toBe(true);
-      expect(toolEntry.tool_detail?.diff).toContain("- const delay = 100;");
-      expect(toolEntry.tool_detail?.diff).toContain("+ const delay = Math.min(100 * 2 ** attempt, 2000);");
+      expect(toolEntry.detail).toBe(true);
+      expect(toolEntry.tool_detail).toBeUndefined();
+      const lazyDetail = await service.getToolDetail("t15g", toolEntry.id, {
+        conversation: chat.conversation ?? undefined,
+      });
+      expect(lazyDetail.diff).toContain("- const delay = 100;");
+      expect(lazyDetail.diff).toContain("+ const delay = Math.min(100 * 2 ** attempt, 2000);");
     }
 
     expect(chat.question).not.toBeNull();
@@ -414,8 +419,13 @@ describe("ChatService with synthetic Codex JSONL + SQLite fixture", () => {
     const tool = chat.entries.find((e) => e.type === "tool");
     expect(tool?.type).toBe("tool");
     if (tool?.type === "tool") {
-      expect(tool.tool_detail?.command).toBe("sed -n 1,20p src/health.ts");
-      expect(tool.tool_detail?.output).toContain("export const health");
+      expect(tool.detail).toBe(true);
+      expect(tool.tool_detail).toBeUndefined();
+      const lazyDetail = await service.getToolDetail("c99", tool.id, {
+        conversation: chat.conversation ?? undefined,
+      });
+      expect(lazyDetail.command).toBe("sed -n 1,20p src/health.ts");
+      expect(lazyDetail.output).toContain("export const health");
     }
   });
 });

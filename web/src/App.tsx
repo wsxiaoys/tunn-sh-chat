@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  isCompactingActive,
+  mergeChatDelta,
+  prependOlderPage,
+  shouldShowStreamingText,
+} from "../../src/chat-merge.ts";
 import type {
   ChatEntry,
   ChatResponse,
@@ -10,6 +16,7 @@ import type {
   PanesResponse,
   PaneSummary,
   SlashCommand,
+  WritingEvent,
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
 import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
@@ -38,6 +45,7 @@ import {
   type PendingMessage,
   reconcilePendingMessages,
 } from "./pending-messages.ts";
+import { GoalStrip, PagesStrip } from "./MetadataStrips.tsx";
 import { PlanStrip } from "./PlanStrip.tsx";
 import { QuestionBar } from "./QuestionBar.tsx";
 import { TimelineFloatBar } from "./RefreshPill.tsx";
@@ -59,6 +67,7 @@ import { createPaneSseController } from "./sse-lifecycle.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
+import { formatDuration } from "./work-groups.ts";
 
 export {
   LOADING_PLACEHOLDER_DELAY_MS,
@@ -240,6 +249,9 @@ export function App() {
   const [panesState, setPanesState] = useState<PanesResponse | null>(null);
   const [chat, setChat] = useState<ChatResponse | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [writing, setWriting] = useState<WritingEvent | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [loadEarlierError, setLoadEarlierError] = useState<string | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>(EMPTY_COMMANDS);
   const [modelsInfo, setModelsInfo] = useState<ModelsResponse>(EMPTY_MODELS);
   const [modelBusyPaneId, setModelBusyPaneId] = useState<string | null>(null);
@@ -275,6 +287,9 @@ export function App() {
     const nextId = route.paneId;
     setChat(nextId ? (chatCache.peek(nextId) ?? null) : null);
     setChatError(null);
+    setWriting(null);
+    setLoadingEarlier(false);
+    setLoadEarlierError(null);
     setRefreshing(false);
     setRefreshReq(null);
     setSlashCommands(nextId ? (commandsCache.peek(nextId) ?? EMPTY_COMMANDS) : EMPTY_COMMANDS);
@@ -298,6 +313,7 @@ export function App() {
 
   const activePaneIdRef = useRef<string | null>(route.paneId);
   activePaneIdRef.current = route.paneId;
+  const loadEarlierAbortRef = useRef<AbortController | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const timelineTouchRef = useRef<TouchGestureState | null>(null);
@@ -585,11 +601,14 @@ export function App() {
       }
     };
 
-    const applyChatSnapshot = (data: ChatResponse) => {
-      if (data.pane?.id && data.pane.id !== currentPaneId) return;
+    const applyChatSnapshot = (incoming: ChatResponse) => {
+      if (incoming.pane?.id && incoming.pane.id !== currentPaneId) return;
       receivedFreshChat = true;
 
-      const nextSig = entriesSignature(data.entries);
+      const existing = chatCache.peek(currentPaneId) ?? null;
+      const merged = mergeChatDelta(existing, incoming);
+
+      const nextSig = entriesSignature(merged.entries);
       const prev = lastSigRef.current;
       if (hasConversationAdvanced(prev, currentPaneId, nextSig) && !stickRef.current) {
         setHasNewOutput(true);
@@ -599,12 +618,17 @@ export function App() {
       );
       lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
 
-      chatCache.set(currentPaneId, data);
-      setChat(data);
+      if (existing && existing.conversation !== merged.conversation) {
+        setWriting(null);
+        setLoadEarlierError(null);
+      }
+
+      chatCache.set(currentPaneId, merged);
+      setChat(merged);
       setChatError(null);
       setRefreshing(false);
       setPendingMessages((prevPending) =>
-        reconcilePendingMessages(prevPending, currentPaneId, data.entries),
+        reconcilePendingMessages(prevPending, currentPaneId, merged.entries),
       );
     };
 
@@ -630,6 +654,18 @@ export function App() {
           applyChatSnapshot(data);
         } catch {
           // ignore malformed event
+        }
+      },
+      onWritingData: (rawData) => {
+        if (closed || activePaneIdRef.current !== currentPaneId) return;
+        try {
+          const evt = JSON.parse(rawData) as WritingEvent;
+          if (closed || activePaneIdRef.current !== currentPaneId) return;
+          if (typeof evt.text === "string") {
+            setWriting(evt);
+          }
+        } catch {
+          // ignore malformed writing event
         }
       },
       onServerError: (parsed) => {
@@ -709,9 +745,58 @@ export function App() {
       closed = true;
       clearRefreshTimeout();
       fetchController.abort();
+      loadEarlierAbortRef.current?.abort();
+      loadEarlierAbortRef.current = null;
       sseController.dispose();
     };
   }, [route.paneId, chatCache, refreshReq]);
+
+  const handleLoadEarlier = useCallback(() => {
+    const currentPaneId = route.paneId;
+    const beforeCursor = chat?.before;
+    const currentConversation = chat?.conversation;
+    if (!currentPaneId || !beforeCursor || loadingEarlier) return;
+
+    loadEarlierAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadEarlierAbortRef.current = controller;
+    stickRef.current = false;
+    setLoadingEarlier(true);
+    setLoadEarlierError(null);
+
+    void (async () => {
+      try {
+        const params = new URLSearchParams({ before: beforeCursor });
+        if (currentConversation) params.set("conversation", currentConversation);
+        const res = await fetch(
+          `/api/panes/${encodeURIComponent(currentPaneId)}/chat?${params.toString()}`,
+          { signal: controller.signal, cache: "no-store" },
+        );
+        if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setLoadEarlierError(err.error ?? `Failed to load earlier messages (${res.status})`);
+          setLoadingEarlier(false);
+          return;
+        }
+        const older = (await res.json()) as ChatResponse;
+        if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
+        const existing = chatCache.peek(currentPaneId) ?? chat;
+        if (existing) {
+          const combined = prependOlderPage(existing, older);
+          chatCache.set(currentPaneId, combined);
+          setChat(combined);
+        }
+        setLoadingEarlier(false);
+      } catch (error) {
+        if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
+        setLoadEarlierError(
+          error instanceof Error ? error.message : "Failed to load earlier messages",
+        );
+        setLoadingEarlier(false);
+      }
+    })();
+  }, [route.paneId, chat, loadingEarlier, chatCache]);
 
   const handleRefresh = useCallback(() => {
     const currentPaneId = route.paneId;
@@ -754,6 +839,15 @@ export function App() {
   );
   const hasRefreshPill = refreshPill !== null;
 
+  const streamingText = useMemo(
+    () => shouldShowStreamingText(writing, chat),
+    [writing, chat],
+  );
+  const compacting = useMemo(
+    () => isCompactingActive(writing, chat),
+    [writing, chat],
+  );
+
   // Auto-stick scroll to bottom synchronously before paint when near bottom
   useLayoutEffect(() => {
     if (activeHelper) return;
@@ -762,7 +856,15 @@ export function App() {
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeHelper, route.paneId, chat, activePending.length, hasRefreshPill]);
+  }, [
+    activeHelper,
+    route.paneId,
+    chat,
+    activePending.length,
+    hasRefreshPill,
+    streamingText,
+    compacting,
+  ]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
@@ -1139,7 +1241,11 @@ export function App() {
   });
 
   const hasTimelineContent =
-    (chat !== null && chat.entries.length > 0) || activePending.length > 0;
+    (chat !== null && chat.entries.length > 0) ||
+    activePending.length > 0 ||
+    Boolean(streamingText) ||
+    compacting ||
+    Boolean(chat?.runs?.recap);
 
   const renderEmptyState = () => {
     const kind = resolveEmptyStateKind({
@@ -1289,11 +1395,18 @@ export function App() {
                 <MenuIcon size={16} />
               </button>
               <span className="topbar-title">{activeDisplay?.title ?? "tunn-chat"}</span>
-              {activeDisplay && activeDisplay.headerMeta.length > 0 && (
-                <span className="topbar-meta" title={activePane?.cwd || undefined}>
-                  · {activeDisplay.headerMeta.join(" · ")}
-                </span>
-              )}
+              {(() => {
+                const headerParts = [...(activeDisplay?.headerMeta ?? [])];
+                if (typeof chat?.worked === "number" && chat.worked >= 1_000) {
+                  headerParts.push(`${formatDuration(Math.round(chat.worked / 1_000))} worked`);
+                }
+                if (headerParts.length === 0) return null;
+                return (
+                  <span className="topbar-meta" title={activePane?.cwd || undefined}>
+                    · {headerParts.join(" · ")}
+                  </span>
+                );
+              })()}
             </div>
             <div className="topbar-right">
               {activePane && (
@@ -1350,12 +1463,20 @@ export function App() {
                     status={activePane?.status ?? "idle"}
                     statusMsg={activePane?.status_msg}
                     paneId={route.paneId}
+                    conversation={chat?.conversation ?? null}
                     cwd={activePane?.cwd}
                     embed={route.embed}
                     scrollContainerRef={timelineRef}
                     pendingMessages={activePending}
                     onRetryPending={handleRetryPending}
                     onDismissPending={handleDismissPending}
+                    hasMoreBefore={Boolean(chat?.before)}
+                    loadingEarlier={loadingEarlier}
+                    loadEarlierError={loadEarlierError}
+                    onLoadEarlier={handleLoadEarlier}
+                    streamingText={streamingText}
+                    compacting={compacting}
+                    recap={chat?.runs?.recap ?? null}
                   />
                 ) : (
                   renderEmptyState()
@@ -1370,6 +1491,12 @@ export function App() {
                 onJumpToBottom={jumpToBottom}
               />
             </div>
+
+            {chat?.goal && <GoalStrip goal={chat.goal} />}
+
+            {chat?.pages && chat.pages.length > 0 && (
+              <PagesStrip pages={chat.pages} embed={route.embed} />
+            )}
 
             {chat?.plan && chat.plan.steps.length > 0 && <PlanStrip plan={chat.plan} />}
 
@@ -1394,6 +1521,8 @@ export function App() {
               draft={draft}
               status={activePane?.status ?? null}
               runs={chat?.runs}
+              worked={chat?.worked}
+              workedWhole={chat?.worked_whole}
               suggestion={chat?.suggestion ?? null}
               commands={slashCommands}
               models={modelsInfo.models}

@@ -1,9 +1,30 @@
-import React, { useState } from "react";
-import type { ChatEntry } from "../../src/types.ts";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { ChatEntry, ToolDetail } from "../../src/types.ts";
+import { EntryPictures } from "./EntryPictures.tsx";
 import { CheckIcon, ChevronIcon, SpinnerIcon, ToolCategoryIcon, XIcon } from "./Icons.tsx";
 import { formatToolSummary } from "./work-groups.ts";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
+
+const DETAIL_REFRESH_MS = 1_500;
+
+export function buildToolDetailUrl(
+  paneId: string,
+  entryId: string,
+  conversation?: string | null,
+  helperId?: string | null,
+): string {
+  const params = new URLSearchParams();
+  if (conversation) params.set("conversation", conversation);
+  if (helperId) params.set("helper", helperId);
+  const qs = params.toString();
+  return `/api/panes/${encodeURIComponent(paneId)}/chat/${encodeURIComponent(entryId)}${qs ? `?${qs}` : ""}`;
+}
+
+function hasDisplayableDetail(detail: ToolDetail | undefined): boolean {
+  if (!detail) return false;
+  return Boolean(detail.diff || detail.output || detail.command || detail.args_preview);
+}
 
 function DiffBlock({ diff }: { diff: string }) {
   const lines = diff.split(/\r?\n/);
@@ -28,11 +49,27 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
-function areToolPropsEqual(
-  prev: { entry: ToolEntry; cwd?: string | null; compact?: boolean },
-  next: { entry: ToolEntry; cwd?: string | null; compact?: boolean },
-): boolean {
-  if (prev.cwd !== next.cwd || prev.compact !== next.compact) return false;
+interface ToolRowProps {
+  entry: ToolEntry;
+  cwd?: string | null;
+  paneId?: string | null;
+  conversation?: string | null;
+  helperId?: string | null;
+  embed?: boolean;
+  compact?: boolean;
+}
+
+function areToolPropsEqual(prev: ToolRowProps, next: ToolRowProps): boolean {
+  if (
+    prev.cwd !== next.cwd ||
+    prev.paneId !== next.paneId ||
+    prev.conversation !== next.conversation ||
+    prev.helperId !== next.helperId ||
+    prev.embed !== next.embed ||
+    prev.compact !== next.compact
+  ) {
+    return false;
+  }
   const a = prev.entry;
   const b = next.entry;
   if (a === b) return true;
@@ -40,33 +77,136 @@ function areToolPropsEqual(
     a.id === b.id &&
     a.name === b.name &&
     a.summary === b.summary &&
+    a.says === b.says &&
     a.ok === b.ok &&
     a.detail === b.detail &&
+    a.pictures === b.pictures &&
     a.tool_detail?.command === b.tool_detail?.command &&
     a.tool_detail?.path === b.tool_detail?.path &&
     a.tool_detail?.diff === b.tool_detail?.diff &&
     a.tool_detail?.args_preview === b.tool_detail?.args_preview &&
-    a.tool_detail?.output === b.tool_detail?.output
+    a.tool_detail?.output === b.tool_detail?.output &&
+    a.tool_detail?.goesOn === b.tool_detail?.goesOn
   );
 }
 
 export const ToolRow = React.memo(function ToolRow({
   entry,
   cwd,
-}: {
-  entry: ToolEntry;
-  cwd?: string | null;
-  compact?: boolean;
-}) {
+  paneId,
+  conversation,
+  helperId,
+  embed = false,
+}: ToolRowProps) {
   const [open, setOpen] = useState(false);
-  const detail = entry.tool_detail;
-  const expandable = Boolean(
-    detail && (detail.diff || detail.output || detail.command || detail.args_preview),
+  const [fetchedDetail, setFetchedDetail] = useState<ToolDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const fetchedRef = useRef(false);
+  const prevOkRef = useRef<boolean | null>(entry.ok);
+
+  // Reset cached lazy detail if pane/conversation/entry changes
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    fetchedRef.current = false;
+    setFetchedDetail(null);
+    setLoading(false);
+    setLoadError(null);
+  }, [paneId, conversation, helperId, entry.id]);
+
+  const detail = entry.tool_detail ?? fetchedDetail ?? undefined;
+  const hasPictures = Boolean(entry.pictures && entry.pictures > 0);
+  const canFetchLazy = Boolean(entry.detail && !entry.tool_detail && paneId);
+  const expandable = Boolean(hasDisplayableDetail(detail) || canFetchLazy || hasPictures);
+
+  const fetchDetail = useCallback(
+    async (silent = false) => {
+      if (!paneId || !entry.detail || entry.tool_detail) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
+      try {
+        const url = buildToolDetailUrl(paneId, entry.id, conversation, helperId);
+        const res = await fetch(url, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (controller.signal.aborted) return;
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!controller.signal.aborted) {
+            setLoadError(err.error ?? `Failed to load details (${res.status})`);
+            setLoading(false);
+          }
+          return;
+        }
+        const json = (await res.json()) as ToolDetail;
+        if (!controller.signal.aborted) {
+          fetchedRef.current = true;
+          setFetchedDetail(json);
+          setLoadError(null);
+          setLoading(false);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (!silent) {
+          setLoadError(error instanceof Error ? error.message : "Failed to load details");
+          setLoading(false);
+        }
+      }
+    },
+    [paneId, conversation, helperId, entry.id, entry.detail, entry.tool_detail],
   );
 
+  // Lazy load on first expand, and re-fetch once when an open tool finishes (ok: null -> true/false)
+  useEffect(() => {
+    const okChanged = prevOkRef.current !== entry.ok;
+    prevOkRef.current = entry.ok;
+
+    if (!open) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      return;
+    }
+    if (!canFetchLazy) return;
+    if (!fetchedRef.current) {
+      void fetchDetail(false);
+    } else if (okChanged) {
+      void fetchDetail(true);
+    }
+  }, [open, canFetchLazy, entry.ok, fetchDetail]);
+
+  // Periodically refresh while expanded and tool is still running (`goesOn` or `ok === null`)
+  const shouldRefreshLive = open && canFetchLazy && (entry.ok === null || detail?.goesOn === true);
+  useEffect(() => {
+    if (!shouldRefreshLive) return;
+    const timer = window.setInterval(() => {
+      void fetchDetail(true);
+    }, DETAIL_REFRESH_MS);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [shouldRefreshLive, fetchDetail]);
+
+  // Abort on unmount
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const stateClass = entry.ok === true ? "ok" : entry.ok === false ? "fail" : "pending";
-  const displaySummary =
-    formatToolSummary(entry.summary, detail?.path, cwd) || detail?.command || "";
+  const displaySummary = entry.says
+    ? entry.summary
+    : formatToolSummary(entry.summary, detail?.path, cwd) || detail?.command || "";
+
+  const showDetailContent = hasDisplayableDetail(detail);
 
   return (
     <div className="tool-row">
@@ -74,12 +214,15 @@ export const ToolRow = React.memo(function ToolRow({
         type="button"
         className="tool-head"
         disabled={!expandable}
-        aria-expanded={open}
+        aria-expanded={expandable ? open : undefined}
         onClick={() => expandable && setOpen((prev) => !prev)}
       >
         <ToolCategoryIcon name={entry.name} size={14} className="tool-cat-icon" />
         <span className="tool-name">{entry.name}</span>
-        <span className="tool-summary" title={detail?.path || entry.summary || undefined}>
+        <span
+          className={`tool-summary${entry.says ? " says" : ""}`}
+          title={detail?.path || entry.summary || undefined}
+        >
           {displaySummary}
         </span>
         <span className="tool-right">
@@ -95,14 +238,52 @@ export const ToolRow = React.memo(function ToolRow({
           {expandable && <ChevronIcon open={open} size={12} />}
         </span>
       </button>
-      {open && detail && (
+      {open && (
         <div className="tool-body">
-          {detail.command && <div className="tool-cmd">$ {detail.command}</div>}
-          {detail.diff && <DiffBlock diff={detail.diff} />}
-          {!detail.diff && detail.args_preview && (
+          {loading && !showDetailContent && (
+            <div className="tool-loading">
+              <SpinnerIcon size={12} className="work-spinner-icon" />
+              <span>Loading details…</span>
+            </div>
+          )}
+          {loadError && !showDetailContent && (
+            <div className="tool-error-row">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                className="tool-retry-btn"
+                onClick={() => void fetchDetail(false)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {detail?.command && <div className="tool-cmd">$ {detail.command}</div>}
+          {detail?.diff && <DiffBlock diff={detail.diff} />}
+          {!detail?.diff && detail?.args_preview && (
             <pre className="tool-output">{detail.args_preview}</pre>
           )}
-          {detail.output && <pre className="tool-output">{detail.output}</pre>}
+          {detail?.output && <pre className="tool-output">{detail.output}</pre>}
+          {detail?.goesOn && (
+            <div className="tool-live-note">
+              <SpinnerIcon size={11} className="work-spinner-icon" />
+              <span>Output streaming…</span>
+            </div>
+          )}
+          {!loading && !loadError && !showDetailContent && !hasPictures && !detail?.goesOn && (
+            <div className="tool-empty-note">No additional output.</div>
+          )}
+          {hasPictures && (
+            <EntryPictures
+              paneId={paneId}
+              conversation={conversation}
+              helperId={helperId}
+              entryId={entry.id}
+              count={entry.pictures}
+              embed={embed}
+              compact
+            />
+          )}
         </div>
       )}
     </div>
