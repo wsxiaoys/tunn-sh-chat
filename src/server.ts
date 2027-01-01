@@ -51,6 +51,23 @@ function methodNotAllowed(allow: string): Response {
   return jsonResponse({ error: "Method not allowed" }, 405, { allow });
 }
 
+export const HTML_CACHE_CONTROL = "no-cache, no-store, must-revalidate";
+export const IMMUTABLE_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const UNHASHED_ASSET_CACHE_CONTROL = "no-cache";
+
+const HASHED_ASSET_RE = /(?:^|\/)[^/]+\.[0-9a-f]{8,}\.(js|css)$/i;
+const INDEX_HTML_RE = /(?:^|\/)index\.html$/i;
+
+export function staticAssetCacheControl(pathname: string): string {
+  if (INDEX_HTML_RE.test(pathname)) {
+    return HTML_CACHE_CONTROL;
+  }
+  if (HASHED_ASSET_RE.test(pathname)) {
+    return IMMUTABLE_ASSET_CACHE_CONTROL;
+  }
+  return UNHASHED_ASSET_CACHE_CONTROL;
+}
+
 async function readJsonBody<T>(req: Request): Promise<T> {
   try {
     const body = (await req.json()) as unknown;
@@ -419,9 +436,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
             status: 200,
             headers: {
               "content-type": asset.contentType,
-              "cache-control": pathname.includes("index.html")
-                ? "no-cache"
-                : "public, max-age=300",
+              "cache-control": staticAssetCacheControl(pathname),
             },
           });
         }
@@ -433,7 +448,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         status: 200,
         headers: {
           "content-type": index.contentType,
-          "cache-control": "no-cache",
+          "cache-control": HTML_CACHE_CONTROL,
         },
       });
     } catch (error) {
