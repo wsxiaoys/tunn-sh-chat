@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatEntry,
   ChatResponse,
@@ -13,6 +13,7 @@ import type {
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
 import { ArrowDownIcon, MenuIcon, MoonIcon, SpinnerIcon, SunIcon } from "./Icons.tsx";
+import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "./pane-cache.ts";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import {
   createPendingMessage,
@@ -26,31 +27,36 @@ import {
 } from "./pending-messages.ts";
 import { PlanStrip } from "./PlanStrip.tsx";
 import { QuestionBar } from "./QuestionBar.tsx";
+import {
+  buildHashPaneRoute,
+  isHashRoute,
+  type ParsedRoute,
+  parseRouteFromLocation,
+  type Theme,
+} from "./routing.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import { TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
 
-type Theme = "dark" | "light";
+export {
+  buildHashPaneRoute,
+  isHashRoute,
+  parseRouteFromLocation,
+  type ParsedRoute,
+  type RouteLocation,
+  type Theme,
+} from "./routing.ts";
 
 const DRAFT_STORAGE_PREFIX = "tunn-chat-draft:";
+const EMPTY_COMMANDS: SlashCommand[] = [];
+const EMPTY_MODELS: ModelsResponse = { supported: false, models: [] };
 
-function parseRoute(): { paneId: string | null; embed: boolean; themeParam: Theme | null } {
-  const path = window.location.pathname;
-  const params = new URLSearchParams(window.location.search);
-  const embed = params.get("embed") === "1" || params.get("embed") === "true";
-  const rawTheme = params.get("theme");
-  const themeParam: Theme | null =
-    rawTheme === "dark" || rawTheme === "light" ? rawTheme : null;
-  const match = /^\/pane\/([^/]+)$/.exec(path);
-  let paneId: string | null = null;
-  if (match?.[1]) {
-    try {
-      paneId = decodeURIComponent(match[1]);
-    } catch {
-      paneId = match[1];
-    }
-  }
-  return { paneId, embed, themeParam };
+function parseRoute(): ParsedRoute {
+  return parseRouteFromLocation({
+    pathname: window.location.pathname,
+    search: window.location.search,
+    hash: window.location.hash,
+  });
 }
 
 function initialTheme(param: Theme | null): Theme {
@@ -105,16 +111,36 @@ function entriesSignature(entries: readonly ChatEntry[]): string {
 }
 
 export function App() {
-  const [route, setRoute] = useState(parseRoute);
-  const [theme, setTheme] = useState<Theme>(() => initialTheme(parseRoute().themeParam));
+  const chatCacheRef = useRef<BoundedLruCache<string, ChatResponse> | null>(null);
+  if (chatCacheRef.current === null) {
+    chatCacheRef.current = new BoundedLruCache(MAX_PANE_CACHE_SIZE);
+  }
+  const chatCache = chatCacheRef.current;
+
+  const commandsCacheRef = useRef<BoundedLruCache<string, SlashCommand[]> | null>(null);
+  if (commandsCacheRef.current === null) {
+    commandsCacheRef.current = new BoundedLruCache(MAX_PANE_CACHE_SIZE);
+  }
+  const commandsCache = commandsCacheRef.current;
+
+  const modelsCacheRef = useRef<BoundedLruCache<string, ModelsResponse> | null>(null);
+  if (modelsCacheRef.current === null) {
+    modelsCacheRef.current = new BoundedLruCache(MAX_PANE_CACHE_SIZE);
+  }
+  const modelsCache = modelsCacheRef.current;
+
+  const [route, setRoute] = useState<ParsedRoute>(parseRoute);
+  const [theme, setTheme] = useState<Theme>(() => initialTheme(route.themeParam));
+  const [trackedThemeParam, setTrackedThemeParam] = useState<Theme | null>(route.themeParam);
+  const [trackedPaneId, setTrackedPaneId] = useState<string | null>(route.paneId);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [panesState, setPanesState] = useState<PanesResponse | null>(null);
   const [chat, setChat] = useState<ChatResponse | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
-  const [modelsInfo, setModelsInfo] = useState<ModelsResponse>({ supported: false, models: [] });
-  const [modelBusy, setModelBusy] = useState(false);
+  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>(EMPTY_COMMANDS);
+  const [modelsInfo, setModelsInfo] = useState<ModelsResponse>(EMPTY_MODELS);
+  const [modelBusyPaneId, setModelBusyPaneId] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
   const [sseState, setSseState] = useState<"connecting" | "open" | "reconnecting">("connecting");
 
@@ -124,8 +150,43 @@ export function App() {
   );
   const [activeHelper, setActiveHelper] = useState<ChatTask | null>(null);
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
-  const [actionBusy, setActionBusy] = useState(false);
+  const [actionBusyPaneId, setActionBusyPaneId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [showJump, setShowJump] = useState(false);
+  const [hasNewOutput, setHasNewOutput] = useState(false);
+
+  // Sync theme immediately when route.themeParam changes (e.g., hashchange) so frame 0 paints the right theme
+  if (trackedThemeParam !== route.themeParam) {
+    setTrackedThemeParam(route.themeParam);
+    if (route.themeParam) {
+      setTheme(route.themeParam);
+    }
+  }
+
+  // Hydrate cached pane state synchronously on pane switch so visited panes paint on frame 0 with zero loading flash
+  if (trackedPaneId !== route.paneId) {
+    setTrackedPaneId(route.paneId);
+    const nextId = route.paneId;
+    setChat(nextId ? (chatCache.peek(nextId) ?? null) : null);
+    setChatError(null);
+    setSlashCommands(nextId ? (commandsCache.peek(nextId) ?? EMPTY_COMMANDS) : EMPTY_COMMANDS);
+    setModelsInfo(nextId ? (modelsCache.peek(nextId) ?? EMPTY_MODELS) : EMPTY_MODELS);
+    setActiveHelper(null);
+    setActionError(null);
+    setModelError(null);
+    setShowJump(false);
+    setHasNewOutput(false);
+    setPendingMessages((prev) => {
+      if (prev.length === 0) return prev;
+      if (!nextId) return [];
+      const kept = prev.filter((m) => m.paneId === nextId);
+      return kept.length === prev.length ? prev : kept;
+    });
+    setDraft(nextId ? readStoredDraft(nextId, draftsRef.current) : "");
+  }
+
+  const modelBusy = Boolean(route.paneId) && modelBusyPaneId === route.paneId;
+  const actionBusy = Boolean(route.paneId) && actionBusyPaneId === route.paneId;
 
   const activePaneIdRef = useRef<string | null>(route.paneId);
   activePaneIdRef.current = route.paneId;
@@ -136,8 +197,6 @@ export function App() {
     paneId: null,
     sig: "",
   });
-  const [showJump, setShowJump] = useState(false);
-  const [hasNewOutput, setHasNewOutput] = useState(false);
 
   // Track visualViewport height and offsetTop for mobile/WebView soft-keyboard ergonomics
   useEffect(() => {
@@ -163,8 +222,8 @@ export function App() {
     };
   }, []);
 
-  // Apply theme to document
-  useEffect(() => {
+  // Apply theme to document synchronously before paint
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     if (!route.themeParam) {
       try {
@@ -175,12 +234,26 @@ export function App() {
     }
   }, [theme, route.themeParam]);
 
-  // Listen to browser navigation
-  useEffect(() => {
-    const onPop = () => setRoute(parseRoute());
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+  const syncRoute = useCallback(() => {
+    const next = parseRoute();
+    setRoute((prev) =>
+      prev.paneId === next.paneId &&
+      prev.embed === next.embed &&
+      prev.themeParam === next.themeParam
+        ? prev
+        : next,
+    );
   }, []);
+
+  // Listen to both browser history navigation and hash navigation
+  useEffect(() => {
+    window.addEventListener("popstate", syncRoute);
+    window.addEventListener("hashchange", syncRoute);
+    return () => {
+      window.removeEventListener("popstate", syncRoute);
+      window.removeEventListener("hashchange", syncRoute);
+    };
+  }, [syncRoute]);
 
   // Global Escape ergonomics: close drawer or exit SubagentView without clobbering SlashMenu
   useEffect(() => {
@@ -200,19 +273,19 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [drawerOpen, activeHelper]);
 
-  // Restore draft & reset subagent/jump state when switching panes
-  useEffect(() => {
-    setActiveHelper(null);
-    setActionError(null);
-    setModelError(null);
-    setHasNewOutput(false);
-    lastSigRef.current = { paneId: route.paneId, sig: "" };
-    if (route.paneId) {
-      setDraft(readStoredDraft(route.paneId, draftsRef.current));
-    } else {
-      setDraft("");
+  // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
+  useLayoutEffect(() => {
+    stickRef.current = true;
+    const cached = route.paneId ? chatCache.peek(route.paneId) : undefined;
+    lastSigRef.current = {
+      paneId: route.paneId,
+      sig: cached ? entriesSignature(cached.entries) : "",
+    };
+    const el = timelineRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [route.paneId]);
+  }, [route.paneId, chatCache]);
 
   const handleDraftChange = useCallback(
     (next: string) => {
@@ -224,15 +297,28 @@ export function App() {
     [route.paneId],
   );
 
-  const navigatePane = useCallback((paneId: string) => {
-    const nextUrl = `/pane/${encodeURIComponent(paneId)}${window.location.search}`;
-    if (window.location.pathname !== `/pane/${encodeURIComponent(paneId)}`) {
-      window.history.pushState(null, "", nextUrl);
-    }
-    setRoute(parseRoute());
-    setDrawerOpen(false);
-    setActionError(null);
-  }, []);
+  const navigatePane = useCallback(
+    (paneId: string) => {
+      if (isHashRoute(window.location.hash)) {
+        const nextHash = buildHashPaneRoute(paneId, window.location.hash);
+        if (window.location.hash !== nextHash) {
+          window.location.hash = nextHash;
+        }
+      } else {
+        const nextPath = `/pane/${encodeURIComponent(paneId)}`;
+        const nextUrl = `${nextPath}${window.location.search}`;
+        if (window.location.pathname !== nextPath) {
+          window.history.pushState(null, "", nextUrl);
+        }
+      }
+      syncRoute();
+      setDrawerOpen(false);
+      setActionError(null);
+    },
+    [syncRoute],
+  );
+
+  const hasPaneId = Boolean(route.paneId);
 
   // Poll pane list (only outside embed mode)
   useEffect(() => {
@@ -246,11 +332,20 @@ export function App() {
         const data = (await res.json()) as PanesResponse;
         if (cancelled) return;
         setPanesState(data);
-        if (!route.paneId && data.panes.length > 0) {
+        if (!activePaneIdRef.current && data.panes.length > 0) {
           const preferred = data.panes.find((p) => p.active) ?? data.panes[0]!;
-          const nextUrl = `/pane/${encodeURIComponent(preferred.id)}${window.location.search}`;
-          window.history.replaceState(null, "", nextUrl);
-          setRoute(parseRoute());
+          if (isHashRoute(window.location.hash)) {
+            const nextHash = buildHashPaneRoute(preferred.id, window.location.hash);
+            window.history.replaceState(
+              null,
+              "",
+              `${window.location.pathname}${window.location.search}${nextHash}`,
+            );
+          } else {
+            const nextUrl = `/pane/${encodeURIComponent(preferred.id)}${window.location.search}`;
+            window.history.replaceState(null, "", nextUrl);
+          }
+          syncRoute();
         }
       } catch {
         // retry on next interval
@@ -263,17 +358,21 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [route.embed, route.paneId]);
+  }, [route.embed, hasPaneId, syncRoute]);
 
-  // Lazily fetch slash commands once per active pane
+  // Lazily fetch slash commands once per active pane (SWR over bounded per-pane cache)
   useEffect(() => {
     if (!route.paneId) {
-      setSlashCommands([]);
+      setSlashCommands(EMPTY_COMMANDS);
       return;
     }
     const currentPaneId = route.paneId;
+    const cached = commandsCache.get(currentPaneId);
+    setSlashCommands((prev) => {
+      const next = cached ?? EMPTY_COMMANDS;
+      return prev === next ? prev : next;
+    });
     const controller = new AbortController();
-    setSlashCommands([]);
 
     void (async () => {
       try {
@@ -283,30 +382,40 @@ export function App() {
         );
         if (!res.ok) return;
         const data = (await res.json()) as CommandsResponse;
-        if (!controller.signal.aborted && Array.isArray(data.commands)) {
-          setSlashCommands(data.commands);
+        if (
+          controller.signal.aborted ||
+          activePaneIdRef.current !== currentPaneId ||
+          !Array.isArray(data.commands)
+        ) {
+          return;
         }
+        commandsCache.set(currentPaneId, data.commands);
+        setSlashCommands(data.commands);
       } catch {
-        // silent fallback to []
+        // silent fallback
       }
     })();
 
     return () => {
       controller.abort();
     };
-  }, [route.paneId]);
+  }, [route.paneId, commandsCache]);
 
-  // Lazily fetch available models once per active pane
+  // Lazily fetch available models once per active pane (SWR over bounded per-pane cache)
   useEffect(() => {
     if (!route.paneId) {
-      setModelsInfo({ supported: false, models: [] });
+      setModelsInfo(EMPTY_MODELS);
       setModelError(null);
       return;
     }
     const currentPaneId = route.paneId;
-    const controller = new AbortController();
-    setModelsInfo({ supported: false, models: [] });
+    const cached = modelsCache.get(currentPaneId);
+    setModelsInfo((prev) => {
+      const next = cached ?? EMPTY_MODELS;
+      return prev === next ? prev : next;
+    });
     setModelError(null);
+    const controller = new AbortController();
 
     void (async () => {
       try {
@@ -316,24 +425,31 @@ export function App() {
         );
         if (!res.ok) return;
         const data = (await res.json()) as ModelsResponse;
-        if (!controller.signal.aborted && Array.isArray(data.models)) {
-          setModelsInfo({
-            supported: Boolean(data.supported),
-            models: data.models,
-            ...(data.keeps ? { keeps: true } : {}),
-          });
+        if (
+          controller.signal.aborted ||
+          activePaneIdRef.current !== currentPaneId ||
+          !Array.isArray(data.models)
+        ) {
+          return;
         }
+        const normalized: ModelsResponse = {
+          supported: Boolean(data.supported),
+          models: data.models,
+          ...(data.keeps ? { keeps: true } : {}),
+        };
+        modelsCache.set(currentPaneId, normalized);
+        setModelsInfo(normalized);
       } catch {
-        // silent fallback to unsupported/empty
+        // silent fallback
       }
     })();
 
     return () => {
       controller.abort();
     };
-  }, [route.paneId]);
+  }, [route.paneId, modelsCache]);
 
-  // Subscribe to SSE for the active pane
+  // Subscribe to SSE for the active pane (SWR over bounded per-pane cache)
   useEffect(() => {
     if (!route.paneId) {
       setChat(null);
@@ -352,40 +468,48 @@ export function App() {
       }
     };
 
+    const cached = chatCache.get(currentPaneId) ?? null;
+    setChat((prev) => (prev === cached ? prev : cached));
     setChatError(null);
     setSseState("connecting");
-    stickRef.current = true;
-    setShowJump(false);
-    setHasNewOutput(false);
 
     const sseUrl = `/api/panes/${encodeURIComponent(currentPaneId)}/events`;
     const es = new EventSource(sseUrl);
 
     es.onopen = () => {
-      if (closed) return;
+      if (closed || activePaneIdRef.current !== currentPaneId) return;
       clearReconnectTimer();
       setSseState("open");
     };
 
     es.addEventListener("ping", () => {
-      if (closed) return;
+      if (closed || activePaneIdRef.current !== currentPaneId) return;
       clearReconnectTimer();
       setSseState("open");
     });
 
     es.addEventListener("chat", (evt) => {
-      if (closed) return;
+      if (closed || activePaneIdRef.current !== currentPaneId) return;
       clearReconnectTimer();
       setSseState("open");
       try {
         const data = JSON.parse((evt as MessageEvent).data) as ChatResponse;
+        if (closed || activePaneIdRef.current !== currentPaneId) return;
+        if (data.pane?.id && data.pane.id !== currentPaneId) return;
+
         const nextSig = entriesSignature(data.entries);
         const prev = lastSigRef.current;
-        if (prev.paneId === currentPaneId && prev.sig !== "" && prev.sig !== nextSig && !stickRef.current) {
+        if (
+          prev.paneId === currentPaneId &&
+          prev.sig !== "" &&
+          prev.sig !== nextSig &&
+          !stickRef.current
+        ) {
           setHasNewOutput(true);
         }
         lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
 
+        chatCache.set(currentPaneId, data);
         setChat(data);
         setChatError(null);
         setPendingMessages((prevPending) =>
@@ -397,14 +521,18 @@ export function App() {
     });
 
     es.addEventListener("error", (evt) => {
-      if (closed) return;
+      if (closed || activePaneIdRef.current !== currentPaneId) return;
       const msgEvt = evt as MessageEvent;
       if (typeof msgEvt.data === "string" && msgEvt.data) {
         try {
-          const parsed = JSON.parse(msgEvt.data) as { error?: string };
+          const parsed = JSON.parse(msgEvt.data) as { error?: string; status?: number };
           if (parsed.error) {
             clearReconnectTimer();
             setSseState("open");
+            if (parsed.status === 404) {
+              chatCache.delete(currentPaneId);
+              setChat(null);
+            }
             setChatError(parsed.error);
             return;
           }
@@ -415,7 +543,9 @@ export function App() {
       if (reconnectTimer === null) {
         reconnectTimer = window.setTimeout(() => {
           reconnectTimer = null;
-          if (!closed) setSseState("reconnecting");
+          if (!closed && activePaneIdRef.current === currentPaneId) {
+            setSseState("reconnecting");
+          }
         }, 2_500);
       }
     });
@@ -425,28 +555,22 @@ export function App() {
       clearReconnectTimer();
       es.close();
     };
-  }, [route.paneId]);
+  }, [route.paneId, chatCache]);
 
   const activePending = useMemo(
     () => getPendingForPane(pendingMessages, route.paneId),
     [pendingMessages, route.paneId],
   );
 
-  // Auto-stick scroll to bottom when near bottom
-  useEffect(() => {
+  // Auto-stick scroll to bottom synchronously before paint when near bottom
+  useLayoutEffect(() => {
     if (activeHelper) return;
     const el = timelineRef.current;
     if (!el) return;
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [
-    activeHelper,
-    chat?.updated_at,
-    chat?.entries.length,
-    chat?.question?.text,
-    activePending.length,
-  ]);
+  }, [activeHelper, route.paneId, chat, activePending.length]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
@@ -477,6 +601,7 @@ export function App() {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ text }),
         });
+        if (activePaneIdRef.current !== paneId) return;
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as { error?: string };
           setPendingMessages((prev) =>
@@ -486,6 +611,7 @@ export function App() {
         }
         setPendingMessages((prev) => markPendingQueued(prev, pendingId));
       } catch (error) {
+        if (activePaneIdRef.current !== paneId) return;
         const message = error instanceof Error ? error.message : "Failed to send";
         setPendingMessages((prev) => markPendingFailed(prev, pendingId, message));
       }
@@ -540,34 +666,39 @@ export function App() {
     submit?: boolean;
     interrupt?: boolean;
   }): Promise<boolean> => {
-    if (!route.paneId || actionBusy) return false;
-    setActionBusy(true);
+    const targetPaneId = route.paneId;
+    if (!targetPaneId || actionBusy) return false;
+    setActionBusyPaneId(targetPaneId);
     setActionError(null);
     try {
-      const res = await fetch(`/api/panes/${encodeURIComponent(route.paneId)}/action`, {
+      const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/action`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setActionError(err.error ?? `Action failed (${res.status})`);
+        if (activePaneIdRef.current === targetPaneId) {
+          setActionError(err.error ?? `Action failed (${res.status})`);
+        }
         return false;
       }
       return true;
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : "Action failed");
+      if (activePaneIdRef.current === targetPaneId) {
+        setActionError(error instanceof Error ? error.message : "Action failed");
+      }
       return false;
     } finally {
-      setActionBusy(false);
+      setActionBusyPaneId((prev) => (prev === targetPaneId ? null : prev));
     }
   };
 
   const handleChangeModel = useCallback(
     async (req: ModelChangeRequest): Promise<boolean> => {
-      if (!route.paneId || modelBusy) return false;
       const targetPaneId = route.paneId;
-      setModelBusy(true);
+      if (!targetPaneId || modelBusy) return false;
+      setModelBusyPaneId(targetPaneId);
       setModelError(null);
       try {
         const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/model`, {
@@ -584,11 +715,20 @@ export function App() {
         }
         const data = (await res.json()) as ModelChangeResponse;
         if (data.runs) {
-          setChat((prev) =>
-            prev && prev.pane.id === targetPaneId
-              ? { ...prev, runs: { ...prev.runs, ...data.runs } }
-              : prev,
-          );
+          const cached = chatCache.peek(targetPaneId);
+          if (cached) {
+            chatCache.set(targetPaneId, {
+              ...cached,
+              runs: { ...cached.runs, ...data.runs },
+            });
+          }
+          if (activePaneIdRef.current === targetPaneId) {
+            setChat((prev) =>
+              prev && prev.pane.id === targetPaneId
+                ? { ...prev, runs: { ...prev.runs, ...data.runs } }
+                : prev,
+            );
+          }
         }
         return true;
       } catch (error) {
@@ -597,10 +737,10 @@ export function App() {
         }
         return false;
       } finally {
-        setModelBusy(false);
+        setModelBusyPaneId((prev) => (prev === targetPaneId ? null : prev));
       }
     },
-    [route.paneId, modelBusy],
+    [route.paneId, modelBusy, chatCache],
   );
 
   const handleQuestionSubmitText = async (text: string): Promise<boolean> => {
@@ -629,7 +769,9 @@ export function App() {
   }, [panesState?.panes]);
 
   const activePane =
-    chat?.pane ?? panesState?.panes.find((p) => p.id === route.paneId) ?? null;
+    (chat && chat.pane.id === route.paneId ? chat.pane : null) ??
+    panesState?.panes.find((p) => p.id === route.paneId) ??
+    null;
 
   const activeDisplay = useMemo(
     () => (activePane ? formatPaneDisplay(activePane) : null),
