@@ -24,7 +24,7 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
-export function ToolRow({ entry }: { entry: ToolEntry }) {
+export function ToolRow({ entry, compact = false }: { entry: ToolEntry; compact?: boolean }) {
   const [open, setOpen] = useState(false);
   const detail = entry.tool_detail;
   const expandable = Boolean(
@@ -35,7 +35,7 @@ export function ToolRow({ entry }: { entry: ToolEntry }) {
   const stateGlyph = entry.ok === true ? "✓" : entry.ok === false ? "✕" : "⋯";
 
   return (
-    <div className="tool-card">
+    <div className={`tool-card${compact ? " compact" : ""}`}>
       <button
         type="button"
         className="tool-head"
@@ -46,7 +46,11 @@ export function ToolRow({ entry }: { entry: ToolEntry }) {
         <span className={`tool-state ${stateClass}`}>{stateGlyph}</span>
         <span className="tool-name">{entry.name}</span>
         <span className="tool-summary">{entry.summary || detail?.path || detail?.command || ""}</span>
-        {expandable && <span className="tool-chevron">{open ? "▾" : "▸"}</span>}
+        {expandable && (
+          <span className={`tool-chevron${open ? " open" : ""}`} aria-hidden="true">
+            ▸
+          </span>
+        )}
       </button>
       {open && detail && (
         <div className="tool-body">

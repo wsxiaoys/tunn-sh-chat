@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ChatService, identifyAgent } from "../src/chat-service.ts";
+import { ChatService, ChatServiceError, identifyAgent } from "../src/chat-service.ts";
 import type {
   MuxerClientLike,
   MuxerInputRequest,
@@ -406,5 +406,276 @@ describe("ChatService with synthetic Codex JSONL + SQLite fixture", () => {
       expect(tool.tool_detail?.command).toBe("sed -n 1,20p src/health.ts");
       expect(tool.tool_detail?.output).toContain("export const health");
     }
+  });
+});
+
+describe("ChatService background tasks, subagent helper transcripts, and rich note variants", () => {
+  it("populates tasks[] via agent.work(), resolves helper transcripts via agent.helper(), and preserves note metadata", async () => {
+    const root = makeTempDir("tunn-chat-tasks-");
+    const claudeHome = join(root, "claude-config");
+    const projectDir = join(root, "ux-repo");
+    mkdirSync(projectDir, { recursive: true });
+    setTempEnv("CLAUDE_CONFIG_DIR", claudeHome);
+
+    const sessionId = "55555555-5555-5555-5555-555555555555";
+    const storageDir = join(claudeHome, "projects", projectOf(projectDir));
+    mkdirSync(storageDir, { recursive: true });
+    const sessionPath = join(storageDir, `${sessionId}.jsonl`);
+
+    writeFileSync(
+      sessionPath,
+      [
+        JSON.stringify({
+          type: "system",
+          subtype: "compact_boundary",
+          uuid: "sys-compact",
+          timestamp: "2027-01-01T05:00:00.000Z",
+          compactMetadata: {
+            preTokens: 120_000,
+            postTokens: 18_000,
+            preservedSegment: { anchorUuid: "u-summary" },
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-summary",
+          isCompactSummary: true,
+          timestamp: "2027-01-01T05:00:01.000Z",
+          cwd: projectDir,
+          message: { role: "user", content: "Compacted conversation context summary." },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-start",
+          timestamp: "2027-01-01T05:01:00.000Z",
+          cwd: projectDir,
+          permissionMode: "default",
+          message: { role: "user", content: "Launch helper and background test run." },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-launch",
+          timestamp: "2027-01-01T05:01:02.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_helper",
+                name: "Agent",
+                input: { description: "Audit styles", prompt: "Inspect styles.css" },
+              },
+              {
+                type: "tool_use",
+                id: "toolu_cmd",
+                name: "Bash",
+                input: { command: "bun run build", run_in_background: true },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-tr-helper",
+          timestamp: "2027-01-01T05:01:03.000Z",
+          cwd: projectDir,
+          toolUseResult: { status: "async_launched", agentId: "helper_audit_1" },
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "toolu_helper", content: "Launched helper_audit_1" }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-tr-cmd",
+          timestamp: "2027-01-01T05:01:04.000Z",
+          cwd: projectDir,
+          toolUseResult: { backgroundTaskId: "bg_build_1" },
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "toolu_cmd", content: "Started bg_build_1" }],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-task-fail",
+          timestamp: "2027-01-01T05:01:20.000Z",
+          cwd: projectDir,
+          message: {
+            role: "user",
+            content: `<task-notification>\n<task-id>bg_build_1</task-id>\n<status>failed</status>\n<summary>Agent "bun run build" failed: exit code 1</summary>\n<result>Build failed on syntax error</result>\n</task-notification>`,
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-stop",
+          timestamp: "2027-01-01T05:01:25.000Z",
+          cwd: projectDir,
+          message: { role: "user", content: "[Request interrupted by user]" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-err",
+          isApiErrorMessage: true,
+          timestamp: "2027-01-01T05:01:30.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Upstream rate limit exceeded" }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const subagentsDir = join(storageDir, sessionId, "subagents");
+    mkdirSync(subagentsDir, { recursive: true });
+    writeFileSync(
+      join(subagentsDir, "agent-helper_audit_1.jsonl"),
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "su-1",
+          isSidechain: true,
+          timestamp: "2027-01-01T05:01:05.000Z",
+          cwd: projectDir,
+          message: { role: "user", content: "Inspect styles.css" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "sa-1",
+          isSidechain: true,
+          timestamp: "2027-01-01T05:01:08.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-haiku-4-5",
+            content: [
+              {
+                type: "tool_use",
+                id: "st-read-1",
+                name: "Read",
+                input: { file_path: join(projectDir, "web/src/styles.css") },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          uuid: "su-2",
+          isSidechain: true,
+          timestamp: "2027-01-01T05:01:09.000Z",
+          cwd: projectDir,
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "st-read-1", content: "Read 500 lines" }],
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "sa-2",
+          isSidechain: true,
+          timestamp: "2027-01-01T05:01:12.000Z",
+          cwd: projectDir,
+          message: {
+            role: "assistant",
+            model: "claude-haiku-4-5",
+            content: [{ type: "text", text: "Subagent styles audit complete." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const muxer = new MemoryMuxer(
+      [
+        {
+          id: "t-work",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "workstation-a",
+          cwd: projectDir,
+          cwd_label: "ux-repo",
+          active: true,
+          status: { state: "idle" },
+          foreground: { pid: 901, name: "claude", argv: ["claude"], cwd: projectDir },
+        },
+        {
+          id: "t-shell",
+          title: "zsh",
+          app: "",
+          workspace: "ws-1",
+          workspace_label: "workstation-a",
+          cwd: projectDir,
+          cwd_label: "ux-repo",
+          active: false,
+          foreground: { pid: 902, name: "zsh", argv: ["-zsh"], cwd: projectDir },
+        },
+      ],
+      { "t-work": "Launch helper and background test run." },
+    );
+
+    const service = new ChatService(muxer);
+    const chat = await service.getPaneChat("t-work");
+
+    // Verify tasks[] populated & sorted with active running task first
+    expect(chat.tasks).toBeDefined();
+    expect(chat.tasks?.length).toBe(2);
+    expect(chat.tasks?.[0]?.id).toBe("helper_audit_1");
+    expect(chat.tasks?.[0]?.state).toBe("runs");
+    expect(chat.tasks?.[0]?.talks).toBe(true);
+    expect(chat.tasks?.[0]?.kind).toBe("helper");
+    expect(chat.tasks?.[0]?.step).toContain("Read");
+    expect(chat.tasks?.[0]?.model).toBe("Haiku 4.5");
+
+    expect(chat.tasks?.[1]?.id).toBe("bg_build_1");
+    expect(chat.tasks?.[1]?.state).toBe("failed");
+    expect(chat.tasks?.[1]?.talks).toBeUndefined();
+
+    // Verify rich note variants preserved
+    const notes = chat.entries.filter((e) => e.type === "note");
+    const summaryNote = notes.find((n) => n.of === "summary");
+    expect(summaryNote?.tokens).toEqual({ before: 120_000, after: 18_000 });
+    expect(summaryNote?.text).toContain("Compacted conversation context");
+
+    const taskNote = notes.find((n) => n.of === "task");
+    expect(taskNote?.title).toBe("bun run build");
+    expect(taskNote?.ended).toBe("failed");
+    expect(taskNote?.text).toContain("Build failed on syntax error");
+
+    const stopNote = notes.find((n) => n.of === "stop");
+    expect(stopNote).toBeDefined();
+
+    const failedNote = notes.find((n) => n.failed === true && !n.of);
+    expect(failedNote?.text).toContain("Upstream rate limit exceeded");
+
+    // Verify getHelperChat resolves child subagent transcript
+    const helperChat = await service.getHelperChat("t-work", "helper_audit_1");
+    expect(helperChat.from).toBe("record");
+    expect(helperChat.helper).toBe("helper_audit_1");
+    expect(helperChat.task?.id).toBe("helper_audit_1");
+    expect(helperChat.entries.some((e) => e.type === "text" && e.text.includes("Subagent styles audit complete"))).toBe(true);
+
+    // Unknown task id returns 404 ChatServiceError
+    let missingErr: unknown;
+    try {
+      await service.getHelperChat("t-work", "no_such_task");
+    } catch (err) {
+      missingErr = err;
+    }
+    expect(missingErr).toBeInstanceOf(ChatServiceError);
+    expect((missingErr as ChatServiceError).status).toBe(404);
+
+    // Unsupported agent (plain shell) returns 404 ChatServiceError
+    let unsupportedErr: unknown;
+    try {
+      await service.getHelperChat("t-shell", "helper_audit_1");
+    } catch (err) {
+      unsupportedErr = err;
+    }
+    expect(unsupportedErr).toBeInstanceOf(ChatServiceError);
+    expect((unsupportedErr as ChatServiceError).status).toBe(404);
   });
 });

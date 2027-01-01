@@ -1,16 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  ChatEntry,
   ChatResponse,
+  ChatTask,
   PanesResponse,
   PaneStatus,
   PaneSummary,
   PendingQuestion,
 } from "../../src/types.ts";
-import { Markdown } from "./Markdown.tsx";
-import { ToolRow } from "./ToolRow.tsx";
+import { Composer } from "./Composer.tsx";
+import { SubagentView } from "./SubagentView.tsx";
+import { TasksStrip } from "./TasksStrip.tsx";
+import { TimelineList } from "./Timeline.tsx";
 
 type Theme = "dark" | "light";
+
+const DRAFT_STORAGE_PREFIX = "tunn-chat-draft:";
 
 function parseRoute(): { paneId: string | null; embed: boolean; themeParam: Theme | null } {
   const path = window.location.pathname;
@@ -58,67 +62,35 @@ function statusLabel(status: PaneStatus): string {
   }
 }
 
-function ThinkingRow({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="thinking-row">
-      <button type="button" className="thinking-toggle" onClick={() => setOpen((v) => !v)}>
-        {open ? "▾" : "▸"} Thought
-      </button>
-      {open && <div className="thinking-body">{text}</div>}
-    </div>
-  );
+function readStoredDraft(paneId: string, memory: Map<string, string>): string {
+  const fromMem = memory.get(paneId);
+  if (fromMem !== undefined) return fromMem;
+  try {
+    const saved = sessionStorage.getItem(`${DRAFT_STORAGE_PREFIX}${paneId}`);
+    if (saved) {
+      memory.set(paneId, saved);
+      return saved;
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+  return "";
 }
 
-function EntryItem({ entry }: { entry: ChatEntry }) {
-  switch (entry.type) {
-    case "user":
-      return (
-        <div className="msg-user-row">
-          <div className="msg-user">
-            {entry.text}
-            {entry.files.length > 0 && (
-              <div className="msg-user-files">
-                {entry.files.map((f, idx) => (
-                  <span key={idx} className="file-tag">
-                    {f}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    case "text":
-      return (
-        <div className="msg-assistant">
-          <Markdown text={entry.text} />
-        </div>
-      );
-    case "thinking":
-      return <ThinkingRow text={entry.text} />;
-    case "tool":
-      return <ToolRow entry={entry} />;
-    case "files":
-      if (entry.changed.length === 0) return null;
-      return (
-        <div className="files-row">
-          <span>Modified:</span>
-          {entry.changed.map((file, idx) => (
-            <span key={idx} className="file-tag">
-              {file.split("/").pop() || file}
-            </span>
-          ))}
-        </div>
-      );
-    case "note":
-      if (!entry.text) return null;
-      return (
-        <div className={`note-row${entry.failed ? " failed" : ""}`}>
-          {entry.title ? `${entry.title}: ` : ""}
-          {entry.text}
-        </div>
-      );
+function writeStoredDraft(paneId: string, value: string, memory: Map<string, string>): void {
+  if (value) {
+    memory.set(paneId, value);
+  } else {
+    memory.delete(paneId);
+  }
+  try {
+    if (value) {
+      sessionStorage.setItem(`${DRAFT_STORAGE_PREFIX}${paneId}`, value);
+    } else {
+      sessionStorage.removeItem(`${DRAFT_STORAGE_PREFIX}${paneId}`);
+    }
+  } catch {
+    // sessionStorage unavailable
   }
 }
 
@@ -173,13 +145,16 @@ export function App() {
   const [chat, setChat] = useState<ChatResponse | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
 
-  const [draft, setDraft] = useState("");
+  const draftsRef = useRef<Map<string, string>>(new Map());
+  const [draft, setDraft] = useState(() =>
+    route.paneId ? readStoredDraft(route.paneId, draftsRef.current) : "",
+  );
+  const [activeHelper, setActiveHelper] = useState<ChatTask | null>(null);
   const [sending, setSending] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
 
@@ -201,6 +176,27 @@ export function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  // Restore draft & reset subagent view when switching panes
+  useEffect(() => {
+    setActiveHelper(null);
+    setSendError(null);
+    if (route.paneId) {
+      setDraft(readStoredDraft(route.paneId, draftsRef.current));
+    } else {
+      setDraft("");
+    }
+  }, [route.paneId]);
+
+  const handleDraftChange = useCallback(
+    (next: string) => {
+      setDraft(next);
+      if (route.paneId) {
+        writeStoredDraft(route.paneId, next, draftsRef.current);
+      }
+    },
+    [route.paneId],
+  );
 
   const navigatePane = useCallback((paneId: string) => {
     const nextUrl = `/pane/${encodeURIComponent(paneId)}${window.location.search}`;
@@ -224,7 +220,6 @@ export function App() {
         const data = (await res.json()) as PanesResponse;
         if (cancelled) return;
         setPanesState(data);
-        // Auto-select first active pane when landing on `/`
         if (!route.paneId && data.panes.length > 0) {
           const preferred = data.panes.find((p) => p.active) ?? data.panes[0]!;
           const nextUrl = `/pane/${encodeURIComponent(preferred.id)}${window.location.search}`;
@@ -292,12 +287,13 @@ export function App() {
 
   // Auto-stick scroll to bottom when near bottom
   useEffect(() => {
+    if (activeHelper) return;
     const el = timelineRef.current;
     if (!el) return;
     if (stickRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [chat?.updated_at, chat?.entries.length, chat?.question?.text]);
+  }, [activeHelper, chat?.updated_at, chat?.entries.length, chat?.question?.text]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
@@ -315,14 +311,6 @@ export function App() {
     setShowJump(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
-
-  // Auto-resize composer textarea
-  useEffect(() => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
-  }, [draft]);
 
   const handleSend = async () => {
     if (!route.paneId || sending) return;
@@ -342,6 +330,7 @@ export function App() {
         setSendError(err.error ?? `Failed to send (${res.status})`);
       } else {
         setDraft("");
+        writeStoredDraft(route.paneId, "", draftsRef.current);
       }
     } catch (error) {
       setSendError(error instanceof Error ? error.message : "Failed to send");
@@ -371,13 +360,6 @@ export function App() {
     }
   };
 
-  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void handleSend();
-    }
-  };
-
   // Group panes by workspace_label || cwd_label || "Default"
   const groupedPanes = useMemo(() => {
     const groups = new Map<string, PaneSummary[]>();
@@ -393,8 +375,9 @@ export function App() {
   const activePane =
     chat?.pane ?? panesState?.panes.find((p) => p.id === route.paneId) ?? null;
 
-  const canInterrupt =
-    activePane?.status === "working" || activePane?.status === "blocked";
+  const currentHelperTask = activeHelper
+    ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
+    : null;
 
   const renderEmptyState = () => {
     if (chatError) {
@@ -550,9 +533,6 @@ export function App() {
                   {activePane.cwd_label}
                 </span>
               )}
-              {chat?.runs?.model?.name && (
-                <span className="topbar-model">{chat.runs.model.name}</span>
-              )}
             </div>
             <div className="topbar-right">
               {activePane && (
@@ -576,70 +556,62 @@ export function App() {
           </header>
         )}
 
-        <div className="timeline-wrap">
-          <div className="timeline" ref={timelineRef} onScroll={handleScroll}>
-            {chat && chat.entries.length > 0 ? (
-              <div className="timeline-inner">
-                {chat.entries.map((entry) => (
-                  <EntryItem key={entry.id} entry={entry} />
-                ))}
-              </div>
-            ) : (
-              renderEmptyState()
-            )}
-          </div>
-          {showJump && (
-            <button type="button" className="jump-btn" onClick={jumpToBottom}>
-              ↓ Jump to latest
-            </button>
-          )}
-        </div>
-
-        {chat?.question && (
-          <QuestionBar
-            question={chat.question}
-            busy={actionBusy}
-            onSelect={(optionId) => void handleAction({ option_id: optionId })}
+        {currentHelperTask && route.paneId ? (
+          <SubagentView
+            paneId={route.paneId}
+            task={currentHelperTask}
+            onBack={() => setActiveHelper(null)}
           />
-        )}
-
-        <div className="composer-dock">
-          <div className="composer">
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={draft}
-              disabled={!route.paneId || sending}
-              placeholder={
-                route.paneId ? "Message agent… (Enter to send, Shift+Enter for newline)" : "Select a pane…"
-              }
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={handleComposerKeyDown}
-            />
-            <div className="composer-btns">
-              {canInterrupt && (
-                <button
-                  type="button"
-                  className="stop-btn"
-                  disabled={actionBusy}
-                  title="Send Ctrl-C interrupt"
-                  onClick={() => void handleAction({ interrupt: true })}
-                >
-                  Stop
+        ) : (
+          <>
+            <div className="timeline-wrap">
+              <div className="timeline" ref={timelineRef} onScroll={handleScroll}>
+                {chat && chat.entries.length > 0 ? (
+                  <TimelineList
+                    entries={chat.entries}
+                    status={activePane?.status ?? "idle"}
+                  />
+                ) : (
+                  renderEmptyState()
+                )}
+              </div>
+              {showJump && (
+                <button type="button" className="jump-btn" onClick={jumpToBottom}>
+                  ↓ Jump to latest
                 </button>
               )}
-              <button
-                type="button"
-                className="send-btn"
-                disabled={!route.paneId || sending || !draft.trim()}
-                onClick={() => void handleSend()}
-              >
-                Send
-              </button>
             </div>
-          </div>
-          {sendError && <div className="send-error">{sendError}</div>}
-        </div>
+
+            {chat?.question && (
+              <QuestionBar
+                question={chat.question}
+                busy={actionBusy}
+                onSelect={(optionId) => void handleAction({ option_id: optionId })}
+              />
+            )}
+
+            {chat?.tasks && chat.tasks.length > 0 && (
+              <TasksStrip
+                tasks={chat.tasks}
+                onInspectHelper={(task) => setActiveHelper(task)}
+              />
+            )}
+
+            <Composer
+              paneId={route.paneId}
+              draft={draft}
+              status={activePane?.status ?? null}
+              runs={chat?.runs}
+              sending={sending}
+              actionBusy={actionBusy}
+              sendError={sendError}
+              embed={route.embed}
+              onChangeDraft={handleDraftChange}
+              onSend={() => void handleSend()}
+              onInterrupt={() => void handleAction({ interrupt: true })}
+            />
+          </>
+        )}
       </main>
     </div>
   );

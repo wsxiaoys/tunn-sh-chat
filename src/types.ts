@@ -78,7 +78,34 @@ export type ChatEntry =
       failed?: boolean;
       of?: string;
       title?: string;
+      ended?: "failed" | "cancelled";
+      tokens?: { before: number; after: number };
     };
+
+export type ChatTaskState = "runs" | "done" | "failed" | "cancelled" | "lost" | "unknown";
+export type ChatTaskKind = "helper" | "command" | "monitor" | "workflow";
+
+export interface ChatTask {
+  id: string;
+  title: string;
+  state: ChatTaskState;
+  began: number | null;
+  ended: number | null;
+  talks?: true;
+  step?: string;
+  kind?: ChatTaskKind;
+  model?: string;
+  tokens?: number;
+}
+
+export interface ChatPlanStep {
+  title: string;
+  state: string;
+}
+
+export interface ChatPlan {
+  steps: ChatPlanStep[];
+}
 
 export interface PendingQuestionOption {
   id: string;
@@ -112,6 +139,10 @@ export interface ChatResponse {
   conversation: string | null;
   entries: ChatEntry[];
   runs?: ChatRuns;
+  tasks?: ChatTask[];
+  plan?: ChatPlan;
+  helper?: string;
+  task?: ChatTask;
   question: PendingQuestion | null;
   updated_at: number;
 }

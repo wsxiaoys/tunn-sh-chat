@@ -1,0 +1,149 @@
+import { useState } from "react";
+import type { ChatEntry } from "../../src/types.ts";
+import { Markdown } from "./Markdown.tsx";
+import { formatTokens } from "./work-groups.ts";
+
+type NoteEntry = Extract<ChatEntry, { type: "note" }>;
+
+function StopDivider({ text }: { text: string }) {
+  const label = !text || /request interrupted by user/i.test(text) ? "Stopped here" : text;
+  return (
+    <div className="note-divider" role="separator">
+      <span className="note-divider-line" />
+      <span className="note-divider-label">{label}</span>
+      <span className="note-divider-line" />
+    </div>
+  );
+}
+
+function SummaryNote({ entry }: { entry: NoteEntry }) {
+  const [open, setOpen] = useState(false);
+  const hasBody = entry.text.trim().length > 0;
+  const tokenText = entry.tokens
+    ? `${formatTokens(entry.tokens.before)} → ${formatTokens(entry.tokens.after)}`
+    : null;
+
+  return (
+    <div className="note-summary-wrap">
+      <div className="note-divider">
+        <span className="note-divider-line" />
+        <div className="note-summary-pill">
+          <span>Compacted</span>
+          {tokenText && <span className="note-summary-tokens">· {tokenText}</span>}
+          {hasBody && (
+            <button
+              type="button"
+              className="note-summary-btn"
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              · {open ? "Hide summary" : "Show summary"}
+            </button>
+          )}
+        </div>
+        <span className="note-divider-line" />
+      </div>
+      {open && hasBody && (
+        <div className="note-collapsible-body">
+          <Markdown text={entry.text} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TaskNote({ entry }: { entry: NoteEntry }) {
+  const [open, setOpen] = useState(false);
+  const hasBody = entry.text.trim().length > 0;
+  const isFailed = entry.ended === "failed" || entry.failed === true;
+  const isCancelled = entry.ended === "cancelled";
+  const statusText = isFailed ? "Failed" : isCancelled ? "Cancelled" : "Done";
+  const statusClass = isFailed ? "fail" : isCancelled ? "muted" : "ok";
+
+  return (
+    <div className={`note-task-card${isFailed ? " failed" : ""}`}>
+      <button
+        type="button"
+        className="note-task-head"
+        disabled={!hasBody}
+        aria-expanded={open}
+        onClick={() => hasBody && setOpen((v) => !v)}
+      >
+        <span className={`note-task-glyph ${statusClass}`} aria-hidden="true">
+          {isFailed ? "✕" : isCancelled ? "–" : "✓"}
+        </span>
+        <span className="note-task-title">{entry.title || "Background task"}</span>
+        <span className={`note-task-badge ${statusClass}`}>{statusText}</span>
+        {hasBody && (
+          <span className={`tool-chevron${open ? " open" : ""}`} aria-hidden="true">
+            ▸
+          </span>
+        )}
+      </button>
+      {open && hasBody && (
+        <div className="note-task-body">
+          <Markdown text={entry.text} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FailedNote({ entry }: { entry: NoteEntry }) {
+  const lines = entry.text.split(/\r?\n/);
+  const expandable = lines.length > 3 || entry.text.length > 260;
+  const [open, setOpen] = useState(false);
+  const headline = entry.title || lines[0] || "Error";
+
+  return (
+    <div className="note-error-card" role="alert">
+      <div className="note-error-head">
+        <span className="note-error-dot" aria-hidden="true" />
+        <span className="note-error-title">{expandable && !open ? headline : entry.title || "Error"}</span>
+        {expandable && (
+          <button
+            type="button"
+            className="note-error-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? "Hide details" : "Details"}
+          </button>
+        )}
+      </div>
+      {(!expandable || open) && <div className="note-error-body">{entry.text}</div>}
+    </div>
+  );
+}
+
+export function NoteRow({ entry }: { entry: NoteEntry }) {
+  if (entry.of === "stop") {
+    return <StopDivider text={entry.text} />;
+  }
+  if (entry.of === "summary") {
+    return <SummaryNote entry={entry} />;
+  }
+  if (entry.of === "task") {
+    return <TaskNote entry={entry} />;
+  }
+  if (entry.failed) {
+    return <FailedNote entry={entry} />;
+  }
+  if (!entry.text.trim()) return null;
+
+  if (entry.of === "output") {
+    return (
+      <div className="note-output-card">
+        {entry.title && <div className="note-meta-title">{entry.title}</div>}
+        <pre className="note-output-pre">{entry.text}</pre>
+      </div>
+    );
+  }
+
+  return (
+    <div className="note-row">
+      {entry.title && <div className="note-meta-title">{entry.title}</div>}
+      <Markdown text={entry.text} />
+    </div>
+  );
+}

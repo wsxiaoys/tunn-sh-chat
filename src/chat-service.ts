@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import type { Agent, Asked, Claim, Records, Running } from "../vendor/ovis/packages/agents/agent.ts";
 import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
 import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
-import type { Detail, Entry } from "../vendor/ovis/packages/wire/v1.ts";
+import type { Detail, Entry, Task } from "../vendor/ovis/packages/wire/v1.ts";
 import {
   type MuxerClientLike,
   MuxerClientError,
@@ -13,8 +13,10 @@ import type {
   ActionRequest,
   AgentInfo,
   ChatEntry,
+  ChatPlan,
   ChatResponse,
   ChatRuns,
+  ChatTask,
   HealthResponse,
   PanesResponse,
   PaneStatus,
@@ -28,11 +30,20 @@ const MAX_TOOL_OUTPUT_CHARS = 6_000;
 const MAX_TOOL_DIFF_CHARS = 6_000;
 const MAX_TOOL_ARGS_CHARS = 2_000;
 const MAX_PRESS_STEPS = 6;
+const MAX_TASKS = 20;
+const MAX_HELPER_META_CACHE = 100;
 
 interface CachedTranscript {
   recordPath: string;
   agentId: string;
   cwd: string;
+}
+
+interface CachedHelperMeta {
+  mark: string;
+  step?: string;
+  model?: string;
+  tokens?: number;
 }
 
 export class ChatServiceError extends Error {
@@ -349,13 +360,39 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
         ...(entry.failed ? { failed: true } : {}),
         ...(entry.of ? { of: entry.of } : {}),
         ...(entry.title ? { title: entry.title } : {}),
+        ...(entry.ended ? { ended: entry.ended } : {}),
+        ...(entry.tokens ? { tokens: entry.tokens } : {}),
       };
   }
+}
+
+function sortTasks(tasks: readonly Task[]): Task[] {
+  const active: Task[] = [];
+  const finished: Task[] = [];
+  for (const task of tasks) {
+    if (task.state === "runs") active.push(task);
+    else finished.push(task);
+  }
+  active.sort((a, b) => (b.began ?? 0) - (a.began ?? 0));
+  finished.sort((a, b) => (b.ended ?? b.began ?? 0) - (a.ended ?? a.began ?? 0));
+  return [...active, ...finished].slice(0, MAX_TASKS);
+}
+
+function extractRuns(rawRuns: { model?: { id: string; name: string }; effort?: string | null; context?: { used: number; window: number } | null; plans?: boolean } | undefined): ChatRuns | undefined {
+  if (!rawRuns) return undefined;
+  const runs: ChatRuns = {
+    ...(rawRuns.model ? { model: rawRuns.model } : {}),
+    ...(rawRuns.effort !== undefined ? { effort: rawRuns.effort } : {}),
+    ...(rawRuns.context !== undefined ? { context: rawRuns.context } : {}),
+    ...(rawRuns.plans !== undefined ? { plans: rawRuns.plans } : {}),
+  };
+  return Object.keys(runs).length > 0 ? runs : undefined;
 }
 
 export class ChatService {
   readonly #muxer: MuxerClientLike;
   readonly #cache = new Map<string, CachedTranscript>();
+  readonly #helperMeta = new Map<string, CachedHelperMeta>();
 
   constructor(muxer: MuxerClientLike) {
     this.#muxer = muxer;
@@ -515,8 +552,12 @@ export class ChatService {
       };
     }
 
-    const stretch = await agent.records.read(recordPath, { files: true }).catch(() => null);
-    if (!stretch) {
+    const [parsed, workData] = await Promise.all([
+      this.#readTranscript(agent.records, recordPath, tab.cwd),
+      this.#collectWork(agent.records, recordPath, tab.cwd),
+    ]);
+
+    if (!parsed) {
       return {
         pane: basePane(false),
         from: "none",
@@ -528,32 +569,102 @@ export class ChatService {
       };
     }
 
-    const entries = await Promise.all(
-      stretch.entries.map(async (entry): Promise<ChatEntry> => {
-        if (entry.type === "tool" && entry.detail) {
-          const detail = await agent.records!.detail(recordPath, entry.id).catch(() => null);
-          return toChatEntry(entry, tab.cwd, formatToolDetail(detail));
-        }
-        return toChatEntry(entry, tab.cwd);
-      }),
-    );
-
-    const runs: ChatRuns | undefined = stretch.runs
-      ? {
-          ...(stretch.runs.model ? { model: stretch.runs.model } : {}),
-          ...(stretch.runs.effort !== undefined ? { effort: stretch.runs.effort } : {}),
-          ...(stretch.runs.context !== undefined ? { context: stretch.runs.context } : {}),
-          ...(stretch.runs.plans !== undefined ? { plans: stretch.runs.plans } : {}),
-        }
-      : undefined;
-
     return {
       pane: basePane(true),
       from: "record",
       conversation: basename(recordPath),
-      entries,
-      ...(runs && Object.keys(runs).length > 0 ? { runs } : {}),
+      entries: parsed.entries,
+      ...(parsed.runs ? { runs: parsed.runs } : {}),
+      ...(workData.tasks ? { tasks: workData.tasks } : {}),
+      ...(workData.plan ? { plan: workData.plan } : {}),
       question,
+      updated_at: Date.now(),
+    };
+  }
+
+  async getHelperChat(tabId: string, taskId: string): Promise<ChatResponse> {
+    const cleanTaskId = taskId.trim();
+    if (!cleanTaskId) {
+      throw new ChatServiceError(400, "Helper task id cannot be empty");
+    }
+
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { info, agent } = identifyAgent(tab);
+    if (!info || !agent?.records?.helper) {
+      throw new ChatServiceError(404, "Subagent transcripts are not supported for this pane");
+    }
+
+    const cached = this.#cache.get(tab.id);
+    let recordPath: string | null =
+      cached && cached.agentId === agent.id && cached.cwd === tab.cwd ? cached.recordPath : null;
+
+    if (!recordPath) {
+      let screen = "";
+      try {
+        screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch {
+        screen = "";
+      }
+      recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
+    }
+
+    if (!recordPath) {
+      throw new ChatServiceError(404, `No parent transcript found for pane: ${tabId}`);
+    }
+
+    const helperPath = await agent.records.helper(recordPath, cleanTaskId).catch(() => null);
+    if (!helperPath) {
+      throw new ChatServiceError(404, `Subagent transcript not found for task: ${cleanTaskId}`);
+    }
+
+    const [parsed, workData] = await Promise.all([
+      this.#readTranscript(agent.records, helperPath, tab.cwd),
+      this.#collectWork(agent.records, recordPath, tab.cwd),
+    ]);
+
+    if (!parsed) {
+      throw new ChatServiceError(404, `Subagent transcript unreadable for task: ${cleanTaskId}`);
+    }
+
+    const matchingTask = workData.tasks?.find((t) => t.id === cleanTaskId);
+    const pane: PaneSummary = {
+      id: tab.id,
+      title: tab.title || tab.app || tab.id,
+      app: tab.app,
+      workspace: tab.workspace,
+      workspace_label: tab.workspace_label,
+      cwd: tab.cwd,
+      cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
+      active: tab.active,
+      agent: info,
+      status: deriveStatus(tab, agent),
+      ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+      has_transcript: true,
+    };
+
+    return {
+      pane,
+      from: "record",
+      conversation: basename(helperPath),
+      entries: parsed.entries,
+      ...(parsed.runs ? { runs: parsed.runs } : {}),
+      helper: cleanTaskId,
+      ...(matchingTask ? { task: matchingTask } : {}),
+      question: null,
       updated_at: Date.now(),
     };
   }
@@ -611,6 +722,141 @@ export class ChatService {
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+  }
+
+  async #readTranscript(
+    records: Records,
+    recordPath: string,
+    cwd: string,
+  ): Promise<{ entries: ChatEntry[]; runs?: ChatRuns } | null> {
+    const stretch = await records.read(recordPath, { files: true }).catch(() => null);
+    if (!stretch) return null;
+
+    const entries = await Promise.all(
+      stretch.entries.map(async (entry): Promise<ChatEntry> => {
+        if (entry.type === "tool" && entry.detail) {
+          const detail = await records.detail(recordPath, entry.id).catch(() => null);
+          return toChatEntry(entry, cwd, formatToolDetail(detail));
+        }
+        return toChatEntry(entry, cwd);
+      }),
+    );
+
+    const runs = extractRuns(stretch.runs);
+    return { entries, ...(runs ? { runs } : {}) };
+  }
+
+  async #readHelperMeta(
+    records: Records,
+    helperPath: string,
+    cwd: string,
+  ): Promise<Omit<CachedHelperMeta, "mark">> {
+    const mark = await records.mark(helperPath).catch(() => "");
+    const cached = this.#helperMeta.get(helperPath);
+    if (cached && mark && cached.mark === mark) {
+      return {
+        ...(cached.step ? { step: cached.step } : {}),
+        ...(cached.model ? { model: cached.model } : {}),
+        ...(cached.tokens !== undefined ? { tokens: cached.tokens } : {}),
+      };
+    }
+
+    const [ran, stretch] = await Promise.all([
+      records.ran ? records.ran(helperPath).catch(() => null) : Promise.resolve(null),
+      records.read(helperPath).catch(() => null),
+    ]);
+
+    let step: string | undefined;
+    if (stretch) {
+      for (let i = stretch.entries.length - 1; i >= 0; i--) {
+        const entry = stretch.entries[i]!;
+        if (entry.type === "tool") {
+          const relSummary = entry.summary ? relativizePath(entry.summary, cwd) : "";
+          const raw = relSummary ? `${entry.name} ${relSummary}` : entry.name;
+          step = raw.length > 140 ? `${raw.slice(0, 139)}…` : raw;
+          break;
+        }
+      }
+    }
+
+    const model = ran?.model ?? stretch?.runs?.model?.name;
+    const tokens = ran?.tokens ?? stretch?.runs?.context?.used;
+
+    if (mark) {
+      if (this.#helperMeta.size >= MAX_HELPER_META_CACHE) {
+        const oldestKey = this.#helperMeta.keys().next().value;
+        if (oldestKey !== undefined) this.#helperMeta.delete(oldestKey);
+      }
+      this.#helperMeta.set(helperPath, {
+        mark,
+        ...(step ? { step } : {}),
+        ...(model ? { model } : {}),
+        ...(tokens !== undefined ? { tokens } : {}),
+      });
+    }
+
+    return {
+      ...(step ? { step } : {}),
+      ...(model ? { model } : {}),
+      ...(tokens !== undefined ? { tokens } : {}),
+    };
+  }
+
+  async #collectWork(
+    records: Records,
+    recordPath: string,
+    cwd: string,
+  ): Promise<{ tasks?: ChatTask[]; plan?: ChatPlan }> {
+    if (!records.work) return {};
+    const work = await records.work(recordPath, true).catch(() => null);
+    if (!work) return {};
+
+    const rawTasks = sortTasks(work.tasks());
+    const tasks = await Promise.all(
+      rawTasks.map(async (task): Promise<ChatTask> => {
+        let talks = task.talks;
+        let kind = task.kind;
+        let step = task.step;
+        let model = task.model;
+        let tokens = task.tokens;
+
+        if (records.helper) {
+          const helperPath = await records.helper(recordPath, task.id).catch(() => null);
+          if (helperPath) {
+            talks = true;
+            if (!kind) kind = "helper";
+            if (!step || !model || tokens === undefined) {
+              const meta = await this.#readHelperMeta(records, helperPath, cwd);
+              if (!step && task.state === "runs" && meta.step) step = meta.step;
+              if (!model && meta.model) model = meta.model;
+              if (tokens === undefined && meta.tokens !== undefined) tokens = meta.tokens;
+            }
+          }
+        }
+
+        return {
+          id: task.id,
+          title: task.title,
+          state: task.state,
+          began: task.began,
+          ended: task.ended,
+          ...(talks ? { talks: true as const } : {}),
+          ...(step ? { step } : {}),
+          ...(kind ? { kind } : {}),
+          ...(model ? { model } : {}),
+          ...(tokens !== undefined ? { tokens } : {}),
+        };
+      }),
+    );
+
+    const planSteps = work.plan
+      .filter((s) => s.title.trim().length > 0)
+      .map((s) => ({ title: s.title, state: s.state }));
+
+    return {
+      ...(tasks.length > 0 ? { tasks } : {}),
+      ...(planSteps.length > 0 ? { plan: { steps: planSteps } } : {}),
+    };
   }
 
   async #answerOption(tabId: string, optionId: string, answerText: string | null): Promise<void> {

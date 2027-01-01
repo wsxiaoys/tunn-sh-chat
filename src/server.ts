@@ -276,6 +276,20 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         return jsonResponse(await service.listPanes());
       }
 
+      const taskChatMatch = /^\/api\/panes\/([^/]+)\/tasks\/([^/]+)\/chat$/.exec(pathname);
+      if (taskChatMatch) {
+        if (req.method !== "GET") return methodNotAllowed("GET");
+        let tabId: string;
+        let taskId: string;
+        try {
+          tabId = decodeURIComponent(taskChatMatch[1]!);
+          taskId = decodeURIComponent(taskChatMatch[2]!);
+        } catch {
+          return jsonResponse({ error: "Invalid pane or task id encoding" }, 400);
+        }
+        return jsonResponse(await service.getHelperChat(tabId, taskId));
+      }
+
       const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action)$/.exec(pathname);
       if (paneMatch) {
         let tabId: string;
@@ -288,6 +302,10 @@ export function startServer(options: ServerOptions = {}): RunningServer {
 
         if (action === "chat") {
           if (req.method !== "GET") return methodNotAllowed("GET");
+          const helperId = url.searchParams.get("helper");
+          if (helperId !== null) {
+            return jsonResponse(await service.getHelperChat(tabId, helperId));
+          }
           return jsonResponse(await service.getPaneChat(tabId));
         }
         if (action === "events") {
