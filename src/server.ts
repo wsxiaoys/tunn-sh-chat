@@ -126,6 +126,9 @@ function chatFingerprint(payload: Record<string, unknown>): string {
   return JSON.stringify(stable);
 }
 
+export const SSE_RETRY_MS = 500;
+export const SSE_KEEPALIVE_MS = 15_000;
+
 export interface SseSink {
   enqueue(chunk: Uint8Array): void;
   close(): void;
@@ -235,6 +238,11 @@ export function createPaneWatcherHub(
       return cleanup;
     }
 
+    writeRaw(`retry: ${SSE_RETRY_MS}\n\n`);
+    if (closed) {
+      return cleanup;
+    }
+
     let watcher = watchers.get(tabId);
     if (!watcher) {
       const created: PaneWatcher = {
@@ -246,7 +254,7 @@ export function createPaneWatcherHub(
         }, ssePollMs),
         keepalive: setInterval(() => {
           broadcast(tabId, created, "ping", "{}");
-        }, 15_000),
+        }, SSE_KEEPALIVE_MS),
       };
       watchers.set(tabId, created);
       watcher = created;

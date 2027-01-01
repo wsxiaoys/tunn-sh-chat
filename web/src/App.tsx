@@ -55,6 +55,7 @@ import {
   parseRouteFromLocation,
   type Theme,
 } from "./routing.ts";
+import { createPaneSseController } from "./sse-lifecycle.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
@@ -574,16 +575,8 @@ export function App() {
     const isManualRefresh = refreshReq !== null && refreshReq.paneId === currentPaneId;
     let closed = false;
     let receivedFreshChat = false;
-    let reconnectTimer: number | null = null;
     let refreshTimeout: number | null = null;
     const fetchController = new AbortController();
-
-    const clearReconnectTimer = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-    };
 
     const clearRefreshTimeout = () => {
       if (refreshTimeout !== null) {
@@ -620,65 +613,34 @@ export function App() {
     if (!isManualRefresh) {
       setChatError(null);
     }
-    setSseState("connecting");
 
     const sseUrl = `/api/panes/${encodeURIComponent(currentPaneId)}/events`;
-    const es = new EventSource(sseUrl);
-
-    es.onopen = () => {
-      if (closed || activePaneIdRef.current !== currentPaneId) return;
-      clearReconnectTimer();
-      setSseState("open");
-    };
-
-    es.addEventListener("ping", () => {
-      if (closed || activePaneIdRef.current !== currentPaneId) return;
-      clearReconnectTimer();
-      setSseState("open");
-    });
-
-    es.addEventListener("chat", (evt) => {
-      if (closed || activePaneIdRef.current !== currentPaneId) return;
-      clearReconnectTimer();
-      setSseState("open");
-      try {
-        const data = JSON.parse((evt as MessageEvent).data) as ChatResponse;
+    const sseController = createPaneSseController({
+      url: sseUrl,
+      isActive: () => !closed && activePaneIdRef.current === currentPaneId,
+      onStateChange: (nextState) => {
         if (closed || activePaneIdRef.current !== currentPaneId) return;
-        applyChatSnapshot(data);
-      } catch {
-        // ignore malformed event
-      }
-    });
-
-    es.addEventListener("error", (evt) => {
-      if (closed || activePaneIdRef.current !== currentPaneId) return;
-      const msgEvt = evt as MessageEvent;
-      if (typeof msgEvt.data === "string" && msgEvt.data) {
+        setSseState(nextState);
+      },
+      onChatData: (rawData) => {
+        if (closed || activePaneIdRef.current !== currentPaneId) return;
         try {
-          const parsed = JSON.parse(msgEvt.data) as { error?: string; status?: number };
-          if (parsed.error) {
-            clearReconnectTimer();
-            setSseState("open");
-            if (parsed.status === 404) {
-              chatCache.delete(currentPaneId);
-              setChat(null);
-            }
-            setChatError(parsed.error);
-            setRefreshing(false);
-            return;
-          }
+          const data = JSON.parse(rawData) as ChatResponse;
+          if (closed || activePaneIdRef.current !== currentPaneId) return;
+          applyChatSnapshot(data);
         } catch {
-          // ignore
+          // ignore malformed event
         }
-      }
-      if (reconnectTimer === null) {
-        reconnectTimer = window.setTimeout(() => {
-          reconnectTimer = null;
-          if (!closed && activePaneIdRef.current === currentPaneId) {
-            setSseState("reconnecting");
-          }
-        }, 2_500);
-      }
+      },
+      onServerError: (parsed) => {
+        if (closed || activePaneIdRef.current !== currentPaneId) return;
+        if (parsed.status === 404) {
+          chatCache.delete(currentPaneId);
+          setChat(null);
+        }
+        setChatError(parsed.error);
+        setRefreshing(false);
+      },
     });
 
     if (isManualRefresh) {
@@ -745,10 +707,9 @@ export function App() {
 
     return () => {
       closed = true;
-      clearReconnectTimer();
       clearRefreshTimeout();
       fetchController.abort();
-      es.close();
+      sseController.dispose();
     };
   }, [route.paneId, chatCache, refreshReq]);
 

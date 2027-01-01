@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
 import { ChatService, MAX_UPLOAD_BYTES } from "../src/chat-service.ts";
+import { createParser } from "eventsource-parser";
 import {
   createPaneWatcherHub,
   HTML_CACHE_CONTROL,
   IMMUTABLE_ASSET_CACHE_CONTROL,
+  SSE_KEEPALIVE_MS,
+  SSE_RETRY_MS,
   startServer,
   staticAssetCacheControl,
   UNHASHED_ASSET_CACHE_CONTROL,
@@ -269,18 +272,62 @@ describe("HTTP & SSE Server", () => {
       });
       expect(badKeyRes.status).toBe(400);
 
-      // SSE delivers initial event and stops polling when disconnected
+      // SSE emits retry directive before initial chat event and stops polling when disconnected
+      expect(SSE_RETRY_MS).toBe(500);
+      expect(SSE_KEEPALIVE_MS).toBe(15_000);
       const ac = new AbortController();
       const sseRes = await fetch(`${srv.url}/api/panes/t15g/events`, { signal: ac.signal });
       expect(sseRes.status).toBe(200);
       expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
       const reader = sseRes.body!.getReader();
-      const firstChunk = await reader.read();
-      const textChunk = new TextDecoder().decode(firstChunk.value);
-      expect(textChunk).toContain("event: chat");
-      expect(textChunk).toContain("Pong from assistant.");
+      const decoder = new TextDecoder();
+      let sseText = "";
+      while (!sseText.includes("event: chat")) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        sseText += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(sseText.startsWith(`retry: ${SSE_RETRY_MS}\n\n`)).toBe(true);
+      const retryIdx = sseText.indexOf(`retry: ${SSE_RETRY_MS}\n\n`);
+      const chatIdx = sseText.indexOf("event: chat");
+      expect(retryIdx).toBe(0);
+      expect(chatIdx).toBeGreaterThan(retryIdx);
+      expect(sseText).toContain("Pong from assistant.");
+
+      const parsedRetries: number[] = [];
+      const parsedEvents: Array<{ event?: string; data: string }> = [];
+      const parser = createParser({
+        onRetry(ms) {
+          parsedRetries.push(ms);
+        },
+        onEvent(evt) {
+          parsedEvents.push({ event: evt.event, data: evt.data });
+        },
+      });
+      parser.feed(sseText);
+      expect(parsedRetries).toEqual([SSE_RETRY_MS]);
+      expect(parsedEvents.some((e) => e.event === "chat" && e.data.includes("Pong from assistant."))).toBe(true);
+
       ac.abort();
       await reader.cancel().catch(() => {});
+
+      // SSE also emits retry directive before initial structured error event (e.g. 404 unknown pane)
+      const errAc = new AbortController();
+      const errSseRes = await fetch(`${srv.url}/api/panes/unknown/events`, { signal: errAc.signal });
+      expect(errSseRes.status).toBe(200);
+      const errReader = errSseRes.body!.getReader();
+      const errDecoder = new TextDecoder();
+      let errSseText = "";
+      while (!errSseText.includes("event: error")) {
+        const chunk = await errReader.read();
+        if (chunk.done) break;
+        errSseText += errDecoder.decode(chunk.value, { stream: true });
+      }
+      expect(errSseText.startsWith(`retry: ${SSE_RETRY_MS}\n\n`)).toBe(true);
+      expect(errSseText.indexOf("event: error")).toBeGreaterThan(0);
+      expect(errSseText).toContain("\"status\":404");
+      errAc.abort();
+      await errReader.cancel().catch(() => {});
 
       const countAfterDisconnect = screenRequests;
       await Bun.sleep(280);
@@ -395,9 +442,9 @@ describe("HTTP & SSE Server", () => {
       await Bun.sleep(90);
       expect(calls).toBe(0);
 
-      // 2. Enqueue error on initial snapshot (before abort/cancel fires): cleans up subscriber & stops polling
-      const ac1 = new AbortController();
-      let closedOnInitialError = false;
+      // 2. Enqueue error immediately on retry directive: closes sink synchronously without creating watcher or polling
+      const acRetry = new AbortController();
+      let closedOnRetryError = false;
       hub.attachSubscriber(
         "p1",
         {
@@ -405,11 +452,37 @@ describe("HTTP & SSE Server", () => {
             throw new TypeError("Controller is already closed");
           },
           close() {
+            closedOnRetryError = true;
+          },
+        },
+        acRetry.signal,
+      );
+      expect(closedOnRetryError).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+      await Bun.sleep(90);
+      expect(calls).toBe(0);
+
+      // 3. Enqueue succeeds on retry directive, then throws on initial snapshot: cleans up subscriber & stops polling
+      const ac1 = new AbortController();
+      let initialChunks: string[] = [];
+      let closedOnInitialError = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue(chunk) {
+            const text = new TextDecoder().decode(chunk);
+            initialChunks.push(text);
+            if (initialChunks.length > 1) {
+              throw new TypeError("Controller is already closed");
+            }
+          },
+          close() {
             closedOnInitialError = true;
           },
         },
         ac1.signal,
       );
+      expect(initialChunks).toEqual([`retry: ${SSE_RETRY_MS}\n\n`]);
       expect(hub.activeWatcherCount()).toBe(1);
       await Bun.sleep(20);
       expect(closedOnInitialError).toBe(true);
@@ -419,16 +492,16 @@ describe("HTTP & SSE Server", () => {
       await Bun.sleep(100);
       expect(calls).toBe(callsAfterInitialError);
 
-      // 3. Enqueue succeeds initially, then throws on a subsequent poll broadcast: cleans up watcher & stops polling
+      // 4. Enqueue succeeds on retry + initial snapshot, then throws on a subsequent poll broadcast: cleans up watcher & stops polling
       const ac2 = new AbortController();
-      let enqueueCount = 0;
+      const pollChunks: string[] = [];
       let closedOnPollError = false;
       hub.attachSubscriber(
         "p1",
         {
-          enqueue() {
-            enqueueCount++;
-            if (enqueueCount > 1) {
+          enqueue(chunk) {
+            pollChunks.push(new TextDecoder().decode(chunk));
+            if (pollChunks.length > 2) {
               throw new TypeError("Broken pipe");
             }
           },
@@ -439,12 +512,14 @@ describe("HTTP & SSE Server", () => {
         ac2.signal,
       );
       await Bun.sleep(20);
-      expect(enqueueCount).toBe(1);
+      expect(pollChunks).toHaveLength(2);
+      expect(pollChunks[0]).toBe(`retry: ${SSE_RETRY_MS}\n\n`);
+      expect(pollChunks[1]).toContain("event: chat\n");
       expect(hub.activeWatcherCount()).toBe(1);
 
       messageText = "updated reply";
       await Bun.sleep(70);
-      expect(enqueueCount).toBe(2);
+      expect(pollChunks).toHaveLength(3);
       expect(closedOnPollError).toBe(true);
       expect(hub.activeWatcherCount()).toBe(0);
 
