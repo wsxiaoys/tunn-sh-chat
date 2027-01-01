@@ -26,7 +26,9 @@ import {
   advanceTouchGesture,
   blurFocusedComposerInput,
   createTouchGesture,
+  isEditableElement,
   isTouchDrag,
+  resolveElementFromTarget,
   shouldDismissKeyboardOnTimelineTap,
   type TouchGestureState,
 } from "./keyboard-dismiss.ts";
@@ -65,6 +67,14 @@ import {
   parseRouteFromLocation,
   type Theme,
 } from "./routing.ts";
+import {
+  applyTimelineResizeAnchor,
+  createTimelineScrollAnchorState,
+  handleTimelineScroll,
+  resetOuterDocumentScroll,
+  type TimelineScrollAnchorState,
+  type ViewportScrollTarget,
+} from "./scroll-anchor.ts";
 import { createPaneSseController } from "./sse-lifecycle.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
@@ -191,7 +201,7 @@ export function resolveActionErrorOnSnapshot(
   return hasConversationAdvanced(prev, paneId, nextSig) ? null : currentError;
 }
 
-export interface ViewportStyleTarget {
+export interface ViewportStyleTarget extends ViewportScrollTarget {
   style: {
     setProperty(property: string, value: string): void;
     removeProperty(property: string): string | void;
@@ -200,6 +210,9 @@ export interface ViewportStyleTarget {
 
 export interface ViewportMetricsWindow {
   innerHeight: number;
+  scrollX?: number;
+  scrollY?: number;
+  scrollTo?: (x: number, y: number) => void;
   visualViewport?: {
     height: number;
     offsetTop: number;
@@ -209,7 +222,9 @@ export interface ViewportMetricsWindow {
 export function syncViewportHeight(
   root: ViewportStyleTarget,
   win: ViewportMetricsWindow,
+  body?: ViewportScrollTarget | null,
 ): void {
+  resetOuterDocumentScroll(root, win, body);
   const vv = win.visualViewport;
   const rawHeight = vv && vv.height > 0 ? vv.height : win.innerHeight;
   const h = Math.round(Number.isFinite(rawHeight) ? rawHeight : 0);
@@ -325,26 +340,62 @@ export function App() {
   const timelineTouchRef = useRef<TouchGestureState | null>(null);
   const timelineMouseDownRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const suppressCompatClickRef = useRef<{ x: number; y: number; expiresAt: number } | null>(null);
-  const stickRef = useRef(true);
+  const scrollAnchorRef = useRef<TimelineScrollAnchorState>(
+    createTimelineScrollAnchorState(true),
+  );
   const lastSigRef = useRef<{ paneId: string | null; sig: string }>({
     paneId: null,
     sig: "",
   });
 
-  // Track visualViewport, window resize, and documentElement ResizeObserver for mobile/WebView ergonomics
+  const anchorTimelineResize = useCallback((el: HTMLDivElement) => {
+    const outcome = applyTimelineResizeAnchor(el, scrollAnchorRef.current);
+    if (outcome.resized) {
+      setShowJump(outcome.showJump);
+      if (outcome.nextStuck) {
+        setHasNewOutput(false);
+      }
+    } else if (outcome.snapToBottom) {
+      setShowJump(false);
+    }
+  }, []);
+
+  // Track visualViewport, window resize, outer scroll drift, and documentElement ResizeObserver for mobile/WebView ergonomics
   useEffect(() => {
     const root = document.documentElement;
     const vv = window.visualViewport;
-    const syncViewport = () => syncViewportHeight(root, window);
+    let focusRaf: number | null = null;
+    const syncViewport = () => syncViewportHeight(root, window, document.body);
+    const onWindowScroll = () => {
+      resetOuterDocumentScroll(root, window, document.body);
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isEditableElement(resolveElementFromTarget(e.target))) return;
+      syncViewport();
+      if (focusRaf !== null) {
+        window.cancelAnimationFrame(focusRaf);
+      }
+      focusRaf = window.requestAnimationFrame(() => {
+        focusRaf = null;
+        syncViewport();
+      });
+    };
     syncViewport();
     window.addEventListener("resize", syncViewport);
+    window.addEventListener("scroll", onWindowScroll, { passive: true });
+    document.addEventListener("focusin", onFocusIn);
     vv?.addEventListener("resize", syncViewport);
     vv?.addEventListener("scroll", syncViewport);
     const ro =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncViewport) : null;
     ro?.observe(root);
     return () => {
+      if (focusRaf !== null) {
+        window.cancelAnimationFrame(focusRaf);
+      }
       window.removeEventListener("resize", syncViewport);
+      window.removeEventListener("scroll", onWindowScroll);
+      document.removeEventListener("focusin", onFocusIn);
       vv?.removeEventListener("resize", syncViewport);
       vv?.removeEventListener("scroll", syncViewport);
       ro?.disconnect();
@@ -352,6 +403,27 @@ export function App() {
       root.style.removeProperty("--app-top");
     };
   }, []);
+
+  const showingSubagentPage = Boolean(activeHelper && route.paneId && !route.embed);
+
+  // Anchor .timeline scroll position whenever clientHeight changes (keyboard open/close,
+  // composer growth, PlanStrip/TasksStrip/QuestionBar mount/unmount, window resize).
+  useEffect(() => {
+    if (showingSubagentPage) return;
+    const el = timelineRef.current;
+    if (!el) return;
+    anchorTimelineResize(el);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      anchorTimelineResize(el);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      scrollAnchorRef.current.lastClientHeight = null;
+      scrollAnchorRef.current.lastScrollTop = null;
+    };
+  }, [showingSubagentPage, anchorTimelineResize]);
 
   // Apply theme to document synchronously before paint
   useLayoutEffect(() => {
@@ -405,7 +477,7 @@ export function App() {
 
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {
-    stickRef.current = true;
+    scrollAnchorRef.current.stuck = true;
     timelineTouchRef.current = null;
     timelineMouseDownRef.current = null;
     suppressCompatClickRef.current = null;
@@ -417,6 +489,11 @@ export function App() {
     const el = timelineRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
+      scrollAnchorRef.current.lastClientHeight = el.clientHeight > 0 ? el.clientHeight : null;
+      scrollAnchorRef.current.lastScrollTop = el.scrollTop;
+    } else {
+      scrollAnchorRef.current.lastClientHeight = null;
+      scrollAnchorRef.current.lastScrollTop = null;
     }
   }, [route.paneId, chatCache]);
 
@@ -616,7 +693,7 @@ export function App() {
 
       const nextSig = entriesSignature(merged.entries);
       const prev = lastSigRef.current;
-      if (hasConversationAdvanced(prev, currentPaneId, nextSig) && !stickRef.current) {
+      if (hasConversationAdvanced(prev, currentPaneId, nextSig) && !scrollAnchorRef.current.stuck) {
         setHasNewOutput(true);
       }
       setActionError((prevErr) =>
@@ -766,7 +843,7 @@ export function App() {
     loadEarlierAbortRef.current?.abort();
     const controller = new AbortController();
     loadEarlierAbortRef.current = controller;
-    stickRef.current = false;
+    scrollAnchorRef.current.stuck = false;
     setLoadingEarlier(true);
     setLoadEarlierError(null);
 
@@ -854,13 +931,26 @@ export function App() {
     [writing, chat],
   );
 
-  // Auto-stick scroll to bottom synchronously before paint when near bottom
+  // Auto-stick scroll to bottom synchronously before paint when near bottom,
+  // and anchor synchronously if dock strips changed timeline height in the same commit.
   useLayoutEffect(() => {
     if (activeHelper) return;
     const el = timelineRef.current;
     if (!el) return;
-    if (stickRef.current) {
+    const state = scrollAnchorRef.current;
+    if (
+      el.clientHeight > 0 &&
+      state.lastClientHeight !== null &&
+      el.clientHeight !== state.lastClientHeight
+    ) {
+      anchorTimelineResize(el);
+    }
+    if (state.stuck) {
       el.scrollTop = el.scrollHeight;
+      state.lastScrollTop = el.scrollTop;
+      if (el.clientHeight > 0) {
+        state.lastClientHeight = el.clientHeight;
+      }
     }
   }, [
     activeHelper,
@@ -870,16 +960,15 @@ export function App() {
     hasRefreshPill,
     streamingText,
     compacting,
+    anchorTimelineResize,
   ]);
 
   const handleScroll = () => {
     const el = timelineRef.current;
     if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distance < 80;
-    stickRef.current = near;
-    setShowJump(!near);
-    if (near) {
+    const res = handleTimelineScroll(el, scrollAnchorRef.current);
+    setShowJump(res.showJump);
+    if (res.clearNewOutput) {
       setHasNewOutput(false);
     }
   };
@@ -1037,7 +1126,7 @@ export function App() {
   const jumpToBottom = () => {
     const el = timelineRef.current;
     if (!el) return;
-    stickRef.current = true;
+    scrollAnchorRef.current.stuck = true;
     setShowJump(false);
     setHasNewOutput(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -1100,12 +1189,15 @@ export function App() {
     setDraftConflict(null);
     setPendingMessages((prev) => [...prev, pending]);
 
-    stickRef.current = true;
+    scrollAnchorRef.current.stuck = true;
     setShowJump(false);
     setHasNewOutput(false);
     requestAnimationFrame(() => {
       const el = timelineRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+        scrollAnchorRef.current.lastScrollTop = el.scrollTop;
+      }
     });
 
     void transmitPending(paneId, pending.id, text, { conversation });
