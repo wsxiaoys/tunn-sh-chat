@@ -154,7 +154,9 @@ export function QuestionBar({
         ? "Review answers"
         : question.plan
           ? "Plan approval"
-          : "Approval required");
+          : question.prose
+            ? "Question"
+            : "Approval required");
 
   const fallbackKeys = question.keys && question.keys.length > 0 ? question.keys : DEFAULT_FALLBACK_KEYS;
   const navKeys = fallbackKeys.filter((k) => !/^\d$/.test(k));
@@ -172,7 +174,7 @@ export function QuestionBar({
       <div
         className="question-card"
         role="region"
-        aria-label={question.unreadable ? "Terminal prompt" : "Pending approval"}
+        aria-label={question.unreadable ? "Terminal prompt" : question.prose ? "Question" : "Pending approval"}
       >
         <div className="question-head">
           <span className="dot dot-blocked" aria-hidden="true" />

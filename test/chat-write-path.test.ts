@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +28,7 @@ import { Work } from "../vendor/ovis/packages/agents/work.ts";
 import { KEYS } from "../vendor/ovis/packages/wire/v1.ts";
 import { resolveEmptyStateKind } from "../web/src/loading-placeholder.ts";
 import { formatPaneDisplay } from "../web/src/pane-display.ts";
-import { formatCountdown, screenKeyLabel } from "../web/src/QuestionBar.tsx";
+import { formatCountdown, QuestionBar, screenKeyLabel } from "../web/src/QuestionBar.tsx";
 import { extractCommandQuery, filterSlashCommands } from "../web/src/slash-commands.ts";
 
 const cleanupDirs: string[] = [];
@@ -1510,5 +1512,269 @@ describe("Frontend helpers for commands, display topic, and question controls", 
     expect(formatCountdown(0)).toBe("0:00");
     expect(screenKeyLabel("enter")).toBe("Enter");
     expect(screenKeyLabel("3")).toBe("3");
+  });
+});
+
+describe("#answerOption redraw-aware polling & safe 409 refusal", () => {
+  it("waits through stale redraw polls after Down before sending Enter on multi-step selection", async () => {
+    const tab = makeTab("t-agy", {
+      app: "agy",
+      status: { state: "blocked", msg: "Waiting for input" },
+      foreground: { pid: 5001, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+    });
+
+    const row1Screen = [
+      "Question",
+      "─".repeat(80),
+      "Question 1/1: Choose an option",
+      "> 1. Alpha",
+      "  2. Beta",
+      "  3. Write-in...",
+      "  ↑/↓ navigate · enter select · esc skip",
+    ].join("\n");
+    const row2Screen = row1Screen
+      .replace("> 1. Alpha", "  1. Alpha")
+      .replace("  2. Beta", "> 2. Beta");
+
+    const muxer = new ScriptedMuxer([tab], { "t-agy": row1Screen });
+    let downSent = false;
+    let pollsAfterDown = 0;
+    const origGetScreen = muxer.getScreen.bind(muxer);
+    muxer.getScreen = async (tabId: string) => {
+      if (downSent) {
+        pollsAfterDown += 1;
+        // First 2 reads after Down still show stale row 1 before TUI finishes redrawing row 2
+        if (pollsAfterDown >= 3) {
+          muxer.screens[tabId] = row2Screen;
+        }
+      }
+      return origGetScreen(tabId);
+    };
+    muxer.onSendInput = (_id, req) => {
+      if (req.keys?.includes("Down")) {
+        downSent = true;
+      }
+    };
+
+    let nowMs = 10_000;
+    const sleeps: number[] = [];
+    const realAgy = agentOf("agy")!;
+    const service = new ChatService(muxer, {
+      now: () => new Date(nowMs),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        nowMs += ms;
+      },
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: realAgy }),
+    });
+
+    const res = await service.sendAction("t-agy", { option_id: "2" });
+    expect(res).toEqual({ ok: true });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { keys: ["Down"] },
+      { keys: ["Enter"] },
+    ]);
+    // 1 sleep after Down + 2 sleeps for the 2 stale redraw polls
+    expect(sleeps).toEqual([30, 30, 30]);
+    expect(pollsAfterDown).toBe(3);
+  });
+
+  it("retries a non-text key only after DRAWN_MS (1000ms) if the screen never redrew", async () => {
+    const tab = makeTab("t-retry", { status: { state: "blocked" } });
+    const muxer = new ScriptedMuxer([tab], { "t-retry": "ROW_0" });
+
+    let downCount = 0;
+    muxer.onSendInput = (id, req, m) => {
+      if (req.keys?.includes("Down")) {
+        downCount += 1;
+        if (downCount === 2) {
+          m.screens[id] = "ROW_1";
+        }
+      }
+    };
+
+    const agent: Agent = {
+      id: "retry-agent",
+      name: "RetryAgent",
+      press: (screen) =>
+        screen === "ROW_1"
+          ? { at: "row1", key: "enter", last: true }
+          : { at: "row0", key: "down" },
+    };
+
+    let nowMs = 0;
+    const service = new ChatService(muxer, {
+      now: () => new Date(nowMs),
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
+      resolveAgent: () => ({ info: { id: "retry-agent", name: "RetryAgent" }, agent }),
+    });
+
+    const res = await service.sendAction("t-retry", { option_id: "2" });
+    expect(res).toEqual({ ok: true });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { keys: ["Down"] },
+      { keys: ["Down"] },
+      { keys: ["Enter"] },
+    ]);
+    expect(nowMs).toBeGreaterThanOrEqual(1_000);
+  });
+
+  it("never re-types text press while waiting for redraw even past DRAWN_MS", async () => {
+    const tab = makeTab("t-text", { status: { state: "blocked" } });
+    const muxer = new ScriptedMuxer([tab], { "t-text": "TEXT_PROMPT" });
+
+    let nowMs = 0;
+    let typed = false;
+    muxer.onSendInput = (_id, req) => {
+      if (req.text) typed = true;
+    };
+    const origGetScreen = muxer.getScreen.bind(muxer);
+    muxer.getScreen = async (tabId: string) => {
+      // Simulate slow redraw taking 1500ms (> 1000ms DRAWN_MS) before text appears on screen
+      if (typed && nowMs >= 1_500) {
+        muxer.screens[tabId] = "TEXT_VISIBLE";
+      }
+      return origGetScreen(tabId);
+    };
+
+    const agent: Agent = {
+      id: "text-agent",
+      name: "TextAgent",
+      press: (screen, choice) => {
+        if (screen === "TEXT_VISIBLE") {
+          return { at: "done", key: "enter", last: true };
+        }
+        return { at: "write", text: choice.text ?? "" };
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      now: () => new Date(nowMs),
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
+      resolveAgent: () => ({ info: { id: "text-agent", name: "TextAgent" }, agent }),
+    });
+
+    const res = await service.sendAction("t-text", { answer_text: "custom note" });
+    expect(res).toEqual({ ok: true });
+    // Text must be typed exactly ONCE even though redraw took > 1000ms
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { text: "custom note" },
+      { keys: ["Enter"] },
+    ]);
+  });
+
+  it("throws 409 (code: question) with zero sendInput calls when agent.press returns null on step 0, preserving fallback only for agents without agent.press", async () => {
+    const tabWithPress = makeTab("t-with-press", { status: { state: "idle" } });
+    const tabWithoutPress = makeTab("t-no-press", {
+      app: "",
+      foreground: { pid: 6002, name: "zsh", argv: ["-zsh"], cwd: "/tmp/repo" },
+    });
+    const muxer = new ScriptedMuxer([tabWithPress, tabWithoutPress], {
+      "t-with-press": "NORMAL PROMPT (no dialog open)",
+      "t-no-press": "PLAIN SHELL",
+    });
+
+    const agentWithPress: Agent = {
+      id: "press-agent",
+      name: "PressAgent",
+      press: () => null,
+    };
+    const agentWithoutPress: Agent = {
+      id: "plain-agent",
+      name: "PlainAgent",
+    };
+
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: (t) =>
+        t.id === "t-with-press"
+          ? { info: { id: "press-agent", name: "PressAgent" }, agent: agentWithPress }
+          : { info: { id: "plain-agent", name: "PlainAgent" }, agent: agentWithoutPress },
+    });
+
+    for (const action of [{ option_id: "2" }, { answer_text: "hello" }]) {
+      let err: unknown = null;
+      try {
+        await service.sendAction("t-with-press", action);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(ChatServiceError);
+      expect((err as ChatServiceError).status).toBe(409);
+      expect((err as ChatServiceError).code).toBe("question");
+    }
+    expect(muxer.inputs).toHaveLength(0);
+
+    // Agents without agent.press retain raw fallback
+    await service.sendAction("t-no-press", { option_id: "yes" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([{ text: "yes", submit: true }]);
+  });
+});
+
+describe("QuestionBar topic heading for prose questions vs approvals", () => {
+  const baseQuestion = {
+    text: "Choose an option",
+    about: null,
+    many: false,
+    write: false,
+    options: [
+      { id: "1", label: "Alpha", detail: null },
+      { id: "2", label: "Beta", detail: null },
+    ],
+  };
+
+  it("renders 'Question' when prose is true and topic is unset, and 'Approval required' for standard approvals", () => {
+    const proseHtml = renderToStaticMarkup(
+      React.createElement(QuestionBar, {
+        question: { ...baseQuestion, prose: true },
+        busy: false,
+        onSelect: () => {},
+      }),
+    );
+    expect(proseHtml).toContain('<span class="question-topic">Question</span>');
+    expect(proseHtml).toContain('aria-label="Question"');
+    expect(proseHtml).not.toContain("Approval required");
+
+    const approvalHtml = renderToStaticMarkup(
+      React.createElement(QuestionBar, {
+        question: { ...baseQuestion, command: "rm -rf dist" },
+        busy: false,
+        onSelect: () => {},
+      }),
+    );
+    expect(approvalHtml).toContain('<span class="question-topic">Approval required</span>');
+    expect(approvalHtml).toContain('aria-label="Pending approval"');
+  });
+
+  it("preserves topicLabel precedence: topic > unreadable > sends > plan > prose > Approval required", () => {
+    const cases: Array<[Partial<typeof baseQuestion & {
+      topic?: string;
+      unreadable?: boolean;
+      sends?: boolean;
+      plan?: boolean;
+      prose?: boolean;
+    }>, string]> = [
+      [{ topic: "Deployment", prose: true, plan: true, sends: true, unreadable: true }, "Deployment"],
+      [{ unreadable: true, sends: true, plan: true, prose: true }, "Terminal prompt"],
+      [{ sends: true, plan: true, prose: true }, "Review answers"],
+      [{ plan: true, prose: true }, "Plan approval"],
+      [{ prose: true }, "Question"],
+      [{}, "Approval required"],
+    ];
+
+    for (const [overrides, expected] of cases) {
+      const html = renderToStaticMarkup(
+        React.createElement(QuestionBar, {
+          question: { ...baseQuestion, ...overrides },
+          busy: false,
+          onSelect: () => {},
+        }),
+      );
+      expect(html).toContain(`<span class="question-topic">${expected}</span>`);
+    }
   });
 });

@@ -53,6 +53,10 @@ const MAX_TOOL_OUTPUT_CHARS = 6_000;
 const MAX_TOOL_DIFF_CHARS = 6_000;
 const MAX_TOOL_ARGS_CHARS = 2_000;
 const MAX_PRESS_STEPS = 16;
+const ANSWER_LOOK_MS = 30;
+const ANSWER_DRAWN_MS = 1_000;
+const ANSWER_TIMEOUT_MS = 10_000;
+const MAX_ANSWER_POLLS = Math.ceil(ANSWER_TIMEOUT_MS / ANSWER_LOOK_MS) + 2;
 const MAX_TASKS = 20;
 const MAX_HELPER_META_CACHE = 100;
 const COMMANDS_CACHE_TTL_MS = 30_000;
@@ -4304,19 +4308,34 @@ export class ChatService {
     const isMany = Boolean(initialAsked?.many) || optionIds.length > 1;
     const overGiven = initialAsked?.given;
 
-    if (agent?.press && screen) {
+    if (agent?.press) {
+      if (!screen) {
+        throw new ChatServiceError(
+          409,
+          "This dialog is no longer open or cannot be read from the terminal.",
+          { code: "question" },
+        );
+      }
+      const startedAt = this.#now().getTime();
       let currentScreen = screen;
       let didPress = false;
       let lastPressKey = "";
-      for (let step = 0; step < MAX_PRESS_STEPS; step++) {
-        let press = null;
-        const makeChoice = (opts: string[], txt: string | null): Choice => ({
-          options: opts,
-          text: txt,
-          ...(isMany ? { many: true } : {}),
-          ...(overGiven ? { over: overGiven } : {}),
-        });
+      let lastSentAt = 0;
+      let polls = 0;
 
+      const makeChoice = (opts: string[], txt: string | null): Choice => ({
+        options: opts,
+        text: txt,
+        ...(isMany ? { many: true } : {}),
+        ...(overGiven ? { over: overGiven } : {}),
+      });
+
+      while (
+        this.#now().getTime() - startedAt < ANSWER_TIMEOUT_MS &&
+        polls < MAX_ANSWER_POLLS
+      ) {
+        polls += 1;
+        let press = null;
         const parsedCurrentScreen = normalizeScreenForAgent(agent, currentScreen);
         if (isMany) {
           press = agent.press(parsedCurrentScreen, makeChoice([...optionIds], answerText));
@@ -4335,7 +4354,21 @@ export class ChatService {
 
         const pressKey =
           "text" in press ? `t:${press.at}:${press.text}` : `k:${press.at}:${press.key}`;
-        if (step > 0 && pressKey === lastPressKey) break;
+        const elapsed = this.#now().getTime() - lastSentAt;
+        if (
+          didPress &&
+          pressKey === lastPressKey &&
+          ("text" in press || elapsed < ANSWER_DRAWN_MS)
+        ) {
+          await this.#sleep(ANSWER_LOOK_MS);
+          try {
+            currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+          } catch {
+            return { ok: true };
+          }
+          continue;
+        }
+
         lastPressKey = pressKey;
         didPress = true;
 
@@ -4374,16 +4407,26 @@ export class ChatService {
             return { ok: true };
           }
         }
+        lastSentAt = this.#now().getTime();
+        await this.#sleep(ANSWER_LOOK_MS);
         try {
           currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
         } catch {
           return { ok: true };
         }
       }
-      if (didPress) return { ok: true };
+
+      if (!didPress) {
+        throw new ChatServiceError(
+          409,
+          "This dialog does not accept the requested answer or is no longer open.",
+          { code: "question" },
+        );
+      }
+      return { ok: true };
     }
 
-    // Fallback when agent.press is unavailable or returned null immediately
+    // Fallback when agent.press is unavailable
     if (answerText) {
       try {
         await this.#muxer.sendInput(tabId, { text: answerText, submit: true });
