@@ -12,9 +12,9 @@ import {
   ChevronDownIcon,
   CornerDownRightIcon,
   PaperclipIcon,
+  PlusIcon,
   SpinnerIcon,
   StopIcon,
-  UploadIcon,
   XIcon,
 } from "./Icons.tsx";
 import { formatEffortLabel } from "./model-picker.ts";
@@ -736,7 +736,7 @@ export function Composer({
                 title="Attach image or file"
                 onClick={() => fileInputRef.current?.click()}
               >
-                <UploadIcon size={16} />
+                <PlusIcon size={16} />
               </button>
 
               {isWorking && hasPayload && (

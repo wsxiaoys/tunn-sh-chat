@@ -81,6 +81,14 @@ export function MinusIcon(props: IconProps) {
   );
 }
 
+export function PlusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3.25v9.5M3.25 8h9.5" />
+    </Svg>
+  );
+}
+
 export function SpinnerIcon({ size = 13, className, ...rest }: IconProps) {
   const cls = ["ico-spin", className ?? ""].filter(Boolean).join(" ");
   return (
@@ -293,28 +301,6 @@ export function PaperclipIcon(props: IconProps) {
     <Svg {...props}>
       <path d="M12.25 7.25 6.9 12.6a2.65 2.65 0 0 1-3.75-3.75l6.2-6.2a1.75 1.75 0 0 1 2.48 2.48l-5.85 5.85a.85.85 0 0 1-1.2-1.2l5.15-5.15" />
     </Svg>
-  );
-}
-
-export function UploadIcon({ size = 16, className, ...rest }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.9}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className ? `ico ${className}` : "ico"}
-      {...rest}
-    >
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-      <polyline points="17 8 12 3 7 8" />
-      <line x1="12" y1="3" x2="12" y2="15" />
-    </svg>
   );
 }
 
