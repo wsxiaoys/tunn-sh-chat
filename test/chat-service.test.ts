@@ -679,3 +679,197 @@ describe("ChatService background tasks, subagent helper transcripts, and rich no
     expect((unsupportedErr as ChatServiceError).status).toBe(404);
   });
 });
+
+describe("ChatService.listCommands and free-text question replies", () => {
+  it("lists slash commands with 30s TTL caching, filters non-slash signs, and handles plain shells & 404", async () => {
+    const root = makeTempDir("tunn-chat-cmds-");
+    const claudeHome = join(root, "claude-home");
+    const codexHome = join(root, "codex-home");
+    const projectDir = join(root, "demo-app");
+    mkdirSync(join(projectDir, ".claude", "commands"), { recursive: true });
+    mkdirSync(join(codexHome, "skills", "my-skill"), { recursive: true });
+    setTempEnv("CLAUDE_CONFIG_DIR", claudeHome);
+    setTempEnv("CODEX_HOME", codexHome);
+
+    writeFileSync(
+      join(projectDir, ".claude", "commands", "deploy-check.md"),
+      "---\ndescription: Verify release checklist before deploy\n---\nRun checks\n",
+    );
+    writeFileSync(
+      join(codexHome, "skills", "my-skill", "SKILL.md"),
+      "---\nname: my-skill\ndescription: Dollar-sign Codex skill\n---\nBody\n",
+    );
+
+    const muxer = new MemoryMuxer(
+      [
+        {
+          id: "t-claude",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: projectDir,
+          cwd_label: "demo-app",
+          active: true,
+          foreground: { pid: 1001, name: "claude", argv: ["claude"], cwd: projectDir },
+        },
+        {
+          id: "t-codex",
+          title: "codex",
+          app: "codex",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: projectDir,
+          cwd_label: "demo-app",
+          active: false,
+          foreground: { pid: 1002, name: "codex", argv: ["codex"], cwd: projectDir },
+        },
+        {
+          id: "t-shell",
+          title: "zsh",
+          app: "",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: projectDir,
+          cwd_label: "demo-app",
+          active: false,
+          foreground: { pid: 1003, name: "zsh", argv: ["-zsh"], cwd: projectDir },
+        },
+      ],
+      {},
+    );
+
+    const service = new ChatService(muxer);
+
+    // Claude commands include built-ins and project custom commands
+    const claudeCmds = await service.listCommands("t-claude");
+    expect(claudeCmds.commands.some((c) => c.name === "compact")).toBe(true);
+    expect(claudeCmds.commands.some((c) => c.name === "plan")).toBe(true);
+    expect(
+      claudeCmds.commands.find((c) => c.name === "deploy-check")?.about,
+    ).toBe("Verify release checklist before deploy");
+
+    // Verify 30s TTL cache serves cached result even after disk changes
+    writeFileSync(
+      join(projectDir, ".claude", "commands", "after-cache.md"),
+      "---\ndescription: Added after cache\n---\n",
+    );
+    const cachedAgain = await service.listCommands("t-claude");
+    expect(cachedAgain.commands.some((c) => c.name === "after-cache")).toBe(false);
+
+    // Codex commands include slash built-ins and exclude `$` skills
+    const codexCmds = await service.listCommands("t-codex");
+    expect(codexCmds.commands.some((c) => c.name === "compact")).toBe(true);
+    expect(codexCmds.commands.some((c) => c.name === "my-skill")).toBe(false);
+
+    // Plain shell returns empty list
+    expect(await service.listCommands("t-shell")).toEqual({ commands: [] });
+
+    // Unknown pane throws 404
+    let missingErr: unknown;
+    try {
+      await service.listCommands("no-such-pane");
+    } catch (err) {
+      missingErr = err;
+    }
+    expect(missingErr).toBeInstanceOf(ChatServiceError);
+    expect((missingErr as ChatServiceError).status).toBe(404);
+  });
+
+  it("submits free-text answer_text via agent.press (options: []) and falls back to sendInput submit when press is unavailable", async () => {
+    const askScreenStep0 = [
+      "────────────────────────────────────────────────────────────────────────────────",
+      " Ask · Strategy",
+      "",
+      " Which storage strategy should we use?",
+      " ❯ 1. Dual-write with backfill",
+      "   2. In-place cutover",
+      "   3. Type something else",
+      "",
+      " Enter to select · Esc to cancel",
+    ].join("\n");
+
+    const askScreenStep1 = askScreenStep0
+      .replace(" ❯ 1. Dual-write with backfill", "   1. Dual-write with backfill")
+      .replace("   2. In-place cutover", " ❯ 2. In-place cutover");
+
+    const askScreenStep2 = askScreenStep0
+      .replace(" ❯ 1. Dual-write with backfill", "   1. Dual-write with backfill")
+      .replace("   3. Type something else", " ❯ 3. Type something else");
+
+    const askScreenStep3 = askScreenStep2.replace(
+      " ❯ 3. Type something else",
+      " ❯ 3. Use Redis TTL store",
+    );
+
+    const steps = [askScreenStep0, askScreenStep1, askScreenStep2, askScreenStep3];
+    let stepIdx = 0;
+
+    const muxer = new MemoryMuxer(
+      [
+        {
+          id: "t-ask",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: "/tmp",
+          cwd_label: "tmp",
+          active: true,
+          foreground: { pid: 1010, name: "claude", argv: ["claude"], cwd: "/tmp" },
+        },
+        {
+          id: "t-plain",
+          title: "zsh",
+          app: "",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: "/tmp",
+          cwd_label: "tmp",
+          active: false,
+          foreground: { pid: 1011, name: "zsh", argv: ["-zsh"], cwd: "/tmp" },
+        },
+      ],
+      { "t-ask": askScreenStep0 },
+    );
+
+    muxer.sendInput = async (tabId, req) => {
+      muxer.inputs.push({ id: tabId, req });
+      if (tabId === "t-ask" && stepIdx < steps.length - 1) {
+        stepIdx++;
+        muxer.screens["t-ask"] = steps[stepIdx]!;
+      }
+      return { ok: true };
+    };
+
+    const service = new ChatService(muxer);
+
+    // Free-text answer navigates down twice to row 3 ("Type something."), pastes text, then presses Enter
+    await service.sendAction("t-ask", { answer_text: "Use Redis TTL store" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { keys: ["Down"] },
+      { keys: ["Down"] },
+      { text: "Use Redis TTL store" },
+      { keys: ["Enter"] },
+    ]);
+
+    // Passing option_id alongside answer_text also works via Ovis press(options: [], text)
+    stepIdx = 0;
+    muxer.screens["t-ask"] = askScreenStep0;
+    muxer.inputs = [];
+    await service.sendAction("t-ask", { option_id: "3", answer_text: "Use Redis TTL store" });
+    expect(muxer.inputs.map((i) => i.req)).toEqual([
+      { keys: ["Down"] },
+      { keys: ["Down"] },
+      { text: "Use Redis TTL store" },
+      { keys: ["Enter"] },
+    ]);
+
+    // Fallback when agent.press is unavailable sends { text, submit: true }
+    muxer.inputs = [];
+    await service.sendAction("t-plain", { answer_text: "Custom plain reply" });
+    expect(muxer.inputs).toEqual([
+      { id: "t-plain", req: { text: "Custom plain reply", submit: true } },
+    ]);
+  });
+});

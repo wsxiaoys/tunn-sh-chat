@@ -10,6 +10,7 @@ export interface PendingMessage {
   baselineUserCount: number;
   state: PendingMessageState;
   error?: string;
+  ignoredEntryIds?: readonly string[];
 }
 
 const DEFAULT_FALLBACK_MS = 30_000;
@@ -81,6 +82,7 @@ export function markPendingRetrying(
           sentAt: now,
           baselineUserCount,
           error: undefined,
+          ignoredEntryIds: undefined,
         }
       : msg,
   );
@@ -114,6 +116,7 @@ export function reconcilePendingMessages(
     (entry): entry is Extract<ChatEntry, { type: "user" }> => entry.type === "user",
   );
   const consumed = new Set<number>();
+  const consumedIds: string[] = [];
   const tailStart = Math.max(0, userEntries.length - TAIL_MATCH_WINDOW);
 
   const next: PendingMessage[] = [];
@@ -123,12 +126,16 @@ export function reconcilePendingMessages(
       continue;
     }
 
+    const ignored = msg.ignoredEntryIds ? new Set(msg.ignoredEntryIds) : null;
+    const isTaken = (idx: number): boolean =>
+      consumed.has(idx) || (ignored !== null && ignored.has(userEntries[idx]!.id));
+
     const want = normalizeText(msg.text);
     let matchedIndex = -1;
 
     // 1. Exact text match in user entries arriving after pre-send baseline
     for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
-      if (consumed.has(i)) continue;
+      if (isTaken(i)) continue;
       if (normalizeText(userEntries[i]!.text) === want) {
         matchedIndex = i;
         break;
@@ -138,7 +145,7 @@ export function reconcilePendingMessages(
     // 2. Exact text match near tail of user entries (guards against baseline drift)
     if (matchedIndex === -1) {
       for (let i = tailStart; i < userEntries.length; i++) {
-        if (consumed.has(i)) continue;
+        if (isTaken(i)) continue;
         const entry = userEntries[i]!;
         const timeOk = entry.at === null || entry.at >= msg.sentAt - CLOCK_SKEW_GRACE_MS;
         if (timeOk && normalizeText(entry.text) === want) {
@@ -152,7 +159,7 @@ export function reconcilePendingMessages(
     //    (covers agents that reformat or annotate user prompt text in transcripts)
     if (matchedIndex === -1 && msg.state === "queued") {
       for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
-        if (consumed.has(i)) continue;
+        if (isTaken(i)) continue;
         matchedIndex = i;
         break;
       }
@@ -160,6 +167,7 @@ export function reconcilePendingMessages(
 
     if (matchedIndex !== -1) {
       consumed.add(matchedIndex);
+      consumedIds.push(userEntries[matchedIndex]!.id);
       continue;
     }
 
@@ -171,5 +179,23 @@ export function reconcilePendingMessages(
     next.push(msg);
   }
 
-  return next;
+  if (consumed.size === 0) return next;
+
+  // Advance baseline and remember consumed entry IDs on remaining in-flight messages
+  // for this pane so subsequent SSE ticks cannot re-match already-reconciled entries.
+  return next.map((msg) => {
+    if (msg.paneId !== paneId || msg.state === "failed") return msg;
+    let nextBaseline = msg.baselineUserCount;
+    while (consumed.has(nextBaseline)) {
+      nextBaseline++;
+    }
+    const mergedIds = msg.ignoredEntryIds
+      ? Array.from(new Set([...msg.ignoredEntryIds, ...consumedIds]))
+      : [...consumedIds];
+    return {
+      ...msg,
+      baselineUserCount: nextBaseline,
+      ignoredEntryIds: mergedIds,
+    };
+  });
 }

@@ -170,3 +170,12 @@ export interface ActionRequest {
   option_id?: string;
   answer_text?: string;
 }
+
+export interface SlashCommand {
+  name: string;
+  about: string;
+}
+
+export interface CommandsResponse {
+  commands: SlashCommand[];
+}

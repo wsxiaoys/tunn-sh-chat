@@ -116,7 +116,7 @@ html, body, #root {
   -moz-osx-font-smoothing: grayscale;
 }
 
-button, textarea {
+button, input, textarea {
   font: inherit;
   color: inherit;
 }
@@ -155,6 +155,7 @@ button, textarea {
 .sidebar-list,
 .tasks-list,
 .plan-list,
+.slash-menu,
 .code-block pre,
 .tool-output,
 .diff-view {
@@ -166,6 +167,7 @@ button, textarea {
 .sidebar-list:hover,
 .tasks-list:hover,
 .plan-list:hover,
+.slash-menu:hover,
 .code-block pre:hover,
 .tool-output:hover,
 .diff-view:hover {
@@ -176,6 +178,7 @@ button, textarea {
 .sidebar-list::-webkit-scrollbar,
 .tasks-list::-webkit-scrollbar,
 .plan-list::-webkit-scrollbar,
+.slash-menu::-webkit-scrollbar,
 .code-block pre::-webkit-scrollbar,
 .tool-output::-webkit-scrollbar,
 .diff-view::-webkit-scrollbar {
@@ -187,6 +190,7 @@ button, textarea {
 .sidebar-list::-webkit-scrollbar-track,
 .tasks-list::-webkit-scrollbar-track,
 .plan-list::-webkit-scrollbar-track,
+.slash-menu::-webkit-scrollbar-track,
 .code-block pre::-webkit-scrollbar-track,
 .tool-output::-webkit-scrollbar-track,
 .diff-view::-webkit-scrollbar-track {
@@ -197,6 +201,7 @@ button, textarea {
 .sidebar-list::-webkit-scrollbar-thumb,
 .tasks-list::-webkit-scrollbar-thumb,
 .plan-list::-webkit-scrollbar-thumb,
+.slash-menu::-webkit-scrollbar-thumb,
 .code-block pre::-webkit-scrollbar-thumb,
 .tool-output::-webkit-scrollbar-thumb,
 .diff-view::-webkit-scrollbar-thumb {
@@ -208,6 +213,7 @@ button, textarea {
 .sidebar-list:hover::-webkit-scrollbar-thumb,
 .tasks-list:hover::-webkit-scrollbar-thumb,
 .plan-list:hover::-webkit-scrollbar-thumb,
+.slash-menu:hover::-webkit-scrollbar-thumb,
 .code-block pre:hover::-webkit-scrollbar-thumb,
 .tool-output:hover::-webkit-scrollbar-thumb,
 .diff-view:hover::-webkit-scrollbar-thumb {
@@ -515,6 +521,32 @@ button, textarea {
   position: relative;
   display: flex;
   flex-direction: column;
+}
+
+.sse-pill {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--hair-strong);
+  background: var(--raised);
+  color: var(--dim);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.sse-pill-spinner {
+  color: var(--working);
 }
 
 .timeline {
@@ -1996,6 +2028,63 @@ button, textarea {
   cursor: not-allowed;
 }
 
+.question-write-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.question-write-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--input);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  outline: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.question-write-input::placeholder {
+  color: var(--faint);
+}
+
+.question-write-input:focus {
+  border-color: var(--hair-strong);
+}
+
+.question-write-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.question-write-send {
+  flex-shrink: 0;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity 110ms ease;
+}
+
+.question-write-send:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.question-write-send:disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
 /* Integrated Ovis-style Composer Card */
 .composer-dock {
   padding: 2px 24px max(14px, env(safe-area-inset-bottom));
@@ -2007,9 +2096,74 @@ button, textarea {
   padding: 2px 10px max(10px, env(safe-area-inset-bottom));
 }
 
-.composer-card {
+.composer-shell {
   max-width: 780px;
   margin: 0 auto;
+  position: relative;
+}
+
+.slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 25;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.slash-item {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 90ms ease;
+}
+
+.slash-item:hover {
+  background: var(--row-hover);
+}
+
+.slash-item.active {
+  background: var(--raised);
+}
+
+.slash-name {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--strong);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.slash-about {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.38;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-card {
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -2226,7 +2380,8 @@ button, textarea {
     font-size: 15px;
   }
 
-  .composer-card textarea {
+  .composer-card textarea,
+  .question-write-input {
     font-size: 15px;
   }
 }
@@ -2246,6 +2401,9 @@ button, textarea {
   .tasks-strip-toggle,
   .task-item,
   .opt-btn,
+  .question-write-input,
+  .question-write-send,
+  .slash-item,
   .pane-item,
   .show-earlier-btn {
     min-height: 40px;
