@@ -1,4 +1,5 @@
 export const COMPOSER_DOCK_SELECTOR = ".composer-dock";
+export const QUESTION_DOCK_SELECTOR = ".question-dock";
 
 export const INTERACTIVE_TARGET_SELECTOR =
   'a, button, summary, input, textarea, select, label, [role="button"], [role="link"], [contenteditable="true"]';
@@ -96,7 +97,10 @@ export function isFocusedComposerInput(
   const el = resolveElementFromTarget(activeElement);
   if (!el) return false;
   if (!isEditableElement(el)) return false;
-  return el.closest(COMPOSER_DOCK_SELECTOR) !== null;
+  return (
+    el.closest(COMPOSER_DOCK_SELECTOR) !== null ||
+    el.closest(QUESTION_DOCK_SELECTOR) !== null
+  );
 }
 
 export function isInteractiveTimelineTarget(

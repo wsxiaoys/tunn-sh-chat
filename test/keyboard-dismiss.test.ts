@@ -3,6 +3,7 @@ import {
   advanceTouchGesture,
   blurFocusedComposerInput,
   COMPOSER_DOCK_SELECTOR,
+  QUESTION_DOCK_SELECTOR,
   createTouchGesture,
   INTERACTIVE_TARGET_SELECTOR,
   isEditableElement,
@@ -118,7 +119,23 @@ function createComposerFixture() {
   const questionInput = new MockElement({
     tagName: "input",
     type: "text",
+    classes: ["question-write-input"],
     parent: questionDock,
+  });
+  const disabledQuestionInput = new MockElement({
+    tagName: "input",
+    type: "text",
+    classes: ["question-write-input"],
+    disabled: true,
+    parent: questionDock,
+  });
+  const questionBtn = new MockElement({ tagName: "button", parent: questionDock });
+
+  const sidebar = new MockElement({ tagName: "aside", classes: ["sidebar"] });
+  const externalInput = new MockElement({
+    tagName: "input",
+    type: "text",
+    parent: sidebar,
   });
 
   const timeline = new MockElement({ tagName: "div", classes: ["timeline"] });
@@ -134,7 +151,11 @@ function createComposerFixture() {
     editableDiv,
     sendBtn,
     tabsLink,
+    questionDock,
     questionInput,
+    disabledQuestionInput,
+    questionBtn,
+    externalInput,
     timeline,
     msgParagraph,
     msgSpan,
@@ -142,22 +163,26 @@ function createComposerFixture() {
 }
 
 describe("isFocusedComposerInput and isEditableElement", () => {
-  it("identifies editable inputs inside .composer-dock", () => {
+  it("identifies editable inputs inside .composer-dock and .question-dock", () => {
     const f = createComposerFixture();
     expect(COMPOSER_DOCK_SELECTOR).toBe(".composer-dock");
+    expect(QUESTION_DOCK_SELECTOR).toBe(".question-dock");
     expect(isFocusedComposerInput(f.textarea)).toBe(true);
     expect(isFocusedComposerInput(f.textInput)).toBe(true);
     expect(isFocusedComposerInput(f.editableDiv)).toBe(true);
+    expect(isFocusedComposerInput(f.questionInput)).toBe(true);
   });
 
-  it("rejects non-editable elements, file inputs, disabled inputs, and inputs outside .composer-dock", () => {
+  it("rejects non-editable elements, file inputs, disabled inputs, and inputs outside composer/question docks", () => {
     const f = createComposerFixture();
     expect(isFocusedComposerInput(f.fileInput)).toBe(false);
     expect(isEditableElement(f.fileInput)).toBe(false);
     expect(isFocusedComposerInput(f.disabledTextarea)).toBe(false);
+    expect(isFocusedComposerInput(f.disabledQuestionInput)).toBe(false);
     expect(isFocusedComposerInput(f.sendBtn)).toBe(false);
+    expect(isFocusedComposerInput(f.questionBtn)).toBe(false);
     expect(isFocusedComposerInput(f.tabsLink)).toBe(false);
-    expect(isFocusedComposerInput(f.questionInput)).toBe(false);
+    expect(isFocusedComposerInput(f.externalInput)).toBe(false);
     expect(isFocusedComposerInput(f.timeline)).toBe(false);
     expect(isFocusedComposerInput(null)).toBe(false);
     expect(isFocusedComposerInput(undefined)).toBe(false);
@@ -195,14 +220,24 @@ describe("shouldDismissKeyboardOnTimelineTap", () => {
         boundary: f.timeline,
       }),
     ).toBe(true);
+
+    // .question-write-input inside .question-dock also dismisses on timeline tap
+    expect(
+      shouldDismissKeyboardOnTimelineTap({
+        activeElement: f.questionInput,
+        target: f.msgParagraph,
+        selectionText: "",
+        boundary: f.timeline,
+      }),
+    ).toBe(true);
   });
 
-  it("returns false for non-composer focus, active text selection, drag gestures, or null target", () => {
+  it("returns false for non-dock focus, active text selection, drag gestures, or null target", () => {
     const f = createComposerFixture();
 
     expect(
       shouldDismissKeyboardOnTimelineTap({
-        activeElement: f.questionInput,
+        activeElement: f.externalInput,
         target: f.msgParagraph,
         selectionText: "",
       }),
@@ -404,16 +439,22 @@ describe("touch gesture progression and blurFocusedComposerInput", () => {
     expect(step.shouldBlurForScroll).toBe(false);
   });
 
-  it("blurFocusedComposerInput blurs only focused composer editable inputs", () => {
+  it("blurFocusedComposerInput blurs focused composer and .question-dock editable inputs", () => {
     const f = createComposerFixture();
     expect(blurFocusedComposerInput(f.textarea)).toBe(true);
     expect(f.textarea.blurCalls).toBe(1);
 
-    expect(blurFocusedComposerInput(f.questionInput)).toBe(false);
-    expect(f.questionInput.blurCalls).toBe(0);
+    expect(blurFocusedComposerInput(f.questionInput)).toBe(true);
+    expect(f.questionInput.blurCalls).toBe(1);
+
+    expect(blurFocusedComposerInput(f.externalInput)).toBe(false);
+    expect(f.externalInput.blurCalls).toBe(0);
 
     expect(blurFocusedComposerInput(f.sendBtn)).toBe(false);
     expect(f.sendBtn.blurCalls).toBe(0);
+
+    expect(blurFocusedComposerInput(f.questionBtn)).toBe(false);
+    expect(f.questionBtn.blurCalls).toBe(0);
 
     expect(blurFocusedComposerInput(null)).toBe(false);
   });
