@@ -8,8 +8,10 @@
       (function () {
         var hash = window.location.hash || "";
         var hq = hash.indexOf("?");
-        var hashTheme = hq >= 0 ? new URLSearchParams(hash.slice(hq + 1)).get("theme") : null;
-        var searchTheme = new URLSearchParams(window.location.search).get("theme");
+        var hashParams = hq >= 0 ? new URLSearchParams(hash.slice(hq + 1)) : null;
+        var searchParams = new URLSearchParams(window.location.search);
+        var hashTheme = hashParams ? hashParams.get("theme") : null;
+        var searchTheme = searchParams.get("theme");
         var explicit = hashTheme === "dark" || hashTheme === "light"
           ? hashTheme
           : (searchTheme === "dark" || searchTheme === "light" ? searchTheme : null);
@@ -21,6 +23,55 @@
               ? saved
               : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
         document.documentElement.dataset.theme = theme;
+
+        var hexRe = /^[0-9a-fA-F]{6}$/;
+        var pickHex = function (k) {
+          var hv = hashParams ? hashParams.get(k) : null;
+          if (hv && hexRe.test(hv)) return "#" + hv.toLowerCase();
+          var sv = searchParams.get(k);
+          if (sv && hexRe.test(sv)) return "#" + sv.toLowerCase();
+          return null;
+        };
+        var bg = pickHex("bg");
+        var panel = pickHex("panel");
+        var raised = pickHex("raised");
+        var line = pickHex("line");
+        var fg = pickHex("fg");
+        var dim = pickHex("dim");
+        var s = document.documentElement.style;
+        if (bg) {
+          s.setProperty("--bg", bg);
+          s.setProperty("--chrome", bg);
+          s.setProperty("--on-primary", bg);
+        }
+        if (panel) {
+          s.setProperty("--panel", panel);
+          s.setProperty("--input", panel);
+          s.setProperty("--code", panel);
+        }
+        if (raised) {
+          s.setProperty("--raised", raised);
+          s.setProperty("--bubble", raised);
+          s.setProperty("--code-word", raised);
+        }
+        if (line) {
+          s.setProperty("--line", line);
+          s.setProperty("--line-strong", fg ? "color-mix(in srgb, " + line + " 75%, " + fg + ")" : line);
+        }
+        if (fg) {
+          s.setProperty("--strong", fg);
+          s.setProperty("--text", bg ? "color-mix(in srgb, " + fg + " 92%, " + bg + ")" : fg);
+          s.setProperty("--primary", fg);
+          s.setProperty("--row-hover", "color-mix(in srgb, " + fg + " 5%, transparent)");
+          s.setProperty("--hover", "color-mix(in srgb, " + fg + " 9%, transparent)");
+          s.setProperty("--hair", "color-mix(in srgb, " + fg + " 10%, transparent)");
+          s.setProperty("--hair-strong", "color-mix(in srgb, " + fg + " 16%, transparent)");
+          s.setProperty("--bubble-line", "color-mix(in srgb, " + fg + " 8%, transparent)");
+        }
+        if (dim) {
+          s.setProperty("--dim", dim);
+          s.setProperty("--faint", bg ? "color-mix(in srgb, " + dim + " 78%, " + bg + ")" : dim);
+        }
       })();
     </script>
     <link rel="stylesheet" href="/app.css" />

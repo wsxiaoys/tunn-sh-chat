@@ -18,6 +18,29 @@ describe("parseRouteFromLocation", () => {
       paneId: "t177",
       embed: true,
       themeParam: "dark",
+      palette: {},
+    });
+  });
+
+  it("parses optional 6-hex palette params from hash and falls back to search", () => {
+    expect(
+      parseRouteFromLocation({
+        pathname: "/",
+        search: "?embed=1&bg=111111&dim=999999",
+        hash: "#/pane/t177?theme=dark&bg=1E1E2E&panel=181825&raised=313244&line=45475a&fg=CDD6F4",
+      }),
+    ).toEqual({
+      paneId: "t177",
+      embed: true,
+      themeParam: "dark",
+      palette: {
+        bg: "#1e1e2e",
+        panel: "#181825",
+        raised: "#313244",
+        line: "#45475a",
+        fg: "#cdd6f4",
+        dim: "#999999",
+      },
     });
   });
 
@@ -32,6 +55,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "my pane/1",
       embed: true,
       themeParam: "light",
+      palette: {},
     });
   });
 
@@ -46,6 +70,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: true,
       themeParam: "light",
+      palette: {},
     });
 
     expect(
@@ -58,6 +83,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t2",
       embed: true,
       themeParam: "dark",
+      palette: {},
     });
 
     expect(
@@ -70,6 +96,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t3",
       embed: false,
       themeParam: "dark",
+      palette: {},
     });
   });
 
@@ -84,6 +111,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: true,
       themeParam: "dark",
+      palette: {},
     });
 
     expect(
@@ -96,6 +124,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t1",
       embed: false,
       themeParam: null,
+      palette: {},
     });
   });
 
@@ -110,6 +139,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t9g",
       embed: true,
       themeParam: "dark",
+      palette: {},
     });
 
     expect(
@@ -122,6 +152,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "t9g",
       embed: false,
       themeParam: null,
+      palette: {},
     });
 
     expect(
@@ -134,6 +165,7 @@ describe("parseRouteFromLocation", () => {
       paneId: null,
       embed: false,
       themeParam: null,
+      palette: {},
     });
 
     expect(
@@ -146,6 +178,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "my pane/2",
       embed: true,
       themeParam: "light",
+      palette: {},
     });
   });
 
@@ -160,6 +193,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "%E0%A4%A",
       embed: true,
       themeParam: "dark",
+      palette: {},
     });
 
     expect(
@@ -172,6 +206,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "%ZZ",
       embed: false,
       themeParam: null,
+      palette: {},
     });
 
     expect(
@@ -184,6 +219,7 @@ describe("parseRouteFromLocation", () => {
       paneId: "new-pane",
       embed: false,
       themeParam: "light",
+      palette: {},
     });
 
     expect(
@@ -196,6 +232,7 @@ describe("parseRouteFromLocation", () => {
       paneId: null,
       embed: false,
       themeParam: null,
+      palette: {},
     });
   });
 });
@@ -211,8 +248,11 @@ describe("isHashRoute & buildHashPaneRoute", () => {
     expect(isHashRoute("#heading-1")).toBe(false);
   });
 
-  it("builds encoded hash pane routes while preserving existing hash query", () => {
+  it("builds encoded hash pane routes while preserving existing hash query including palette params", () => {
     expect(buildHashPaneRoute("t2", "#/pane/t1?theme=dark")).toBe("#/pane/t2?theme=dark");
+    expect(
+      buildHashPaneRoute("t2", "#/pane/t1?theme=dark&bg=1e1e2e&fg=cdd6f4"),
+    ).toBe("#/pane/t2?theme=dark&bg=1e1e2e&fg=cdd6f4");
     expect(buildHashPaneRoute("my pane/1", "#/pane/t1?embed=1&theme=light")).toBe(
       "#/pane/my%20pane%2F1?embed=1&theme=light",
     );
