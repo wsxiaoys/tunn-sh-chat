@@ -4,6 +4,7 @@ import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { NoteRow } from "./NoteRow.tsx";
 import type { PendingMessage } from "./pending-messages.ts";
+import { formatFullTimestamp, formatRelativeTime } from "./time-format.ts";
 import { WorkGroup } from "./WorkGroup.tsx";
 import {
   formatDisplayPath,
@@ -14,46 +15,19 @@ import {
   windowTimelineBlocks,
 } from "./work-groups.ts";
 
-function UserMessage({
-  text,
-  files,
-  cwd,
+function MessageFooter({
+  at,
+  nowMs,
+  copyText,
+  align,
+  copyTitle,
 }: {
-  text: string;
-  files: readonly string[];
-  cwd?: string | null;
+  at: number | null;
+  nowMs: number;
+  copyText: string;
+  align: "left" | "right";
+  copyTitle: string;
 }) {
-  const clampable = shouldClampUserText(text);
-  const [expanded, setExpanded] = useState(false);
-
-  return (
-    <div className="msg-user-row">
-      <div className="msg-user">
-        <div className={`msg-user-text${clampable && !expanded ? " clamped" : ""}`}>{text}</div>
-        {clampable && (
-          <button
-            type="button"
-            className="user-clamp-toggle"
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? "Show less" : "Show more"}
-          </button>
-        )}
-        {files.length > 0 && (
-          <div className="msg-user-files">
-            {files.map((f, idx) => (
-              <span key={idx} className="file-tag" title={f}>
-                {formatDisplayPath(f, cwd)}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function AssistantMessage({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -67,7 +41,7 @@ function AssistantMessage({ text }: { text: string }) {
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(copyText);
       setCopied(true);
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
@@ -81,20 +55,115 @@ function AssistantMessage({ text }: { text: string }) {
     }
   };
 
+  const relTime = at !== null ? formatRelativeTime(at, nowMs) : "";
+  const fullTime = at !== null ? formatFullTimestamp(at) : "";
+
+  const copyBtn = (
+    <button
+      type="button"
+      className={`msg-copy-btn${copied ? " copied" : ""}`}
+      aria-label={copied ? "Copied message" : "Copy message"}
+      title={copied ? "Copied" : copyTitle}
+      onClick={() => void handleCopy()}
+    >
+      {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+    </button>
+  );
+
+  const timeEl = relTime ? (
+    <time className="msg-time" dateTime={new Date(at!).toISOString()} title={fullTime || undefined}>
+      {relTime}
+    </time>
+  ) : null;
+
+  return (
+    <div className={`msg-footer msg-footer-${align}`}>
+      {align === "right" ? (
+        <>
+          {copyBtn}
+          {timeEl}
+        </>
+      ) : (
+        <>
+          {timeEl}
+          {copyBtn}
+        </>
+      )}
+    </div>
+  );
+}
+
+function UserMessage({
+  text,
+  files,
+  at,
+  nowMs,
+  cwd,
+}: {
+  text: string;
+  files: readonly string[];
+  at: number | null;
+  nowMs: number;
+  cwd?: string | null;
+}) {
+  const clampable = shouldClampUserText(text);
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="msg-user-row">
+      <div className="msg-user-col">
+        <div className="msg-user">
+          <div className={`msg-user-text${clampable && !expanded ? " clamped" : ""}`}>{text}</div>
+          {clampable && (
+            <button
+              type="button"
+              className="user-clamp-toggle"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? "Show less" : "Show more"}
+            </button>
+          )}
+          {files.length > 0 && (
+            <div className="msg-user-files">
+              {files.map((f, idx) => (
+                <span key={idx} className="file-tag" title={f}>
+                  {formatDisplayPath(f, cwd)}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        <MessageFooter
+          at={at}
+          nowMs={nowMs}
+          copyText={text}
+          align="right"
+          copyTitle="Copy message"
+        />
+      </div>
+    </div>
+  );
+}
+
+function AssistantMessage({
+  text,
+  at,
+  nowMs,
+}: {
+  text: string;
+  at: number | null;
+  nowMs: number;
+}) {
   return (
     <div className="msg-assistant">
       <Markdown text={text} />
-      <div className="msg-assistant-actions">
-        <button
-          type="button"
-          className={`msg-copy-btn${copied ? " copied" : ""}`}
-          aria-label={copied ? "Copied message" : "Copy message"}
-          title={copied ? "Copied" : "Copy Markdown"}
-          onClick={() => void handleCopy()}
-        >
-          {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-        </button>
-      </div>
+      <MessageFooter
+        at={at}
+        nowMs={nowMs}
+        copyText={text}
+        align="left"
+        copyTitle="Copy Markdown"
+      />
     </div>
   );
 }
@@ -144,15 +213,26 @@ const StandaloneEntry = React.memo(
   function StandaloneEntry({
     entry,
     cwd,
+    nowMs,
   }: {
     entry: ChatEntry;
     cwd?: string | null;
+    nowMs: number;
+    nowTick: number;
   }) {
     switch (entry.type) {
       case "user":
-        return <UserMessage text={entry.text} files={entry.files} cwd={cwd} />;
+        return (
+          <UserMessage
+            text={entry.text}
+            files={entry.files}
+            at={entry.at}
+            nowMs={nowMs}
+            cwd={cwd}
+          />
+        );
       case "text":
-        return <AssistantMessage text={entry.text} />;
+        return <AssistantMessage text={entry.text} at={entry.at} nowMs={nowMs} />;
       case "files":
         if (entry.changed.length === 0) return null;
         return (
@@ -172,7 +252,10 @@ const StandaloneEntry = React.memo(
         return null;
     }
   },
-  (prev, next) => prev.cwd === next.cwd && areEntriesEqual(prev.entry, next.entry),
+  (prev, next) =>
+    prev.cwd === next.cwd &&
+    prev.nowTick === next.nowTick &&
+    areEntriesEqual(prev.entry, next.entry),
 );
 
 function PendingUserMessage({
@@ -275,8 +358,14 @@ export function TimelineList({
   onDismissPending?: (id: string) => void;
 }) {
   const [visibleCount, setVisibleCount] = useState(TIMELINE_WINDOW_SIZE);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const workingStartRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Reset window size when switching panes
   useEffect(() => {
@@ -335,6 +424,8 @@ export function TimelineList({
   }
   prevWorkingRef.current = showWorkingRow;
 
+  const nowTick = Math.floor(nowMs / 30_000);
+
   return (
     <div className="timeline-inner">
       {hiddenCount > 0 && (
@@ -358,7 +449,13 @@ export function TimelineList({
             cwd={cwd}
           />
         ) : (
-          <StandaloneEntry key={block.key} entry={block.entry} cwd={cwd} />
+          <StandaloneEntry
+            key={block.key}
+            entry={block.entry}
+            cwd={cwd}
+            nowMs={nowMs}
+            nowTick={nowTick}
+          />
         ),
       )}
 

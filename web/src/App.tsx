@@ -127,6 +127,9 @@ export function App() {
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const activePaneIdRef = useRef<string | null>(route.paneId);
+  activePaneIdRef.current = route.paneId;
+
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
   const lastSigRef = useRef<{ paneId: string | null; sig: string }>({
@@ -490,9 +493,9 @@ export function App() {
     [],
   );
 
-  const handleSend = () => {
+  const handleSend = (overrideText?: string) => {
     if (!route.paneId) return;
-    const text = draft.trim();
+    const text = (overrideText ?? draft).trim();
     if (!text) return;
 
     const paneId = route.paneId;
@@ -574,7 +577,9 @@ export function App() {
         });
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as { error?: string };
-          setModelError(err.error ?? `Failed to switch model (${res.status})`);
+          if (activePaneIdRef.current === targetPaneId) {
+            setModelError(err.error ?? `Failed to switch model (${res.status})`);
+          }
           return false;
         }
         const data = (await res.json()) as ModelChangeResponse;
@@ -587,7 +592,9 @@ export function App() {
         }
         return true;
       } catch (error) {
-        setModelError(error instanceof Error ? error.message : "Failed to switch model");
+        if (activePaneIdRef.current === targetPaneId) {
+          setModelError(error instanceof Error ? error.message : "Failed to switch model");
+        }
         return false;
       } finally {
         setModelBusy(false);
@@ -788,8 +795,11 @@ export function App() {
                   title={activePane.status_msg || paneStatusLabel(activePane.status)}
                 >
                   <span className={`dot dot-${activePane.status}`} />
-                  <span className="topbar-status-text">
+                  <span className="topbar-status-text topbar-status-full">
                     {activePane.status_msg || paneStatusLabel(activePane.status)}
+                  </span>
+                  <span className="topbar-status-text topbar-status-short">
+                    {paneStatusLabel(activePane.status)}
                   </span>
                 </div>
               )}
@@ -875,6 +885,7 @@ export function App() {
               draft={draft}
               status={activePane?.status ?? null}
               runs={chat?.runs}
+              suggestion={chat?.suggestion ?? null}
               commands={slashCommands}
               models={modelsInfo.models}
               modelsKeeps={Boolean(modelsInfo.keeps)}

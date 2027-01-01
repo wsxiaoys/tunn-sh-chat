@@ -1,17 +1,69 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { ChatRuns, ModelChoiceItem, PaneStatus, SlashCommand } from "../../src/types.ts";
-import { ArrowUpIcon, ChevronDownIcon, SpinnerIcon, StopIcon } from "./Icons.tsx";
+import type {
+  ChatRuns,
+  ModelChoiceItem,
+  PaneStatus,
+  SlashCommand,
+  UploadResponse,
+} from "../../src/types.ts";
+import {
+  AlertIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  CornerDownRightIcon,
+  PaperclipIcon,
+  SpinnerIcon,
+  StopIcon,
+  XIcon,
+} from "./Icons.tsx";
 import { formatEffortLabel } from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { extractSlashQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
 import { formatTokens } from "./work-groups.ts";
 
+interface ComposerAttachment {
+  id: string;
+  name: string;
+  status: "uploading" | "ready" | "error";
+  reference?: string;
+  size?: number;
+  error?: string;
+}
+
+const MIME_EXTENSIONS: Record<string, string> = {
+  "image/png": "screenshot.png",
+  "image/jpeg": "image.jpg",
+  "image/webp": "image.webp",
+  "image/gif": "image.gif",
+  "image/svg+xml": "image.svg",
+  "application/pdf": "document.pdf",
+  "text/plain": "snippet.txt",
+};
+
+function inferAttachmentName(file: File): string {
+  const trimmed = file.name?.trim();
+  if (trimmed) return trimmed;
+  return MIME_EXTENSIONS[file.type] ?? "attachment";
+}
+
+export function composeMessageWithAttachments(
+  draft: string,
+  references: readonly string[],
+): string {
+  const refs = references.map((r) => r.trim()).filter(Boolean);
+  const body = draft.trim();
+  if (refs.length === 0) return body;
+  if (!body) return refs.join(" ");
+  return `${body}\n${refs.join(" ")}`;
+}
+
 export function Composer({
   paneId,
   draft,
   status,
   runs,
+  suggestion = null,
   commands = [],
   models = [],
   modelsKeeps = false,
@@ -31,6 +83,7 @@ export function Composer({
   draft: string;
   status: PaneStatus | null;
   runs?: ChatRuns;
+  suggestion?: string | null;
   commands?: readonly SlashCommand[];
   models?: readonly ModelChoiceItem[];
   modelsKeeps?: boolean;
@@ -41,22 +94,40 @@ export function Composer({
   sendError: string | null;
   embed?: boolean;
   onChangeDraft: (next: string) => void;
-  onSend: () => void;
+  onSend: (text?: string) => void;
   onInterrupt: () => void;
   onSelectModel?: (modelId: string) => Promise<boolean> | void;
   onSelectEffort?: (effort: string) => Promise<boolean> | void;
   onClearModelError?: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const paneIdRef = useRef<string | null>(paneId);
+  paneIdRef.current = paneId;
+
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
 
   const isWorking = status === "working" || status === "blocked";
   const hasDraft = draft.trim().length > 0;
+  const readyReferences = useMemo(
+    () =>
+      attachments
+        .filter((a) => a.status === "ready" && Boolean(a.reference))
+        .map((a) => a.reference!),
+    [attachments],
+  );
+  const hasUploading = attachments.some((a) => a.status === "uploading");
+  const hasReadyAttachments = readyReferences.length > 0;
+  const hasPayload = hasDraft || hasReadyAttachments;
+  const canSend = Boolean(paneId) && !sending && !hasUploading && hasPayload;
   const hasModels = models.length > 0;
 
   const slashQuery = useMemo(() => extractSlashQuery(draft), [draft]);
@@ -70,6 +141,14 @@ export function Composer({
   const safeIndex =
     slashMatches.length > 0 ? Math.min(activeIndex, slashMatches.length - 1) : 0;
 
+  const cleanSuggestion = suggestion?.trim() || null;
+  const showSuggestion =
+    Boolean(cleanSuggestion) &&
+    !hasDraft &&
+    !menuOpen &&
+    !modelMenuOpen &&
+    !isWorking;
+
   // Reset active highlight when slash query or pane changes
   useEffect(() => {
     setActiveIndex(0);
@@ -78,6 +157,9 @@ export function Composer({
   useEffect(() => {
     setDismissedDraft(null);
     setModelMenuOpen(false);
+    setAttachments([]);
+    dragDepthRef.current = 0;
+    setDragging(false);
   }, [paneId]);
 
   // Close ModelPicker if agent becomes busy or model list disappears
@@ -87,7 +169,7 @@ export function Composer({
     }
   }, [isWorking, hasModels, modelMenuOpen]);
 
-  // Escape and outside-click dismiss for ModelPicker
+  // Escape (capture phase so it deterministically wins over global Escape) and outside-click dismiss for ModelPicker
   useEffect(() => {
     if (!modelMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -103,10 +185,10 @@ export function Composer({
       if (modelTriggerRef.current?.contains(target)) return;
       setModelMenuOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, { capture: true });
     document.addEventListener("pointerdown", onPointerDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
       document.removeEventListener("pointerdown", onPointerDown);
     };
   }, [modelMenuOpen]);
@@ -129,6 +211,161 @@ export function Composer({
       textareaRef.current?.focus({ preventScroll: true });
     }
   }, [paneId]);
+
+  const uploadFiles = (files: readonly File[]) => {
+    const targetPaneId = paneIdRef.current;
+    if (!targetPaneId || files.length === 0) return;
+
+    for (const file of files) {
+      const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const name = inferAttachmentName(file);
+      setAttachments((prev) => [...prev, { id, name, status: "uploading" }]);
+
+      void (async () => {
+        try {
+          const res = await fetch(
+            `/api/panes/${encodeURIComponent(targetPaneId)}/upload?name=${encodeURIComponent(name)}`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": file.type || "application/octet-stream",
+              },
+              body: file,
+            },
+          );
+          if (paneIdRef.current !== targetPaneId) return;
+          if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as { error?: string };
+            setAttachments((prev) =>
+              prev.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      status: "error",
+                      error: err.error ?? `Upload failed (${res.status})`,
+                    }
+                  : item,
+              ),
+            );
+            return;
+          }
+          const data = (await res.json()) as UploadResponse;
+          if (paneIdRef.current !== targetPaneId) return;
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    name: data.name || item.name,
+                    status: "ready",
+                    reference: data.reference,
+                    size: data.size,
+                  }
+                : item,
+            ),
+          );
+        } catch (error) {
+          if (paneIdRef.current !== targetPaneId) return;
+          const message = error instanceof Error ? error.message : "Upload failed";
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.id === id ? { ...item, status: "error", error: message } : item,
+            ),
+          );
+        }
+      })();
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleSubmit = () => {
+    if (!canSend) return;
+    const composed = composeMessageWithAttachments(draft, readyReferences);
+    if (!composed) return;
+    setAttachments([]);
+    onSend(composed);
+  };
+
+  const handleAcceptSuggestion = () => {
+    if (!cleanSuggestion) return;
+    setDismissedDraft(null);
+    onChangeDraft(cleanSuggestion);
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(pointer: fine)").matches
+    ) {
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(cleanSuggestion.length, cleanSuggestion.length);
+        }
+      });
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!paneId) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    const files: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0 && dt.files && dt.files.length > 0) {
+      files.push(...Array.from(dt.files));
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      uploadFiles(files);
+    }
+  };
+
+  const hasDraggedFiles = (dt: DataTransfer | null): boolean =>
+    Boolean(dt && Array.from(dt.types).includes("Files"));
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragging(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!paneId) return;
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length === 0 && !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragging(false);
+    if (files.length > 0) {
+      uploadFiles(files);
+    }
+  };
 
   const selectSlashCommand = (cmd: SlashCommand) => {
     const next = `/${cmd.name} `;
@@ -213,7 +450,7 @@ export function Composer({
           selectSlashCommand(chosen);
         } else {
           setDismissedDraft(draft);
-          onSend();
+          handleSubmit();
         }
         return;
       }
@@ -221,7 +458,7 @@ export function Composer({
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      onSend();
+      handleSubmit();
     }
   };
 
@@ -234,11 +471,13 @@ export function Composer({
     textParts.push(formatEffortLabel(runs.effort).toLowerCase() === "xhigh" ? "XHigh" : runs.effort);
   }
 
-  let contextLabel: string | null = null;
+  let contextFull: string | null = null;
+  let contextCompact: string | null = null;
   let contextWarn = false;
   if (runs?.context && runs.context.window > 0) {
     const pct = Math.min(100, Math.round((runs.context.used / runs.context.window) * 100));
-    contextLabel = `${formatTokens(runs.context.used)}/${formatTokens(runs.context.window)} (${pct}%)`;
+    contextFull = `${formatTokens(runs.context.used)}/${formatTokens(runs.context.window)} (${pct}%)`;
+    contextCompact = `${pct}%`;
     contextWarn = pct >= 80;
   }
 
@@ -269,7 +508,74 @@ export function Composer({
           />
         )}
 
-        <div className="composer-card">
+        {showSuggestion && cleanSuggestion && (
+          <div className="suggestion-bar">
+            <button
+              type="button"
+              className="suggestion-chip"
+              title={cleanSuggestion}
+              onClick={handleAcceptSuggestion}
+            >
+              <CornerDownRightIcon size={13} className="suggestion-chip-icon" />
+              <span className="suggestion-chip-text">{cleanSuggestion}</span>
+            </button>
+          </div>
+        )}
+
+        <div
+          className={`composer-card${dragging ? " dragging" : ""}`}
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="sr-only-input"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => {
+              const picked = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = "";
+              if (picked.length > 0) uploadFiles(picked);
+            }}
+          />
+
+          {attachments.length > 0 && (
+            <div className="composer-attachments">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className={`attachment-chip${att.status === "error" ? " error" : ""}`}
+                  title={att.error || att.reference || att.name}
+                >
+                  {att.status === "uploading" ? (
+                    <SpinnerIcon size={12} className="attachment-chip-icon" />
+                  ) : att.status === "error" ? (
+                    <AlertIcon size={12} className="attachment-chip-icon error" />
+                  ) : (
+                    <PaperclipIcon size={12} className="attachment-chip-icon" />
+                  )}
+                  <span className="attachment-chip-name">{att.name}</span>
+                  {att.status === "error" && att.error && (
+                    <span className="attachment-chip-err">{att.error}</span>
+                  )}
+                  <button
+                    type="button"
+                    className="attachment-chip-remove"
+                    aria-label={`Remove ${att.name}`}
+                    title={`Remove ${att.name}`}
+                    onClick={() => removeAttachment(att.id)}
+                  >
+                    <XIcon size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             rows={1}
@@ -288,6 +594,7 @@ export function Composer({
             onCompositionEnd={() => {
               composingRef.current = false;
             }}
+            onPaste={handlePaste}
             onChange={(e) => {
               setDismissedDraft(null);
               if (modelMenuOpen && extractSlashQuery(e.target.value) !== null) {
@@ -327,68 +634,89 @@ export function Composer({
                       />
                     )}
                   </button>
-                  {contextLabel && (
+                  {contextFull && (
                     <>
                       <span className="composer-meta-sep" aria-hidden="true">
                         ·
                       </span>
                       <span
                         className={`composer-meta-ctx${contextWarn ? " composer-meta-warn" : ""}`}
+                        title={contextFull}
                       >
-                        {contextLabel}
+                        <span className="ctx-full">{contextFull}</span>
+                        <span className="ctx-compact">{contextCompact}</span>
                       </span>
                     </>
                   )}
                 </>
               ) : (
-                (metaLead || contextLabel) && (
-                  <span className="composer-meta-text">
-                    {metaLead}
-                    {metaLead && contextLabel ? " · " : ""}
-                    {contextLabel && (
-                      <span className={contextWarn ? "composer-meta-warn" : undefined}>
-                        {contextLabel}
+                (metaLead || contextFull) && (
+                  <>
+                    {metaLead && <span className="composer-meta-text">{metaLead}</span>}
+                    {metaLead && contextFull && (
+                      <span className="composer-meta-sep" aria-hidden="true">
+                        ·
                       </span>
                     )}
-                  </span>
+                    {contextFull && (
+                      <span
+                        className={`composer-meta-ctx${contextWarn ? " composer-meta-warn" : ""}`}
+                        title={contextFull}
+                      >
+                        <span className="ctx-full">{contextFull}</span>
+                        <span className="ctx-compact">{contextCompact}</span>
+                      </span>
+                    )}
+                  </>
                 )
               )}
               {runs?.plans && <span className="composer-plan-tag">Plan</span>}
             </div>
 
             <div className="composer-actions">
-              {isWorking && hasDraft && (
+              <button
+                type="button"
+                className="attach-btn"
+                disabled={!paneId}
+                aria-label="Attach image or file"
+                title="Attach image or file"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <PaperclipIcon size={15} />
+              </button>
+
+              {isWorking && hasPayload && (
                 <button
                   type="button"
                   className="circle-btn stop compact"
                   disabled={actionBusy}
-                  aria-label="Stop agent"
-                  title="Stop agent (Ctrl-C)"
+                  aria-label={actionBusy ? "Stopping…" : "Stop agent"}
+                  title={actionBusy ? "Stopping…" : "Stop agent (Ctrl-C)"}
                   onClick={onInterrupt}
                 >
-                  <StopIcon size={11} />
+                  {actionBusy ? <SpinnerIcon size={11} /> : <StopIcon size={11} />}
                 </button>
               )}
 
-              {isWorking && !hasDraft ? (
+              {isWorking && !hasPayload ? (
                 <button
                   type="button"
                   className="circle-btn stop"
                   disabled={actionBusy}
-                  aria-label="Stop agent"
-                  title="Stop agent (Ctrl-C)"
+                  aria-label={actionBusy ? "Stopping…" : "Stop agent"}
+                  title={actionBusy ? "Stopping…" : "Stop agent (Ctrl-C)"}
                   onClick={onInterrupt}
                 >
-                  <StopIcon size={12} />
+                  {actionBusy ? <SpinnerIcon size={12} /> : <StopIcon size={12} />}
                 </button>
               ) : (
                 <button
                   type="button"
                   className="circle-btn send"
-                  disabled={!paneId || sending || !hasDraft}
+                  disabled={!canSend}
                   aria-label="Send message"
                   title="Send message (Enter)"
-                  onClick={onSend}
+                  onClick={handleSubmit}
                 >
                   <ArrowUpIcon size={15} />
                 </button>

@@ -1185,3 +1185,78 @@ describe("ChatService live agent.runs(screen, recorded) merge and model switchin
     expect(inputs[1]).toEqual({ keys: ["Enter"] });
   });
 });
+
+describe("ChatService live agent.suggestion(screen) extraction", () => {
+  it("returns trimmed suggestion when idle/done and omits when working, blocked, empty, or throwing", async () => {
+    const root = makeTempDir("tunn-chat-suggest-");
+    let mode: "idle" | "working" | "blocked" | "empty" | "throws" = "idle";
+
+    const tab: MuxerTab = {
+      id: "s1",
+      title: "claude",
+      app: "claude",
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd: root,
+      cwd_label: "demo",
+      active: true,
+      status: { state: "idle" },
+      foreground: { pid: 901, name: "claude", argv: ["claude"], cwd: root },
+    };
+
+    const muxer = new MemoryMuxer([tab], {
+      s1: "PROPOSED:   Run bun test and inspect coverage  ",
+    });
+
+    const stubAgent: Agent = {
+      id: "claude",
+      name: "Claude Code",
+      suggestion: (scr) => {
+        if (mode === "throws") throw new Error("screen parse boom");
+        if (mode === "empty") return "   ";
+        return scr.split("PROPOSED:")[1] ?? null;
+      },
+      question: () =>
+        mode === "blocked"
+          ? {
+              text: "Approve?",
+              about: null,
+              many: false,
+              write: false,
+              options: [{ id: "yes", label: "Yes", detail: null }],
+            }
+          : null,
+    };
+
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: "claude", name: "Claude Code" }, agent: stubAgent }),
+    });
+
+    // Idle pane -> trimmed suggestion included
+    const idleChat = await service.getPaneChat("s1");
+    expect(idleChat.suggestion).toBe("Run bun test and inspect coverage");
+
+    // Working pane -> suggestion omitted
+    mode = "working";
+    tab.status = { state: "working" };
+    const workingChat = await service.getPaneChat("s1");
+    expect(workingChat.suggestion).toBeUndefined();
+
+    // Blocked pane (pending question) -> suggestion omitted
+    mode = "blocked";
+    tab.status = { state: "idle" };
+    const blockedChat = await service.getPaneChat("s1");
+    expect(blockedChat.question).not.toBeNull();
+    expect(blockedChat.suggestion).toBeUndefined();
+
+    // Whitespace-only suggestion -> omitted
+    mode = "empty";
+    const emptyChat = await service.getPaneChat("s1");
+    expect(emptyChat.suggestion).toBeUndefined();
+
+    // Throwing suggestion parser -> safely omitted
+    mode = "throws";
+    const throwingChat = await service.getPaneChat("s1");
+    expect(throwingChat.suggestion).toBeUndefined();
+  });
+});
