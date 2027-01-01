@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatService, ChatServiceError, identifyAgent } from "../src/chat-service.ts";
+import type { Agent } from "../vendor/ovis/packages/agents/agent.ts";
+import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
 import type {
   MuxerClientLike,
   MuxerInputRequest,
@@ -871,5 +873,315 @@ describe("ChatService.listCommands and free-text question replies", () => {
     expect(muxer.inputs).toEqual([
       { id: "t-plain", req: { text: "Custom plain reply", submit: true } },
     ]);
+  });
+});
+
+describe("ChatService live agent.runs(screen, recorded) merge and model switching", () => {
+  it("merges live screen runs with recorded context and populates runs on fresh panes without transcript", async () => {
+    const root = makeTempDir("tunn-chat-live-runs-");
+    const codexHome = join(root, "codex-home");
+    const projectDir = join(root, "live-runs-repo");
+    const sessionsDir = join(codexHome, "sessions", "2027", "01", "01");
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    setTempEnv("CODEX_HOME", codexHome);
+
+    const threadId = "12121212-3434-5656-7878-909090909090";
+    const rolloutPath = join(sessionsDir, `rollout-2027-01-01T06-00-00-${threadId}.jsonl`);
+    writeFileSync(
+      rolloutPath,
+      [
+        JSON.stringify({
+          timestamp: "2027-01-01T06:00:00.000Z",
+          type: "session_meta",
+          payload: { id: threadId, cwd: projectDir, source: "cli" },
+        }),
+        JSON.stringify({
+          timestamp: "2027-01-01T06:00:01.000Z",
+          type: "turn_context",
+          payload: { model: "gpt-5.3", effort: "low" },
+        }),
+        JSON.stringify({
+          timestamp: "2027-01-01T06:00:02.000Z",
+          type: "event_msg",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { total_tokens: 20_000, input_tokens: 18_000, output_tokens: 2_000, cached_input_tokens: 0 },
+              model_context_window: 200_000,
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2027-01-01T06:00:03.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Check live screen model merge." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const db = new Database(join(codexHome, "state_5.sqlite"));
+    db.run(`CREATE TABLE threads (
+      id TEXT PRIMARY KEY,
+      rollout_path TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      source TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    )`);
+    db.run(
+      "INSERT INTO threads (id, rollout_path, cwd, source, archived, updated_at) VALUES (?, ?, ?, ?, 0, ?)",
+      [threadId, rolloutPath, projectDir, "cli", Date.now()],
+    );
+    db.close();
+
+    const emptyFolder = join(root, "fresh-empty-repo");
+    mkdirSync(emptyFolder, { recursive: true });
+
+    const codexLiveScreen = [
+      "Check live screen model merge.",
+      "────────────────────────────────────────",
+      "› Ask Codex to do anything",
+      "  gpt-5.4 high · 90% left · ~/live-runs-repo",
+    ].join("\n");
+
+    const freshClaudeScreen = [
+      "▝▜█████▀  Opus 4.6 with high effort · Claude Max",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "  ⏸ plan mode on (shift+tab to cycle)",
+    ].join("\n");
+
+    const muxer = new MemoryMuxer(
+      [
+        {
+          id: "p-codex",
+          title: "codex",
+          app: "codex",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: projectDir,
+          cwd_label: "live-runs-repo",
+          active: true,
+          status: { state: "idle" },
+          foreground: { pid: 101, name: "codex", argv: ["codex"], cwd: projectDir },
+        },
+        {
+          id: "p-fresh-claude",
+          title: "claude",
+          app: "claude",
+          workspace: "ws-1",
+          workspace_label: "dev",
+          cwd: emptyFolder,
+          cwd_label: "fresh-empty-repo",
+          active: false,
+          status: { state: "idle" },
+          foreground: { pid: 102, name: "claude", argv: ["claude"], cwd: emptyFolder },
+        },
+      ],
+      {
+        "p-codex": codexLiveScreen,
+        "p-fresh-claude": freshClaudeScreen,
+      },
+    );
+
+    const service = new ChatService(muxer);
+
+    // 1. Live screen model & effort override stale recorded values while preserving recorded context
+    const codexChat = await service.getPaneChat("p-codex");
+    expect(codexChat.from).toBe("record");
+    expect(codexChat.runs?.model).toEqual({ id: "gpt-5.4", name: "GPT-5.4" });
+    expect(codexChat.runs?.effort).toBe("high");
+    expect(codexChat.runs?.context).toEqual({ used: 20_000, window: 200_000 });
+
+    // 2. Fresh pane with no transcript still gets live runs from screen
+    setTempEnv("CLAUDE_CONFIG_DIR", join(root, "empty-claude-home"));
+    const freshChat = await service.getPaneChat("p-fresh-claude");
+    expect(freshChat.from).toBe("none");
+    expect(freshChat.runs?.model).toEqual({ id: "claude-opus-4-6", name: "Opus 4.6" });
+    expect(freshChat.runs?.effort).toBe("high");
+    expect(freshChat.runs?.plans).toBe(true);
+  });
+
+  it("lists models, rejects 409 busy and 400 invalid model/effort, and confirms agent.models.change with press + done", async () => {
+    const realClaude = agentOf("claude")!;
+    const mockModels = [
+      { id: "claude-opus-4-6", name: "Opus 4.6", efforts: ["low", "medium", "high"], usual: "high" },
+      { id: "claude-sonnet-4-6", name: "Sonnet 4.6", efforts: ["low", "medium"], usual: "medium" },
+    ];
+
+    const stubClaude: Agent = {
+      ...realClaude,
+      runs: (screen, recorded) => {
+        if (screen.includes("⎿ Set model to Opus 4.6")) {
+          return { ...recorded, model: { id: "claude-opus-4-6", name: "Opus 4.6" }, effort: "high" };
+        }
+        return realClaude.runs ? realClaude.runs(screen, recorded) : (recorded ?? {});
+      },
+      models: {
+        ...realClaude.models!,
+        list: async () => mockModels,
+      },
+    };
+
+    const confirmScreen = [
+      "────────────────────────────────────────────────────────────────────────────────",
+      " Switch model?",
+      "",
+      " ❯ 1. Yes, switch to Opus 4.6",
+      "   2. No, keep current model",
+      "",
+      " Enter to select · Esc to cancel",
+    ].join("\n");
+
+    const doneScreen = [
+      "❯ /model claude-opus-4-6",
+      "  ⎿ Set model to Opus 4.6 and saved as default",
+    ].join("\n");
+
+    let screenStep = 0;
+    const inputs: MuxerInputRequest[] = [];
+    const tabs: MuxerTab[] = [
+      {
+        id: "p-idle",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp/demo",
+        cwd_label: "demo",
+        active: true,
+        status: { state: "idle" },
+        foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/tmp/demo" },
+      },
+      {
+        id: "p-busy",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp/demo",
+        cwd_label: "demo",
+        active: false,
+        status: { state: "working" },
+        foreground: { pid: 202, name: "claude", argv: ["claude"], cwd: "/tmp/demo" },
+      },
+      {
+        id: "p-shell",
+        title: "zsh",
+        app: "",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: "/tmp/demo",
+        cwd_label: "demo",
+        active: false,
+        foreground: { pid: 203, name: "zsh", argv: ["-zsh"], cwd: "/tmp/demo" },
+      },
+    ];
+
+    const muxer: MuxerClientLike = {
+      sockPath: "/tmp/test.sock",
+      async listTabs() {
+        return { muxer: "memory", tabs };
+      },
+      async getScreen(tabId) {
+        if (tabId === "p-idle") {
+          if (screenStep === 0) return { id: tabId, ansi: true, screen: "▝▜██▀  Sonnet 4.6 with medium effort · Pro" };
+          if (screenStep === 1) return { id: tabId, ansi: true, screen: confirmScreen };
+          return { id: tabId, ansi: true, screen: doneScreen };
+        }
+        return { id: tabId, ansi: true, screen: "" };
+      },
+      async sendInput(_tabId, req) {
+        inputs.push(req);
+        screenStep++;
+        return { ok: true };
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      modelPollMs: 5,
+      modelPollMax: 6,
+      resolveAgent: (tab) =>
+        tab.app === "claude"
+          ? { info: { id: "claude", name: "Claude Code" }, agent: stubClaude }
+          : { info: null, agent: undefined },
+    });
+
+    // listModels on supported agent vs plain shell
+    const listed = await service.listModels("p-idle");
+    expect(listed.supported).toBe(true);
+    expect(listed.keeps).toBe(true);
+    expect(listed.models).toHaveLength(2);
+
+    const shellListed = await service.listModels("p-shell");
+    expect(shellListed).toEqual({ supported: false, models: [] });
+
+    // 409 while working
+    let err: unknown;
+    try {
+      await service.changeModel("p-busy", { model: "claude-opus-4-6" });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ChatServiceError);
+    expect((err as ChatServiceError).status).toBe(409);
+
+    // 400 when neither/both provided
+    err = undefined;
+    try {
+      await service.changeModel("p-idle", {});
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).status).toBe(400);
+
+    err = undefined;
+    try {
+      await service.changeModel("p-idle", { model: "claude-opus-4-6", effort: "high" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).status).toBe(400);
+
+    // 400 on unknown model
+    err = undefined;
+    try {
+      await service.changeModel("p-idle", { model: "nonexistent-model" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).status).toBe(400);
+
+    // 400 on unsupported effort for active Sonnet 4.6 (only low/medium)
+    err = undefined;
+    try {
+      await service.changeModel("p-idle", { effort: "xhigh" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).status).toBe(400);
+
+    // 400 on unsupported agent
+    err = undefined;
+    try {
+      await service.changeModel("p-shell", { model: "claude-opus-4-6" });
+    } catch (e) {
+      err = e;
+    }
+    expect((err as ChatServiceError).status).toBe(400);
+
+    // Successful changeModel with press confirmation + done match + updated runs
+    const res = await service.changeModel("p-idle", { model: "claude-opus-4-6" });
+    expect(res.ok).toBe(true);
+    expect(res.confirmed).toBe(true);
+    expect(res.runs?.model).toEqual({ id: "claude-opus-4-6", name: "Opus 4.6" });
+    expect(inputs[0]).toEqual({ text: "/model claude-opus-4-6", submit: true });
+    expect(inputs[1]).toEqual({ keys: ["Enter"] });
   });
 });

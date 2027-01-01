@@ -3,7 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
+import { ChatService } from "../src/chat-service.ts";
 import { createPaneWatcherHub, startServer } from "../src/server.ts";
+import type { Agent } from "../vendor/ovis/packages/agents/agent.ts";
 import type { ChatResponse } from "../src/types.ts";
 import { projectOf } from "../vendor/ovis/packages/agents/claude/projects.ts";
 
@@ -286,6 +288,16 @@ describe("HTTP & SSE Server", () => {
 
       const cmdsOffRes = await fetch(`${srv.url}/api/panes/t1/commands`);
       expect(cmdsOffRes.status).toBe(503);
+
+      const modelsOffRes = await fetch(`${srv.url}/api/panes/t1/models`);
+      expect(modelsOffRes.status).toBe(503);
+
+      const modelPostOffRes = await fetch(`${srv.url}/api/panes/t1/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.4" }),
+      });
+      expect(modelPostOffRes.status).toBe(503);
     } finally {
       srv.stop();
     }
@@ -403,6 +415,157 @@ describe("HTTP & SSE Server", () => {
       expect(calls).toBe(callsAfterPollError);
     } finally {
       hub.stopAll();
+    }
+  });
+
+  it("serves GET /api/panes/:id/models and POST /api/panes/:id/model with 200, 400, 404, 405, and 409", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-models-srv-"));
+    cleanupDirs.push(dir);
+    const sockPath = join(dir, "daemon.sock");
+
+    const mockModels = [
+      { id: "gemini-4-neon", name: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"], usual: "high" },
+      { id: "gemini-4-carbon", name: "Gemini Carbon", efforts: ["low", "medium", "high"], usual: "medium" },
+    ];
+
+    let screen = "Gemini Neon · high";
+    const tabs: MuxerTab[] = [
+      {
+        id: "m1",
+        title: "agy",
+        app: "agy",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: dir,
+        cwd_label: "demo",
+        active: true,
+        status: { state: "idle" },
+        foreground: { pid: 301, name: "agy", argv: ["agy"], cwd: dir },
+      },
+      {
+        id: "m-busy",
+        title: "agy",
+        app: "agy",
+        workspace: "ws-1",
+        workspace_label: "dev",
+        cwd: dir,
+        cwd_label: "demo",
+        active: false,
+        status: { state: "working" },
+        foreground: { pid: 302, name: "agy", argv: ["agy"], cwd: dir },
+      },
+    ];
+
+    const fakeDaemon = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/muxer/tabs") {
+          return Response.json({ muxer: "fake-mux", tabs });
+        }
+        if (url.pathname === "/v1/muxer/tabs/m1/screen") {
+          return Response.json({ id: "m1", ansi: true, screen });
+        }
+        if (url.pathname === "/v1/muxer/tabs/m-busy/screen") {
+          return Response.json({ id: "m-busy", ansi: true, screen: "" });
+        }
+        if (url.pathname === "/v1/muxer/tabs/m1/input" && req.method === "POST") {
+          const body = (await req.json()) as MuxerInputRequest;
+          if (body.text?.includes("/effort xhigh")) {
+            screen = "⎿ Effort set to xhigh\nGemini Neon · xhigh";
+          }
+          return Response.json({ ok: true });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    const stubAgent: Agent = {
+      id: "agy",
+      name: "Antigravity",
+      runs: (scr) =>
+        scr.includes("xhigh")
+          ? { model: { id: "gemini-4-neon", name: "Gemini Neon" }, effort: "xhigh" }
+          : { model: { id: "gemini-4-neon", name: "Gemini Neon" }, effort: "high" },
+      models: {
+        list: async () => mockModels,
+        keeps: true,
+        change: (to) =>
+          "effort" in to
+            ? { words: `/effort ${to.effort}`, done: new RegExp(`Effort set to ${to.effort}`) }
+            : { words: `/model ${to.model}`, done: new RegExp(`Model set to ${to.model}`) },
+      },
+    };
+
+    const { MuxerClient } = await import("../src/muxer-client.ts");
+    const service = new ChatService(new MuxerClient({ sockPath }), {
+      modelPollMs: 5,
+      modelPollMax: 5,
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: stubAgent }),
+    });
+
+    const srv = startServer({ port: 0, service });
+    try {
+      // GET /models -> 200
+      const listRes = await fetch(`${srv.url}/api/panes/m1/models`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as { supported: boolean; keeps?: boolean; models: unknown[] };
+      expect(listJson.supported).toBe(true);
+      expect(listJson.keeps).toBe(true);
+      expect(listJson.models).toHaveLength(2);
+
+      // POST /models -> 405
+      const badListMethod = await fetch(`${srv.url}/api/panes/m1/models`, { method: "POST" });
+      expect(badListMethod.status).toBe(405);
+      expect(badListMethod.headers.get("allow")).toBe("GET");
+
+      // GET /models on unknown pane -> 404
+      const missingList = await fetch(`${srv.url}/api/panes/nope/models`);
+      expect(missingList.status).toBe(404);
+
+      // GET /model -> 405
+      const badPostMethod = await fetch(`${srv.url}/api/panes/m1/model`);
+      expect(badPostMethod.status).toBe(405);
+      expect(badPostMethod.headers.get("allow")).toBe("POST");
+
+      // POST /model invalid body -> 400
+      const emptyBody = await fetch(`${srv.url}/api/panes/m1/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(emptyBody.status).toBe(400);
+
+      // POST /model unknown pane -> 404
+      const missingPost = await fetch(`${srv.url}/api/panes/nope/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ effort: "xhigh" }),
+      });
+      expect(missingPost.status).toBe(404);
+
+      // POST /model busy pane -> 409
+      const busyPost = await fetch(`${srv.url}/api/panes/m-busy/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ effort: "xhigh" }),
+      });
+      expect(busyPost.status).toBe(409);
+
+      // POST /model valid effort -> 200 with confirmed runs
+      const okPost = await fetch(`${srv.url}/api/panes/m1/model`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ effort: "xhigh" }),
+      });
+      expect(okPost.status).toBe(200);
+      const okJson = (await okPost.json()) as { ok: boolean; confirmed: boolean; runs?: { effort?: string } };
+      expect(okJson.ok).toBe(true);
+      expect(okJson.confirmed).toBe(true);
+      expect(okJson.runs?.effort).toBe("xhigh");
+    } finally {
+      srv.stop();
+      fakeDaemon.stop(true);
     }
   });
 });

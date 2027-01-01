@@ -2,7 +2,8 @@ import { basename } from "node:path";
 import type { Agent, Asked, Claim, Records, Running } from "../vendor/ovis/packages/agents/agent.ts";
 import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
 import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
-import type { Detail, Entry, Task } from "../vendor/ovis/packages/wire/v1.ts";
+import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
+import type { Detail, Entry, ModelChange, Runs, Task } from "../vendor/ovis/packages/wire/v1.ts";
 import {
   type MuxerClientLike,
   MuxerClientError,
@@ -19,6 +20,10 @@ import type {
   ChatTask,
   CommandsResponse,
   HealthResponse,
+  ModelChangeRequest,
+  ModelChangeResponse,
+  ModelChoiceItem,
+  ModelsResponse,
   PanesResponse,
   PaneStatus,
   PaneSummary,
@@ -36,6 +41,14 @@ const MAX_TASKS = 20;
 const MAX_HELPER_META_CACHE = 100;
 const COMMANDS_CACHE_TTL_MS = 30_000;
 const MAX_COMMANDS_CACHE = 64;
+const DEFAULT_MODEL_POLL_MAX = 12;
+const DEFAULT_MODEL_POLL_MS = 180;
+
+export interface ChatServiceOptions {
+  resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
+  modelPollMs?: number;
+  modelPollMax?: number;
+}
 
 interface CachedTranscript {
   recordPath: string;
@@ -424,14 +437,51 @@ function extractRuns(rawRuns: { model?: { id: string; name: string }; effort?: s
   return Object.keys(runs).length > 0 ? runs : undefined;
 }
 
+function mergeLiveRuns(
+  agent: Agent | undefined,
+  screen: string,
+  recorded?: ChatRuns,
+): ChatRuns | undefined {
+  if (!agent?.runs || !screen) {
+    return extractRuns(recorded);
+  }
+  let live: Runs | undefined;
+  try {
+    live = agent.runs(screen, (recorded ?? {}) as Runs);
+  } catch {
+    return extractRuns(recorded);
+  }
+  if (!live || typeof live !== "object") {
+    return extractRuns(recorded);
+  }
+  const merged: ChatRuns = {
+    ...(recorded ?? {}),
+    ...(live.model ? { model: live.model } : {}),
+    ...(live.effort !== undefined ? { effort: live.effort } : {}),
+    ...(live.context
+      ? { context: live.context }
+      : recorded?.context !== undefined
+        ? { context: recorded.context }
+        : {}),
+    ...(live.plans !== undefined ? { plans: live.plans } : {}),
+  };
+  return extractRuns(merged);
+}
+
 export class ChatService {
   readonly #muxer: MuxerClientLike;
+  readonly #resolveAgent: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
+  readonly #modelPollMs: number;
+  readonly #modelPollMax: number;
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
 
-  constructor(muxer: MuxerClientLike) {
+  constructor(muxer: MuxerClientLike, options: ChatServiceOptions = {}) {
     this.#muxer = muxer;
+    this.#resolveAgent = options.resolveAgent ?? identifyAgent;
+    this.#modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
+    this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
   }
 
   async health(): Promise<HealthResponse> {
@@ -469,7 +519,7 @@ export class ChatService {
 
     const panes = await Promise.all(
       tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
-        const { info, agent } = identifyAgent(tab);
+        const { info, agent } = this.#resolveAgent(tab);
         const hasTranscript = await this.#hasAnyTranscript(tab, agent);
         const status = deriveStatus(tab, agent);
         return {
@@ -523,7 +573,7 @@ export class ChatService {
       // 501 Not Implemented or transient capture miss: proceed with empty screen
     }
 
-    const { info, agent } = identifyAgent(tab);
+    const { info, agent } = this.#resolveAgent(tab);
     let question: PendingQuestion | null = null;
     if (agent?.question && screen) {
       try {
@@ -564,12 +614,14 @@ export class ChatService {
     }
 
     if (!agent?.records) {
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
         pane: basePane(false),
         from: "none",
         reason: "unsupported_agent",
         conversation: null,
         entries: [],
+        ...(liveRuns ? { runs: liveRuns } : {}),
         question,
         updated_at: Date.now(),
       };
@@ -577,12 +629,14 @@ export class ChatService {
 
     const recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
     if (!recordPath) {
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
         pane: basePane(false),
         from: "none",
         reason: "no_transcript",
         conversation: null,
         entries: [],
+        ...(liveRuns ? { runs: liveRuns } : {}),
         question,
         updated_at: Date.now(),
       };
@@ -594,23 +648,27 @@ export class ChatService {
     ]);
 
     if (!parsed) {
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
       return {
         pane: basePane(false),
         from: "none",
         reason: "unreadable_transcript",
         conversation: null,
         entries: [],
+        ...(liveRuns ? { runs: liveRuns } : {}),
         question,
         updated_at: Date.now(),
       };
     }
+
+    const mergedRuns = mergeLiveRuns(agent, screen, parsed.runs);
 
     return {
       pane: basePane(true),
       from: "record",
       conversation: basename(recordPath),
       entries: parsed.entries,
-      ...(parsed.runs ? { runs: parsed.runs } : {}),
+      ...(mergedRuns ? { runs: mergedRuns } : {}),
       ...(workData.tasks ? { tasks: workData.tasks } : {}),
       ...(workData.plan ? { plan: workData.plan } : {}),
       question,
@@ -639,7 +697,7 @@ export class ChatService {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
     }
 
-    const { info, agent } = identifyAgent(tab);
+    const { info, agent } = this.#resolveAgent(tab);
     if (!info || !agent?.records?.helper) {
       throw new ChatServiceError(404, "Subagent transcripts are not supported for this pane");
     }
@@ -721,7 +779,7 @@ export class ChatService {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
     }
 
-    const { agent } = identifyAgent(tab);
+    const { agent } = this.#resolveAgent(tab);
     if (!agent?.commands) {
       return { commands: [] };
     }
@@ -757,6 +815,249 @@ export class ChatService {
     }
     this.#commandsCache.set(cacheKey, { at: now, commands });
     return { commands };
+  }
+
+  async listModels(tabId: string): Promise<ModelsResponse> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = this.#resolveAgent(tab);
+    if (!agent?.models) {
+      return { supported: false, models: [] };
+    }
+
+    let listed: ModelChoiceItem[] | null = null;
+    try {
+      listed = await agent.models.list();
+    } catch {
+      listed = null;
+    }
+
+    return {
+      supported: true,
+      models: Array.isArray(listed) ? listed : [],
+      ...(agent.models.keeps ? { keeps: true } : {}),
+    };
+  }
+
+  async changeModel(tabId: string, req: ModelChangeRequest): Promise<ModelChangeResponse> {
+    if (
+      (req.model !== undefined && typeof req.model !== "string") ||
+      (req.effort !== undefined && typeof req.effort !== "string")
+    ) {
+      throw new ChatServiceError(400, "Fields `model` and `effort` must be strings.");
+    }
+    const requestedModel = typeof req.model === "string" ? req.model.trim() : "";
+    const requestedEffort = typeof req.effort === "string" ? req.effort.trim() : "";
+    if (Boolean(requestedModel) === Boolean(requestedEffort)) {
+      throw new ChatServiceError(400, "Provide exactly one of `model` or `effort`.");
+    }
+
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = this.#resolveAgent(tab);
+    if (!agent?.models) {
+      throw new ChatServiceError(400, "Model switching is not supported for this agent.");
+    }
+
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError) {
+        if (error.kind === "not_found") {
+          throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+        }
+        if (error.kind === "offline") {
+          throw new ChatServiceError(503, error.message);
+        }
+      }
+      screen = "";
+    }
+
+    let hasQuestion = false;
+    if (agent.question && screen) {
+      try {
+        const asked = agent.question(screen);
+        hasQuestion = Boolean(asked && typeof asked === "object");
+      } catch {
+        hasQuestion = false;
+      }
+    }
+
+    const status = deriveStatus(tab, agent, screen, hasQuestion);
+    if (status === "working" || status === "blocked") {
+      throw new ChatServiceError(
+        409,
+        "Wait for the current turn to finish before switching model or effort.",
+      );
+    }
+
+    let models: ModelChoiceItem[] | null = null;
+    try {
+      models = await agent.models.list();
+    } catch {
+      models = null;
+    }
+    if (!models || models.length === 0) {
+      throw new ChatServiceError(502, "Model list is currently unavailable for this agent.");
+    }
+
+    // Resolve current runs from cached/active transcript merged with live screen readout
+    let recordedRuns: ChatRuns | undefined;
+    if (agent.records) {
+      const cached = this.#cache.get(tab.id);
+      let recordPath: string | null =
+        cached && cached.agentId === agent.id && cached.cwd === tab.cwd ? cached.recordPath : null;
+      if (!recordPath) {
+        recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
+      }
+      if (recordPath) {
+        const stretch = await agent.records.read(recordPath).catch(() => null);
+        recordedRuns = extractRuns(stretch?.runs);
+      }
+    }
+    const currentRuns = mergeLiveRuns(agent, screen, recordedRuns);
+
+    let chosenModel: ModelChoiceItem | undefined;
+    if (requestedModel) {
+      chosenModel = models.find((m) => m.id === requestedModel);
+      if (!chosenModel) {
+        throw new ChatServiceError(400, `Unknown model: ${requestedModel}`);
+      }
+    } else {
+      const activeModel = currentRuns ? listedAs(models, currentRuns as Runs) : undefined;
+      if (activeModel) {
+        if (!activeModel.efforts.includes(requestedEffort)) {
+          throw new ChatServiceError(
+            400,
+            `Unsupported effort "${requestedEffort}" for ${activeModel.name}.`,
+          );
+        }
+      } else if (!models.some((m) => m.efforts.includes(requestedEffort))) {
+        throw new ChatServiceError(400, `Unsupported effort: ${requestedEffort}`);
+      }
+    }
+
+    const changeObj: ModelChange = requestedModel
+      ? { request: crypto.randomUUID(), program: agent.id, model: requestedModel }
+      : { request: crypto.randomUUID(), program: agent.id, effort: requestedEffort };
+    const typed = agent.models.change(changeObj, (currentRuns ?? {}) as Runs, models);
+
+    try {
+      await this.#muxer.sendInput(tabId, { text: typed.words, submit: true });
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+
+    let latestScreen = screen;
+    let confirmed = false;
+    let lastPressKey = "";
+
+    for (let step = 0; step < this.#modelPollMax; step++) {
+      await Bun.sleep(this.#modelPollMs);
+      try {
+        latestScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch (error) {
+        if (
+          error instanceof MuxerClientError &&
+          (error.kind === "offline" || error.kind === "not_found")
+        ) {
+          break;
+        }
+        continue;
+      }
+
+      const plainNormalized = Bun.stripANSI(latestScreen).replace(/\s+/g, " ");
+      if (typed.done.test(plainNormalized)) {
+        confirmed = true;
+        break;
+      }
+
+      if (typed.press) {
+        let press = null;
+        try {
+          press = typed.press(latestScreen);
+        } catch {
+          press = null;
+        }
+        if (press) {
+          const pressKey =
+            "text" in press ? `t:${press.at}:${press.text}` : `k:${press.at}:${press.key}`;
+          if (pressKey !== lastPressKey) {
+            lastPressKey = pressKey;
+            if ("text" in press) {
+              await this.#muxer.sendInput(tabId, { text: press.text }).catch((e) => {
+                throw this.#mapMuxerError(e);
+              });
+            } else {
+              const norm = normalizeMuxerKey(press.key);
+              if (norm) {
+                await this.#muxer.sendInput(tabId, { keys: [norm] }).catch((e) => {
+                  throw this.#mapMuxerError(e);
+                });
+              } else {
+                await this.#muxer.sendInput(tabId, { text: press.key }).catch((e) => {
+                  throw this.#mapMuxerError(e);
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let baseRuns: ChatRuns | undefined = currentRuns;
+    if (confirmed) {
+      if (chosenModel) {
+        const nextEffort =
+          currentRuns?.effort && chosenModel.efforts.includes(currentRuns.effort)
+            ? currentRuns.effort
+            : chosenModel.usual;
+        baseRuns = {
+          ...(currentRuns ?? {}),
+          model: { id: chosenModel.id, name: chosenModel.name },
+          effort: chosenModel.efforts.length > 0 ? nextEffort : null,
+        };
+      } else if (requestedEffort) {
+        baseRuns = {
+          ...(currentRuns ?? {}),
+          effort: requestedEffort,
+        };
+      }
+    }
+    const nextRuns = mergeLiveRuns(agent, latestScreen, baseRuns);
+
+    return {
+      ok: true,
+      confirmed,
+      ...(nextRuns ? { runs: nextRuns } : {}),
+    };
   }
 
   async sendMessage(tabId: string, text: string): Promise<{ ok: true }> {
@@ -968,7 +1269,7 @@ export class ChatService {
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) throw new ChatServiceError(404, `Pane not found: ${tabId}`);
 
-    const { agent } = identifyAgent(tab);
+    const { agent } = this.#resolveAgent(tab);
     let screen = "";
     try {
       screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;

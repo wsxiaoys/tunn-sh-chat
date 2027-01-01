@@ -179,3 +179,27 @@ export interface SlashCommand {
 export interface CommandsResponse {
   commands: SlashCommand[];
 }
+
+export interface ModelChoiceItem {
+  id: string;
+  name: string;
+  efforts: string[];
+  usual: string | null;
+}
+
+export interface ModelsResponse {
+  supported: boolean;
+  models: ModelChoiceItem[];
+  keeps?: boolean;
+}
+
+export interface ModelChangeRequest {
+  model?: string;
+  effort?: string;
+}
+
+export interface ModelChangeResponse {
+  ok: true;
+  confirmed: boolean;
+  runs?: ChatRuns;
+}
