@@ -2,12 +2,16 @@ import { describe, expect, it } from "bun:test";
 import type { ChatEntry } from "../src/types.ts";
 import {
   extractThoughtPreview,
+  formatDisplayPath,
   formatDuration,
   formatTokens,
+  formatToolSummary,
   groupTimelineEntries,
   shouldClampThinkingText,
   shouldClampUserText,
   summarizeWorkGroup,
+  TIMELINE_WINDOW_SIZE,
+  windowTimelineBlocks,
 } from "../web/src/work-groups.ts";
 
 describe("groupTimelineEntries", () => {
@@ -153,5 +157,86 @@ describe("formatting and clamping helpers", () => {
   it("extracts cleaned single-line thought previews", () => {
     expect(extractThoughtPreview("   \n- **Check** `api.ts` routes\nnext line")).toBe("Check api.ts routes");
     expect(extractThoughtPreview("a".repeat(200), 20)).toBe(`${"a".repeat(19)}…`);
+  });
+});
+
+describe("formatDisplayPath & formatToolSummary", () => {
+  it("formats cwd-relative paths cleanly", () => {
+    expect(
+      formatDisplayPath("/home/dev/fct/repos/tunn-sh-chat/web/src/App.tsx", "/home/dev/fct/repos/tunn-sh-chat"),
+    ).toBe("web/src/App.tsx");
+    expect(
+      formatDisplayPath("/home/dev/fct/repos/tunn-sh-chat/tasks/555/brief.md", "/home/dev/fct/repos/tunn-sh-chat/"),
+    ).toBe("tasks/555/brief.md");
+    expect(formatDisplayPath("/home/dev/fct", "/home/dev/fct")).toBe(".");
+  });
+
+  it("shortens home directory prefixes to ~/ and falls back cleanly for non-matching paths", () => {
+    expect(formatDisplayPath("/home/dev/.config/tunn.sh/NOTES.md", "/home/dev/fct/repos/tunn-sh-chat")).toBe(
+      "~/.config/tunn.sh/NOTES.md",
+    );
+    expect(formatDisplayPath("/Users/alice/work/app/src/index.ts", "/Users/alice/other")).toBe(
+      "~/work/app/src/index.ts",
+    );
+    expect(
+      formatDisplayPath(
+        "/home/dev/very/deep/nested/workspace/subdirectory/components/PlanStrip.tsx",
+        "/tmp/other",
+      ),
+    ).toBe("~/…/components/PlanStrip.tsx");
+    expect(
+      formatDisplayPath("/var/lib/containers/storage/volumes/project-data/config.json", "/home/dev/app"),
+    ).toBe("…/project-data/config.json");
+    expect(formatDisplayPath("web/src/Timeline.tsx", "/home/dev/app")).toBe("web/src/Timeline.tsx");
+    expect(formatDisplayPath("   ")).toBe("");
+  });
+
+  it("formats tool summaries when they represent paths while preserving shell commands", () => {
+    const cwd = "/home/dev/fct/repos/tunn-sh-chat";
+    expect(formatToolSummary(`${cwd}/web/src/PlanStrip.tsx`, `${cwd}/web/src/PlanStrip.tsx`, cwd)).toBe(
+      "web/src/PlanStrip.tsx",
+    );
+    expect(formatToolSummary("", `${cwd}/src/server.ts`, cwd)).toBe("src/server.ts");
+    expect(formatToolSummary("bun test --watch", null, cwd)).toBe("bun test --watch");
+  });
+});
+
+describe("windowTimelineBlocks", () => {
+  it("returns all blocks when count is within the window", () => {
+    const entries: ChatEntry[] = Array.from({ length: 12 }, (_, i) => ({
+      type: "text",
+      id: `e-${i}`,
+      at: i * 1_000,
+      text: `msg ${i}`,
+    }));
+    const blocks = groupTimelineEntries(entries, "idle");
+    const result = windowTimelineBlocks(blocks, TIMELINE_WINDOW_SIZE);
+    expect(result.hiddenCount).toBe(0);
+    expect(result.visible).toHaveLength(12);
+  });
+
+  it("slices the latest 40 blocks initially and expands cleanly on show-more", () => {
+    const entries: ChatEntry[] = Array.from({ length: 95 }, (_, i) => ({
+      type: "text",
+      id: `e-${i}`,
+      at: i * 1_000,
+      text: `msg ${i}`,
+    }));
+    const blocks = groupTimelineEntries(entries, "idle");
+
+    const initial = windowTimelineBlocks(blocks, TIMELINE_WINDOW_SIZE);
+    expect(initial.visible).toHaveLength(40);
+    expect(initial.hiddenCount).toBe(55);
+    expect(initial.visible[0]?.key).toBe("e-55");
+    expect(initial.visible.at(-1)?.key).toBe("e-94");
+
+    const expanded = windowTimelineBlocks(blocks, TIMELINE_WINDOW_SIZE * 2);
+    expect(expanded.visible).toHaveLength(80);
+    expect(expanded.hiddenCount).toBe(15);
+    expect(expanded.visible[0]?.key).toBe("e-15");
+
+    const all = windowTimelineBlocks(blocks, TIMELINE_WINDOW_SIZE * 3);
+    expect(all.visible).toHaveLength(95);
+    expect(all.hiddenCount).toBe(0);
   });
 });

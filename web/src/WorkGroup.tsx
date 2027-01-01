@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
-import { ChevronIcon, SpinnerIcon } from "./Icons.tsx";
+import React, { useEffect, useState } from "react";
+import { ChevronIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { ToolRow } from "./ToolRow.tsx";
 import {
+  formatDisplayPath,
   formatDuration,
   shouldClampThinkingText,
   summarizeWorkGroup,
@@ -31,73 +32,117 @@ function ThinkingStep({ text }: { text: string }) {
   );
 }
 
-export function WorkGroup({
-  entries,
-  active,
-}: {
-  entries: readonly WorkItemEntry[];
-  active: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!active) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-
-  const summary = summarizeWorkGroup(entries, active, nowMs);
-
-  return (
-    <div className={`work-group${open ? " open" : ""}${active ? " active" : ""}`}>
-      <button
-        type="button"
-        className="work-group-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <ChevronIcon open={open} size={13} />
-        {active ? (
-          <SpinnerIcon size={13} className="work-spinner-icon" />
-        ) : summary.hasError ? (
-          <span className="work-err-dot" aria-hidden="true" />
-        ) : null}
-        <span className="work-group-label">{summary.label}</span>
-        {!open && summary.preview && (
-          <span className="work-group-preview">{summary.preview}</span>
-        )}
-        {summary.durationSec !== null && (
-          <span className="work-group-duration">{formatDuration(summary.durationSec)}</span>
-        )}
-      </button>
-
-      {open && (
-        <div className="work-group-body">
-          {entries.map((entry) => {
-            if (entry.type === "thinking") {
-              return <ThinkingStep key={entry.id} text={entry.text} />;
-            }
-            if (entry.type === "tool") {
-              return <ToolRow key={entry.id} entry={entry} />;
-            }
-            if (entry.type === "files" && entry.changed.length > 0) {
-              return (
-                <div key={entry.id} className="files-row compact">
-                  <span>Modified:</span>
-                  {entry.changed.map((file, idx) => (
-                    <span key={idx} className="file-tag">
-                      {file.split("/").pop() || file}
-                    </span>
-                  ))}
-                </div>
-              );
-            }
-            return null;
-          })}
-        </div>
-      )}
-    </div>
-  );
+function areWorkEntriesEqual(
+  a: readonly WorkItemEntry[],
+  b: readonly WorkItemEntry[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x === y) continue;
+    if (x.id !== y.id || x.type !== y.type || x.at !== y.at) return false;
+    if (x.type === "thinking" && y.type === "thinking") {
+      if (x.text !== y.text) return false;
+    } else if (x.type === "tool" && y.type === "tool") {
+      if (
+        x.name !== y.name ||
+        x.summary !== y.summary ||
+        x.ok !== y.ok ||
+        x.detail !== y.detail ||
+        x.tool_detail?.output !== y.tool_detail?.output ||
+        x.tool_detail?.diff !== y.tool_detail?.diff ||
+        x.tool_detail?.path !== y.tool_detail?.path
+      ) {
+        return false;
+      }
+    } else if (x.type === "files" && y.type === "files") {
+      if (x.changed.length !== y.changed.length) return false;
+      for (let j = 0; j < x.changed.length; j++) {
+        if (x.changed[j] !== y.changed[j]) return false;
+      }
+    }
+  }
+  return true;
 }
+
+export const WorkGroup = React.memo(
+  function WorkGroup({
+    entries,
+    active,
+    cwd,
+  }: {
+    entries: readonly WorkItemEntry[];
+    active: boolean;
+    cwd?: string | null;
+  }) {
+    const [open, setOpen] = useState(false);
+    const [nowMs, setNowMs] = useState(() => Date.now());
+
+    useEffect(() => {
+      if (!active) return;
+      setNowMs(Date.now());
+      const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+      return () => window.clearInterval(timer);
+    }, [active]);
+
+    const summary = summarizeWorkGroup(entries, active, nowMs);
+
+    return (
+      <div className={`work-group${open ? " open" : ""}${active ? " active" : ""}`}>
+        <button
+          type="button"
+          className="work-group-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <ChevronIcon open={open} size={13} />
+          {active ? (
+            <SpinnerIcon size={13} className="work-spinner-icon" />
+          ) : summary.hasError ? (
+            <span className="work-err-dot" aria-hidden="true" />
+          ) : null}
+          <span className="work-group-label">{summary.label}</span>
+          {!open && summary.preview && (
+            <span className="work-group-preview">{summary.preview}</span>
+          )}
+          {summary.durationSec !== null && (
+            <span className="work-group-duration">{formatDuration(summary.durationSec)}</span>
+          )}
+        </button>
+
+        {open && (
+          <div className="work-group-body">
+            {entries.map((entry) => {
+              if (entry.type === "thinking") {
+                return <ThinkingStep key={entry.id} text={entry.text} />;
+              }
+              if (entry.type === "tool") {
+                return <ToolRow key={entry.id} entry={entry} cwd={cwd} />;
+              }
+              if (entry.type === "files" && entry.changed.length > 0) {
+                return (
+                  <div key={entry.id} className="files-row compact">
+                    <FileIcon size={13} className="files-row-icon" />
+                    <span className="files-row-label">Edited</span>
+                    {entry.changed.map((file, idx) => (
+                      <span key={idx} className="file-tag" title={file}>
+                        {formatDisplayPath(file, cwd)}
+                      </span>
+                    ))}
+                  </div>
+                );
+              }
+              return null;
+            })}
+          </div>
+        )}
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.active === next.active &&
+    prev.cwd === next.cwd &&
+    areWorkEntriesEqual(prev.entries, next.entries),
+);

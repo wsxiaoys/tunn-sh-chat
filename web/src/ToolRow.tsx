@@ -1,6 +1,7 @@
-import { useState } from "react";
+import React, { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
 import { CheckIcon, ChevronIcon, SpinnerIcon, ToolCategoryIcon, XIcon } from "./Icons.tsx";
+import { formatToolSummary } from "./work-groups.ts";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
 
@@ -27,7 +28,36 @@ function DiffBlock({ diff }: { diff: string }) {
   );
 }
 
-export function ToolRow({ entry }: { entry: ToolEntry; compact?: boolean }) {
+function areToolPropsEqual(
+  prev: { entry: ToolEntry; cwd?: string | null; compact?: boolean },
+  next: { entry: ToolEntry; cwd?: string | null; compact?: boolean },
+): boolean {
+  if (prev.cwd !== next.cwd || prev.compact !== next.compact) return false;
+  const a = prev.entry;
+  const b = next.entry;
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.summary === b.summary &&
+    a.ok === b.ok &&
+    a.detail === b.detail &&
+    a.tool_detail?.command === b.tool_detail?.command &&
+    a.tool_detail?.path === b.tool_detail?.path &&
+    a.tool_detail?.diff === b.tool_detail?.diff &&
+    a.tool_detail?.args_preview === b.tool_detail?.args_preview &&
+    a.tool_detail?.output === b.tool_detail?.output
+  );
+}
+
+export const ToolRow = React.memo(function ToolRow({
+  entry,
+  cwd,
+}: {
+  entry: ToolEntry;
+  cwd?: string | null;
+  compact?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const detail = entry.tool_detail;
   const expandable = Boolean(
@@ -35,6 +65,8 @@ export function ToolRow({ entry }: { entry: ToolEntry; compact?: boolean }) {
   );
 
   const stateClass = entry.ok === true ? "ok" : entry.ok === false ? "fail" : "pending";
+  const displaySummary =
+    formatToolSummary(entry.summary, detail?.path, cwd) || detail?.command || "";
 
   return (
     <div className="tool-row">
@@ -47,7 +79,9 @@ export function ToolRow({ entry }: { entry: ToolEntry; compact?: boolean }) {
       >
         <ToolCategoryIcon name={entry.name} size={14} className="tool-cat-icon" />
         <span className="tool-name">{entry.name}</span>
-        <span className="tool-summary">{entry.summary || detail?.path || detail?.command || ""}</span>
+        <span className="tool-summary" title={detail?.path || entry.summary || undefined}>
+          {displaySummary}
+        </span>
         <span className="tool-right">
           <span className={`tool-state ${stateClass}`} aria-hidden="true">
             {entry.ok === true ? (
@@ -73,4 +107,4 @@ export function ToolRow({ entry }: { entry: ToolEntry; compact?: boolean }) {
       )}
     </div>
   );
-}
+}, areToolPropsEqual);

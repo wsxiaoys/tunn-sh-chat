@@ -251,3 +251,81 @@ export function summarizeWorkGroup(
     thoughtCount: thoughts.length,
   };
 }
+
+export const TIMELINE_WINDOW_SIZE = 40;
+
+export interface WindowedTimelineBlocks {
+  visible: TimelineBlock[];
+  hiddenCount: number;
+}
+
+export function windowTimelineBlocks(
+  blocks: readonly TimelineBlock[],
+  visibleCount = TIMELINE_WINDOW_SIZE,
+): WindowedTimelineBlocks {
+  const count = Math.max(0, Math.floor(visibleCount));
+  if (blocks.length <= count) {
+    return { visible: [...blocks], hiddenCount: 0 };
+  }
+  const hiddenCount = blocks.length - count;
+  return {
+    visible: blocks.slice(hiddenCount),
+    hiddenCount,
+  };
+}
+
+const HOME_PREFIX_RE = /^(?:\/home\/[^/]+|\/Users\/[^/]+)(\/.*)?$/;
+
+export function formatDisplayPath(rawPath: string, cwd?: string | null): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+
+  const cleanCwd = cwd?.trim().replace(/\/+$/, "") ?? "";
+  if (cleanCwd) {
+    if (trimmed === cleanCwd) return ".";
+    const prefix = `${cleanCwd}/`;
+    if (trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length);
+    }
+  }
+
+  const homeMatch = HOME_PREFIX_RE.exec(trimmed);
+  if (homeMatch) {
+    const rest = homeMatch[1] ?? "";
+    const homeShort = rest ? `~${rest}` : "~";
+    if (homeShort.length > 56) {
+      const segs = rest.split("/").filter(Boolean);
+      if (segs.length > 3) {
+        return `~/…/${segs.slice(-2).join("/")}`;
+      }
+    }
+    return homeShort;
+  }
+
+  if (trimmed.startsWith("/") && trimmed.length > 48) {
+    const segs = trimmed.split("/").filter(Boolean);
+    if (segs.length > 2) {
+      return `…/${segs.slice(-2).join("/")}`;
+    }
+  }
+
+  return trimmed;
+}
+
+export function formatToolSummary(
+  summary: string,
+  detailPath?: string | null,
+  cwd?: string | null,
+): string {
+  const raw = summary.trim();
+  if (!raw) {
+    return detailPath ? formatDisplayPath(detailPath, cwd) : "";
+  }
+  if (detailPath && raw === detailPath.trim()) {
+    return formatDisplayPath(raw, cwd);
+  }
+  if ((raw.startsWith("/") || raw.startsWith("~/")) && !/\s/.test(raw)) {
+    return formatDisplayPath(raw, cwd);
+  }
+  return raw;
+}
