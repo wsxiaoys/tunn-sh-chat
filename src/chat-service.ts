@@ -68,6 +68,26 @@ interface CachedTranscript {
   recordPath: string;
   agentId: string;
   cwd: string;
+  pid: number;
+  proven: boolean;
+}
+
+type ResolvedRecord =
+  | { kind: "record"; path: string }
+  | { kind: "fresh"; begun: string | null }
+  | { kind: "none" };
+
+function pidOf(tab: MuxerTab): number {
+  return tab.foreground?.pid ?? 0;
+}
+
+function matchesCachedTab(
+  cached: CachedTranscript | undefined,
+  agentId: string,
+  tab: MuxerTab,
+): cached is CachedTranscript {
+  if (!cached) return false;
+  return cached.agentId === agentId && cached.cwd === tab.cwd && cached.pid === pidOf(tab);
 }
 
 interface CachedHelperMeta {
@@ -348,12 +368,109 @@ function scoreShownAgainstScreen(shown: readonly string[], plainScreen: string):
   return score;
 }
 
-function extractPathFromClaim(claim: Claim): { exact?: string; among?: readonly string[] } {
-  if (typeof claim === "string") return { exact: claim };
-  if (!claim || typeof claim !== "object") return {};
-  if ("path" in claim && typeof claim.path === "string") return { exact: claim.path };
-  if ("among" in claim && Array.isArray(claim.among)) return { among: claim.among };
-  return {};
+type ClaimLike = Claim | { hint?: string | undefined };
+
+interface ParsedClaim {
+  kind: "exact" | "begun" | "conflict" | "among" | "hint" | "none";
+  path?: string;
+  begun?: string;
+  among?: readonly string[];
+  hint?: string;
+}
+
+function parseClaim(claim: ClaimLike): ParsedClaim {
+  if (claim === null) return { kind: "conflict" };
+  if (claim === undefined) return { kind: "none" };
+  if (typeof claim === "string") {
+    return claim ? { kind: "exact", path: claim } : { kind: "none" };
+  }
+  if (typeof claim !== "object") return { kind: "none" };
+  if ("path" in claim && typeof claim.path === "string" && claim.path) {
+    return { kind: "exact", path: claim.path };
+  }
+  if ("begun" in claim && typeof claim.begun === "string") {
+    return { kind: "begun", begun: claim.begun };
+  }
+  if ("among" in claim && Array.isArray(claim.among)) {
+    return { kind: "among", among: claim.among };
+  }
+  if ("hint" in claim) {
+    return typeof claim.hint === "string" && claim.hint
+      ? { kind: "hint", hint: claim.hint }
+      : { kind: "none" };
+  }
+  return { kind: "none" };
+}
+
+function stripComposerDraft(text: string, rawDraft: string): string {
+  const draft = Bun.stripANSI(rawDraft).trim();
+  if (!draft || draft.length < 4) return text;
+  const directIdx = text.lastIndexOf(draft);
+  if (directIdx >= 0) {
+    return text.slice(0, directIdx) + text.slice(directIdx + draft.length);
+  }
+  const draftLines = draft
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 4);
+  if (draftLines.length === 0) return text;
+  let out = text;
+  let limit = out.length;
+  for (let i = draftLines.length - 1; i >= 0; i--) {
+    const part = draftLines[i]!;
+    const idx = out.lastIndexOf(part, limit);
+    if (idx >= 0) {
+      out = out.slice(0, idx) + out.slice(idx + part.length);
+      limit = idx;
+    }
+  }
+  return out;
+}
+
+function prepareScreenForMatch(agent: Agent, plainScreen: string): string {
+  if (!plainScreen) return "";
+  let text = plainScreen;
+  if (agent.since) {
+    try {
+      const sliced = agent.since(text);
+      if (typeof sliced === "string") {
+        text = sliced;
+      }
+    } catch {
+      // keep text
+    }
+  }
+
+  let draft: string | null | undefined = null;
+  if (agent.written) {
+    try {
+      draft = agent.written(plainScreen);
+    } catch {
+      draft = null;
+    }
+  }
+  if ((draft === null || draft === undefined) && agent.typed) {
+    try {
+      draft = agent.typed(plainScreen);
+    } catch {
+      draft = null;
+    }
+  }
+  if (draft) {
+    text = stripComposerDraft(text, draft);
+  }
+
+  if (agent.said) {
+    try {
+      const filtered = agent.said(text);
+      if (typeof filtered === "string") {
+        text = filtered;
+      }
+    } catch {
+      // keep text
+    }
+  }
+  return text;
 }
 
 function truncateText(text: string, maxChars: number): { value: string; truncated: boolean } {
@@ -800,6 +917,7 @@ export class ChatService {
       };
     }
 
+    this.#pruneCache(tabsRes.tabs);
     const nowMs = this.#now().getTime();
     const panes = await Promise.all(
       tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
@@ -847,6 +965,7 @@ export class ChatService {
       throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
     }
 
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -935,8 +1054,29 @@ export class ChatService {
       };
     }
 
-    const recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
-    if (!recordPath) {
+    const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+    if (resolved.kind === "fresh") {
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      return {
+        pane: basePane(false, status),
+        from: "record",
+        conversation: resolved.begun ? basename(resolved.begun) : null,
+        entries: [],
+        ...(liveRuns ? { runs: liveRuns } : {}),
+        question,
+        ...(suggestion ? { suggestion } : {}),
+        updated_at: Date.now(),
+      };
+    }
+
+    if (resolved.kind === "none") {
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -958,6 +1098,7 @@ export class ChatService {
       };
     }
 
+    const recordPath = resolved.path;
     const [parsed, workData] = await Promise.all([
       this.#readTranscript(agent.records, recordPath, tab.cwd),
       this.#collectWork(agent.records, recordPath, tab.cwd),
@@ -1028,6 +1169,7 @@ export class ChatService {
       throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
     }
 
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -1038,19 +1180,14 @@ export class ChatService {
       throw new ChatServiceError(404, "Subagent transcripts are not supported for this pane");
     }
 
-    const cached = this.#cache.get(tab.id);
-    let recordPath: string | null =
-      cached && cached.agentId === agent.id && cached.cwd === tab.cwd ? cached.recordPath : null;
-
-    if (!recordPath) {
-      let screen = "";
-      try {
-        screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
-      } catch {
-        screen = "";
-      }
-      recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch {
+      screen = "";
     }
+    const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+    const recordPath = resolved.kind === "record" ? resolved.path : null;
 
     if (!recordPath) {
       throw new ChatServiceError(404, `No parent transcript found for pane: ${tabId}`);
@@ -1115,6 +1252,7 @@ export class ChatService {
       throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
     }
 
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -1127,20 +1265,28 @@ export class ChatService {
 
     const running = runningOf(tab);
     const cwd = running.folder || "";
-    const cacheKey = `${tab.id}\0${agent.id}\0${cwd}`;
+    const pid = pidOf(tab);
+    const cachedTranscript = this.#cache.get(tab.id);
+    let recordPath: string | undefined;
+    if (agent.records && matchesCachedTab(cachedTranscript, agent.id, tab)) {
+      let screen = "";
+      try {
+        screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch {
+        screen = "";
+      }
+      const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+      if (resolved.kind === "record") {
+        recordPath = resolved.path;
+      }
+    }
+
+    const cacheKey = `${tab.id}\0${agent.id}\0${cwd}\0${pid}\0${recordPath ?? ""}`;
     const now = Date.now();
     const cachedCommands = this.#commandsCache.get(cacheKey);
     if (cachedCommands && now - cachedCommands.at < COMMANDS_CACHE_TTL_MS) {
       return { commands: cachedCommands.commands };
     }
-
-    const cachedTranscript = this.#cache.get(tab.id);
-    const recordPath =
-      cachedTranscript &&
-      cachedTranscript.agentId === agent.id &&
-      cachedTranscript.cwd === tab.cwd
-        ? cachedTranscript.recordPath
-        : undefined;
 
     let rawCommands;
     try {
@@ -1169,6 +1315,7 @@ export class ChatService {
       throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
     }
 
+    this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -1216,6 +1363,7 @@ export class ChatService {
       throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
     }
 
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -1251,7 +1399,16 @@ export class ChatService {
       }
     }
 
-    const workActivity = await this.#cachedWorkActivity(tab, agent);
+    let resolvedRecordPath: string | null = null;
+    if (agent.records) {
+      const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+      if (resolved.kind === "record") {
+        resolvedRecordPath = resolved.path;
+      }
+    }
+    const workActivity = resolvedRecordPath && agent.records?.work
+      ? (await agent.records.work(resolvedRecordPath, false).catch(() => null))?.activity
+      : undefined;
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion,
@@ -1276,19 +1433,11 @@ export class ChatService {
       throw new ChatServiceError(502, "Model list is currently unavailable for this agent.");
     }
 
-    // Resolve current runs from cached/active transcript merged with live screen readout
+    // Resolve current runs from active transcript merged with live screen readout
     let recordedRuns: ChatRuns | undefined;
-    if (agent.records) {
-      const cached = this.#cache.get(tab.id);
-      let recordPath: string | null =
-        cached && cached.agentId === agent.id && cached.cwd === tab.cwd ? cached.recordPath : null;
-      if (!recordPath) {
-        recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
-      }
-      if (recordPath) {
-        const stretch = await agent.records.read(recordPath).catch(() => null);
-        recordedRuns = extractRuns(stretch?.runs);
-      }
+    if (agent.records && resolvedRecordPath) {
+      const stretch = await agent.records.read(resolvedRecordPath).catch(() => null);
+      recordedRuns = extractRuns(stretch?.runs);
     }
     const currentRuns = mergeLiveRuns(agent, screen, recordedRuns);
 
@@ -1599,13 +1748,27 @@ export class ChatService {
     this.#sentAtByTab.set(tabId, this.#now().getTime());
   }
 
+  #pruneCache(tabs: readonly MuxerTab[]): Set<string> {
+    const liveById = new Map<string, MuxerTab>();
+    for (const tab of tabs) {
+      liveById.set(tab.id, tab);
+    }
+    for (const [tabId, cached] of this.#cache.entries()) {
+      const liveTab = liveById.get(tabId);
+      if (!liveTab || cached.cwd !== liveTab.cwd || cached.pid !== pidOf(liveTab)) {
+        this.#cache.delete(tabId);
+      }
+    }
+    return new Set(liveById.keys());
+  }
+
   async #cachedWorkActivity(
     tab: MuxerTab,
     agent: Agent | undefined,
   ): Promise<Work["activity"]> {
     if (!agent?.records?.work) return undefined;
     const cached = this.#cache.get(tab.id);
-    if (!cached || cached.agentId !== agent.id || cached.cwd !== tab.cwd) {
+    if (!matchesCachedTab(cached, agent.id, tab)) {
       return undefined;
     }
     const work = await agent.records.work(cached.recordPath, false).catch(() => null);
@@ -1833,7 +1996,7 @@ export class ChatService {
   async #hasAnyTranscript(tab: MuxerTab, agent: Agent | undefined): Promise<boolean> {
     if (!agent?.records) return false;
     const cached = this.#cache.get(tab.id);
-    if (cached && cached.agentId === agent.id && cached.cwd === tab.cwd) {
+    if (matchesCachedTab(cached, agent.id, tab)) {
       return true;
     }
     const running = runningOf(tab);
@@ -1851,36 +2014,116 @@ export class ChatService {
     agent: Agent,
     records: Records,
     screen: string,
-  ): Promise<string | null> {
-    const running = runningOf(tab);
-    if (!running.folder && !records.anywhere) return null;
+    liveTabIds?: ReadonlySet<string>,
+  ): Promise<ResolvedRecord> {
+    const pid = pidOf(tab);
+    const existingCache = this.#cache.get(tab.id);
+    if (existingCache && !matchesCachedTab(existingCache, agent.id, tab)) {
+      this.#cache.delete(tab.id);
+    }
 
-    if (records.own) {
-      const claim = await records.own(running, []).catch(() => undefined);
-      const { exact } = extractPathFromClaim(claim);
-      if (exact) {
-        this.#cache.set(tab.id, { recordPath: exact, agentId: agent.id, cwd: tab.cwd });
-        return exact;
+    const running = runningOf(tab);
+    if (!running.folder && !records.anywhere) {
+      this.#cache.delete(tab.id);
+      return { kind: "none" };
+    }
+
+    const plainScreen = screen ? Bun.stripANSI(screen) : "";
+    let isUnsaid = false;
+    if (plainScreen && agent.unsaid) {
+      try {
+        isUnsaid = agent.unsaid(plainScreen) !== null;
+      } catch {
+        isUnsaid = false;
       }
     }
 
-    let rawCandidates: string[] = [];
-    try {
-      rawCandidates = await records.of(running);
-    } catch {
-      rawCandidates = [];
+    let parsedClaim: ParsedClaim = { kind: "none" };
+    if (records.own) {
+      const rawClaim = await records.own(running, []).catch(() => undefined);
+      parsedClaim = parseClaim(rawClaim as ClaimLike);
     }
-    if (rawCandidates.length === 0) return null;
 
+    if (parsedClaim.kind === "begun") {
+      this.#cache.delete(tab.id);
+      return { kind: "fresh", begun: parsedClaim.begun || null };
+    }
+
+    if (parsedClaim.kind === "exact" && parsedClaim.path) {
+      if (isUnsaid && !agent.namesAtOnce) {
+        this.#cache.delete(tab.id);
+        return { kind: "fresh", begun: null };
+      }
+      this.#cache.set(tab.id, {
+        recordPath: parsedClaim.path,
+        agentId: agent.id,
+        cwd: tab.cwd,
+        pid,
+        proven: true,
+      });
+      return { kind: "record", path: parsedClaim.path };
+    }
+
+    if (isUnsaid) {
+      this.#cache.delete(tab.id);
+      return { kind: "fresh", begun: null };
+    }
+
+    if (parsedClaim.kind === "conflict") {
+      this.#cache.delete(tab.id);
+      return { kind: "none" };
+    }
+
+    let rawCandidates: string[];
+    if (parsedClaim.kind === "among") {
+      rawCandidates = [...(parsedClaim.among ?? [])];
+    } else {
+      try {
+        rawCandidates = await records.of(running);
+      } catch {
+        rawCandidates = [];
+      }
+    }
+    if (rawCandidates.length === 0) {
+      this.#cache.delete(tab.id);
+      return { kind: "none" };
+    }
+
+    const provenByOtherPane = new Set<string>();
+    for (const [otherTabId, entry] of this.#cache.entries()) {
+      if (otherTabId === tab.id) continue;
+      if (!entry.proven) continue;
+      if (liveTabIds && !liveTabIds.has(otherTabId)) continue;
+      provenByOtherPane.add(entry.recordPath);
+    }
+
+    const seen = new Set<string>();
     const candidates: string[] = [];
-    for (const candidate of rawCandidates.slice(0, MAX_CANDIDATES)) {
+    for (const candidate of rawCandidates) {
+      if (candidates.length >= MAX_CANDIDATES) break;
+      if (!candidate || seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (provenByOtherPane.has(candidate)) continue;
       const isFed = records.fed ? await records.fed(candidate).catch(() => false) : false;
       if (!isFed) candidates.push(candidate);
     }
-    if (candidates.length === 0) return null;
+    const hintPath = parsedClaim.kind === "hint" ? parsedClaim.hint : undefined;
+    if (
+      hintPath &&
+      !seen.has(hintPath) &&
+      !provenByOtherPane.has(hintPath) &&
+      rawCandidates.includes(hintPath)
+    ) {
+      const isFed = records.fed ? await records.fed(hintPath).catch(() => false) : false;
+      if (!isFed) candidates.push(hintPath);
+    }
+    if (candidates.length === 0) {
+      this.#cache.delete(tab.id);
+      return { kind: "none" };
+    }
 
-    const plainScreen = screen ? Bun.stripANSI(screen) : "";
-    if (plainScreen) {
+    const matchScreen = prepareScreenForMatch(agent, plainScreen);
+    if (matchScreen) {
       let bestPath: string | null = null;
       let bestScore = 0;
 
@@ -1888,34 +2131,40 @@ export class ChatService {
         const shown = records.known
           ? await records.known(candidate).catch(() => [])
           : (await records.read(candidate).catch(() => null))?.shown ?? [];
-        const score = scoreShownAgainstScreen(shown, plainScreen);
-        if (score > bestScore) {
+        const score = scoreShownAgainstScreen(shown, matchScreen);
+        if (
+          score > bestScore ||
+          (score > 0 && score === bestScore && candidate === hintPath)
+        ) {
           bestScore = score;
           bestPath = candidate;
         }
       }
 
       if (bestPath && bestScore > 0) {
-        this.#cache.set(tab.id, { recordPath: bestPath, agentId: agent.id, cwd: tab.cwd });
-        return bestPath;
+        this.#cache.set(tab.id, {
+          recordPath: bestPath,
+          agentId: agent.id,
+          cwd: tab.cwd,
+          pid,
+          proven: false,
+        });
+        return { kind: "record", path: bestPath };
       }
     }
 
     const cached = this.#cache.get(tab.id);
     if (
-      cached &&
-      cached.agentId === agent.id &&
-      cached.cwd === tab.cwd &&
+      matchesCachedTab(cached, agent.id, tab) &&
       candidates.includes(cached.recordPath)
     ) {
-      return cached.recordPath;
+      return { kind: "record", path: cached.recordPath };
     }
 
-    const fallback = candidates[0] ?? null;
-    if (fallback) {
-      this.#cache.set(tab.id, { recordPath: fallback, agentId: agent.id, cwd: tab.cwd });
+    if (cached) {
+      this.#cache.delete(tab.id);
     }
-    return fallback;
+    return { kind: "none" };
   }
 
   #mapMuxerError(error: unknown): ChatServiceError {
