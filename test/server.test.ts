@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
 import { ChatService, MAX_UPLOAD_BYTES } from "../src/chat-service.ts";
-import { createPaneWatcherHub, startServer } from "../src/server.ts";
+import {
+  createPaneWatcherHub,
+  HTML_CACHE_CONTROL,
+  IMMUTABLE_ASSET_CACHE_CONTROL,
+  startServer,
+  staticAssetCacheControl,
+  UNHASHED_ASSET_CACHE_CONTROL,
+} from "../src/server.ts";
 import type { Agent } from "../vendor/ovis/packages/agents/agent.ts";
 import type { ChatResponse } from "../src/types.ts";
 import { projectOf } from "../vendor/ovis/packages/agents/claude/projects.ts";
@@ -283,6 +290,7 @@ describe("HTTP & SSE Server", () => {
       const spaRes = await fetch(`${srv.url}/pane/t15g?embed=1`);
       expect(spaRes.status).toBe(200);
       expect(spaRes.headers.get("content-type")).toContain("text/html");
+      expect(spaRes.headers.get("cache-control")).toBe(HTML_CACHE_CONTROL);
       const html = await spaRes.text();
       expect(html).toContain("<div id=\"root\">");
     } finally {
@@ -841,6 +849,68 @@ describe("HTTP & SSE Server", () => {
     } finally {
       srv.stop();
       fakeDaemon.stop(true);
+    }
+  });
+
+  it("sets Cache-Control headers for index.html, SPA fallback, hashed JS/CSS, and unhashed assets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-cache-"));
+    cleanupDirs.push(dir);
+    const distDir = join(dir, "dist");
+    mkdirSync(distDir, { recursive: true });
+
+    writeFileSync(
+      join(distDir, "index.html"),
+      '<!doctype html><html><head><link rel="stylesheet" href="/app.0123456789.css" /></head><body><div id="root"></div><script type="module" src="/app.abcdef0123.js"></script></body></html>',
+    );
+    writeFileSync(join(distDir, "app.abcdef0123.js"), "console.log('hashed');");
+    writeFileSync(join(distDir, "app.0123456789.css"), "body{margin:0}");
+    writeFileSync(join(distDir, "chunk.DEADBEEF.js"), "export const x = 1;");
+    writeFileSync(join(distDir, "app.js"), "console.log('unhashed');");
+    writeFileSync(join(distDir, "app.css"), "body{color:inherit}");
+    writeFileSync(join(distDir, "app.1234567.js"), "console.log('short-hash');");
+    writeFileSync(join(distDir, "app.zzzzzzzz.js"), "console.log('non-hex');");
+    writeFileSync(join(distDir, "favicon.ico"), "ico");
+
+    const srv = startServer({
+      port: 0,
+      sockPath: join(dir, "absent.sock"),
+      distDir,
+    });
+
+    try {
+      // HTML entry / SPA fallback must never be served stale
+      for (const route of ["/", "/pane/t15g", "/pane/t15g?embed=1", "/index.html"]) {
+        const res = await fetch(`${srv.url}${route}`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("text/html");
+        expect(res.headers.get("cache-control")).toBe(HTML_CACHE_CONTROL);
+      }
+
+      // Content-hashed JS/CSS assets are cached immutably for 1 year
+      for (const assetPath of ["/app.abcdef0123.js", "/app.0123456789.css", "/chunk.DEADBEEF.js"]) {
+        const res = await fetch(`${srv.url}${assetPath}`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("cache-control")).toBe(IMMUTABLE_ASSET_CACHE_CONTROL);
+      }
+
+      // Unhashed or non-matching static assets always revalidate with no-cache
+      for (const assetPath of [
+        "/app.js",
+        "/app.css",
+        "/app.1234567.js",
+        "/app.zzzzzzzz.js",
+        "/favicon.ico",
+      ]) {
+        const res = await fetch(`${srv.url}${assetPath}`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("cache-control")).toBe(UNHASHED_ASSET_CACHE_CONTROL);
+      }
+
+      // Helper edge cases
+      expect(staticAssetCacheControl("/sub/index.html")).toBe(HTML_CACHE_CONTROL);
+      expect(staticAssetCacheControl("/.deadbeef.js")).toBe(UNHASHED_ASSET_CACHE_CONTROL);
+    } finally {
+      srv.stop();
     }
   });
 });
