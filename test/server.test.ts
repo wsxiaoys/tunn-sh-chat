@@ -129,6 +129,55 @@ describe("HTTP & SSE Server", () => {
       expect(chat.from).toBe("record");
       expect(chat.entries.some((e) => e.type === "text" && e.text === "Pong from assistant.")).toBe(true);
 
+      // Helper subagent endpoints (?helper= and /tasks/:taskId/chat)
+      const subDir = join(projectDir, "33333333-3333-3333-3333-333333333333", "subagents");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(
+        join(subDir, "agent-sub_1.jsonl"),
+        [
+          JSON.stringify({
+            type: "user",
+            uuid: "su1",
+            isSidechain: true,
+            timestamp: "2027-01-01T05:00:05.000Z",
+            cwd: repoDir,
+            message: { role: "user", content: "Helper task prompt" },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "sa1",
+            isSidechain: true,
+            timestamp: "2027-01-01T05:00:06.000Z",
+            cwd: repoDir,
+            message: {
+              role: "assistant",
+              model: "claude-haiku-4-5",
+              content: [{ type: "text", text: "Helper reply text." }],
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const helperQueryRes = await fetch(`${srv.url}/api/panes/t15g/chat?helper=sub_1`);
+      expect(helperQueryRes.status).toBe(200);
+      const helperQueryJson = (await helperQueryRes.json()) as { helper: string; entries: Array<{ type: string; text?: string }> };
+      expect(helperQueryJson.helper).toBe("sub_1");
+      expect(helperQueryJson.entries.some((e) => e.type === "text" && e.text === "Helper reply text.")).toBe(true);
+
+      const helperRestRes = await fetch(`${srv.url}/api/panes/t15g/tasks/sub_1/chat`);
+      expect(helperRestRes.status).toBe(200);
+      const helperRestJson = (await helperRestRes.json()) as { helper: string };
+      expect(helperRestJson.helper).toBe("sub_1");
+
+      const helperMissingRes = await fetch(`${srv.url}/api/panes/t15g/chat?helper=missing_99`);
+      expect(helperMissingRes.status).toBe(404);
+
+      const helperEmptyRes = await fetch(`${srv.url}/api/panes/t15g/chat?helper=`);
+      expect(helperEmptyRes.status).toBe(400);
+
+      const helperBadMethod = await fetch(`${srv.url}/api/panes/t15g/tasks/sub_1/chat`, { method: "POST" });
+      expect(helperBadMethod.status).toBe(405);
+
       // Unknown pane returns 404
       const missingRes = await fetch(`${srv.url}/api/panes/unknown/chat`);
       expect(missingRes.status).toBe(404);
