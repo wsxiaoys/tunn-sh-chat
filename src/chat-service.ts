@@ -2,12 +2,13 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { behindAt, type Agent, type Asked, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
+import { behindAt, type Agent, type Asked, type Choice, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
 import type { Work } from "../vendor/ovis/packages/agents/work.ts";
-import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
-import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
+import { agentOf, asWords, mayRun, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
+import { answersOf, UNREADABLE } from "../vendor/ovis/packages/agents/screen.ts";
+import { asksIn } from "../vendor/ovis/packages/wire/asks.ts";
 import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
-import type { Detail, Entry, ModelChange, Runs, Task } from "../vendor/ovis/packages/wire/v1.ts";
+import { KEYS, type Detail, type Entry, type ModelChange, type Runs, type Task } from "../vendor/ovis/packages/wire/v1.ts";
 import {
   type MuxerClientLike,
   MuxerClientError,
@@ -17,6 +18,7 @@ import {
 import { CHAT_SERVICE_NAME } from "./state-file.ts";
 import type {
   ActionRequest,
+  ActionResponse,
   AgentInfo,
   ChatEntry,
   ChatGoal,
@@ -35,6 +37,12 @@ import type {
   PaneStatus,
   PaneSummary,
   PendingQuestion,
+  PendingQuestionOption,
+  ReadNowRequest,
+  ReadNowResponse,
+  RefusalCode,
+  SendMessageOptions,
+  SendMessageResponse,
   SlashCommand,
   ToolDetail,
   UploadResponse,
@@ -60,12 +68,18 @@ const MAX_SENT_AT_CACHE = 256;
 const MAX_RECORD_META_CACHE = 64;
 const ALLOWED_IMAGE_MIME_RE = /^image\/(?:png|jpeg|gif|webp)$/;
 
+const MAX_CLEAR_DRAFT_STEPS = 6;
+const MAX_HYDRATE_TOOL_LOOKUPS = 6;
+const SCREEN_SNIPPET_LINES = 18;
+const ALLOWED_SCREEN_KEYS = new Set<string>(KEYS);
+
 export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   modelPollMs?: number;
   modelPollMax?: number;
   uploadRootDir?: string;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface GetPaneChatOptions {
@@ -100,6 +114,11 @@ export interface PollPaneStateResult {
   unchangedTranscript: boolean;
 }
 
+interface PendingToolRef {
+  id: string;
+  name: string;
+}
+
 interface CollectedWork {
   tasks?: ChatTask[];
   plan?: ChatPlan;
@@ -107,6 +126,8 @@ interface CollectedWork {
   worked?: number;
   worked_whole?: boolean;
   activity?: Work["activity"];
+  queue?: string[];
+  calls?: string[];
 }
 
 interface CachedRecordMeta {
@@ -115,6 +136,19 @@ interface CachedRecordMeta {
   hasAssistantText: boolean;
   work: CollectedWork;
   pages?: ChatPage[];
+  pendingTools?: PendingToolRef[];
+}
+
+interface ScreenMeta {
+  queue?: string[];
+  queued_count?: number;
+  waits?: boolean;
+  clears?: boolean;
+  now?: boolean;
+  asides?: number;
+  reply_to?: string;
+  scrolled_up?: boolean;
+  beside?: boolean;
 }
 
 interface CachedTranscript {
@@ -156,38 +190,66 @@ interface CachedCommands {
 }
 
 function normalizeSlashCommands(
-  raw: readonly { name: string; about?: string; sign?: string }[],
+  raw: readonly { name: string; about?: string; sign?: string; inside?: true }[],
 ): SlashCommand[] {
   const result: SlashCommand[] = [];
   const byKey = new Map<string, number>();
 
   for (const item of raw) {
-    if (item.sign !== undefined) continue;
-    const name = item.name.trim().replace(/^\/+/, "");
+    const sign: "$" | "@" | undefined =
+      item.sign === "@" || item.sign === "$" ? item.sign : undefined;
+    if (item.sign !== undefined && sign === undefined) continue;
+    let name = item.name.trim();
+    if (sign) {
+      while (name.startsWith(sign)) name = name.slice(sign.length);
+    } else {
+      name = name.replace(/^\/+/, "");
+    }
     if (!name) continue;
     const about = (item.about ?? "").trim();
-    const key = name.toLowerCase();
+    const key = `${sign ?? "/"}\0${name.toLowerCase()}`;
     const existingIdx = byKey.get(key);
     if (existingIdx !== undefined) {
-      if (!result[existingIdx]!.about && about) {
-        result[existingIdx] = { ...result[existingIdx]!, about };
-      }
+      const existing = result[existingIdx]!;
+      const merged: SlashCommand = {
+        ...existing,
+        ...(!existing.about && about ? { about } : {}),
+        ...(item.inside ? { inside: true as const } : {}),
+      };
+      result[existingIdx] = merged;
       continue;
     }
     byKey.set(key, result.length);
-    result.push({ name, about });
+    result.push({
+      name,
+      about,
+      ...(sign ? { sign } : {}),
+      ...(item.inside ? { inside: true as const } : {}),
+    });
   }
 
   return result;
 }
 
+export interface ChatServiceErrorDetails {
+  code?: RefusalCode;
+  draft?: string;
+  noEnter?: boolean;
+}
+
 export class ChatServiceError extends Error {
   readonly status: number;
+  readonly code?: RefusalCode;
+  readonly draft?: string;
+  readonly noEnter?: boolean;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, details?: ChatServiceErrorDetails) {
     super(message);
     this.name = "ChatServiceError";
     this.status = status;
+    if (details?.code !== undefined) this.code = details.code;
+    if (details?.draft !== undefined) this.draft = details.draft;
+    if (details?.noEnter !== undefined) this.noEnter = details.noEnter;
   }
 }
 
@@ -305,6 +367,50 @@ function readBackgroundShown(
   }
 }
 
+function readScreenFails(
+  agent: Agent | undefined,
+  screen: string | undefined,
+): boolean {
+  if (!screen || !agent?.fails) return false;
+  try {
+    return agent.fails(Bun.stripANSI(screen)) === true;
+  } catch {
+    return false;
+  }
+}
+
+function isRemoteTab(agent: Agent | undefined, tab: MuxerTab): boolean {
+  if (!agent?.isRemote) return false;
+  const argv = runningOf(tab).processes[0]?.argv;
+  if (!argv || argv.length === 0) return false;
+  try {
+    return agent.isRemote(argv) === true;
+  } catch {
+    return false;
+  }
+}
+
+export function extractPaneTitleAndTopic(
+  tab: Pick<MuxerTab, "id" | "title" | "app" | "cwd" | "cwd_label">,
+  agent: Agent | undefined,
+): { title: string; topic?: string } {
+  const cwdLabel = tab.cwd_label || (tab.cwd ? basename(tab.cwd) : "");
+  if (agent?.topic && tab.title) {
+    try {
+      const extracted = agent.topic(tab.title);
+      if (typeof extracted === "string" && extracted.trim().length > 0) {
+        const topic = extracted.trim();
+        return { title: topic, topic };
+      }
+      // null (unnamed) or undefined (status-only title): avoid noisy banner titles
+      return { title: cwdLabel || tab.app || tab.id };
+    } catch {
+      // fall back to raw title
+    }
+  }
+  return { title: tab.title || tab.app || tab.id };
+}
+
 export function deriveStatus(
   tab: MuxerTab,
   agent: Agent | undefined,
@@ -368,7 +474,13 @@ export function deriveStatus(
 
   // 4. Screen ground truth when transcript work.activity is absent
   if (screenActivity !== null) {
-    return screenActivity.working ? "working" : restStatus();
+    if (screenActivity.working) return "working";
+    if (readScreenFails(agent, screen)) return "error";
+    return restStatus();
+  }
+
+  if (fromTab !== "working" && turnSeconds === null && readScreenFails(agent, screen)) {
+    return "error";
   }
 
   if (
@@ -623,14 +735,214 @@ function formatToolDetail(detail: Detail | null, cwd = ""): ToolDetail | undefin
   return result;
 }
 
-function toPendingQuestion(asked: Asked, agent: Agent, screen: string): PendingQuestion {
+function isUnreadableAsked(asked: Asked): boolean {
+  return (
+    asked === UNREADABLE ||
+    (asked.text === "" &&
+      asked.about === null &&
+      asked.options.length === 0 &&
+      !asked.write)
+  );
+}
+
+function buildScreenSnippet(screen: string): string {
+  const plain = Bun.stripANSI(screen);
+  const lines = plain
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd());
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1]?.trim()) end--;
+  const tail = lines.slice(Math.max(0, end - SCREEN_SNIPPET_LINES), end);
+  while (tail.length > 0 && !tail[0]?.trim()) tail.shift();
+  return tail.join("\n");
+}
+
+function matchesTruncated(fragment: string | null | undefined, full: string): boolean {
+  if (!fragment) return false;
+  const trimmed = fragment.trim();
+  if (!trimmed || trimmed === "…") return false;
+  const clean = trimmed.endsWith("…") ? trimmed.slice(0, -1).trimEnd() : trimmed;
+  if (!clean) return false;
+  const normFull = normalizeForMatch(full);
+  const normFrag = normalizeForMatch(clean);
+  if (!normFrag) return false;
+  if (normFull.includes(normFrag)) return true;
+  if (normFrag.length > 24 && normFull.includes(normFrag.slice(0, 24))) return true;
+  return false;
+}
+
+function detailTextFromGiven(
+  detail: Detail,
+  cwd: string,
+): { about: string | null; command?: string } {
+  const given = detail.given ?? {};
+  const cmd =
+    typeof given["command"] === "string"
+      ? given["command"]
+      : typeof given["cmd"] === "string"
+        ? given["cmd"]
+        : undefined;
+  if (cmd && cmd.trim()) {
+    return { about: cmd, command: cmd };
+  }
+  const formatted = formatToolDetail(detail, cwd);
+  if (formatted?.diff) {
+    const header = formatted.path ? `${formatted.path}\n` : "";
+    return { about: `${header}${formatted.diff}` };
+  }
+  if (formatted?.path) {
+    return { about: formatted.path };
+  }
+  if (formatted?.args_preview) {
+    return { about: formatted.args_preview };
+  }
+  return { about: null };
+}
+
+function hydrateAskedFromDetail(
+  asked: Asked,
+  toolName: string,
+  detail: Detail,
+  cwd: string,
+): Asked | null {
+  const given = detail.given ?? {};
+
+  // 1. Structured ask-user-question tools (via vendor/ovis/packages/wire/asks.ts)
+  const asks = asksIn(given);
+  if (asks.length > 0) {
+    const placeIdx = asked.place
+      ? Number(/^(\d+)\//.exec(asked.place)?.[1] ?? NaN) - 1
+      : -1;
+    const matched =
+      (asked.topic
+        ? asks.find(
+            (a) =>
+              a.header &&
+              normalizeForMatch(a.header) === normalizeForMatch(asked.topic!),
+          )
+        : undefined) ??
+      asks.find((a) => matchesTruncated(asked.text, a.question)) ??
+      (placeIdx >= 0 && placeIdx < asks.length ? asks[placeIdx] : undefined) ??
+      (asks.length === 1 ? asks[0] : undefined);
+
+    if (matched) {
+      const nextText =
+        asked.text.endsWith("…") || asked.cut ? matched.question : asked.text;
+      const nextOptions = asked.options.map((opt, idx) => {
+        const srcOpt =
+          matched.options.find((o) => matchesTruncated(opt.label, o.label)) ??
+          matched.options[idx];
+        if (!srcOpt) return opt;
+        const nextLabel =
+          opt.label.endsWith("…") || asked.cut ? srcOpt.label : opt.label;
+        const baseDetail =
+          srcOpt.description && (!opt.detail || opt.detail.endsWith("…") || asked.cut)
+            ? srcOpt.description
+            : opt.detail;
+        const fullDetail =
+          srcOpt.preview && (!baseDetail || !baseDetail.includes(srcOpt.preview))
+            ? baseDetail
+              ? `${baseDetail}\n\n${srcOpt.preview}`
+              : srcOpt.preview
+            : baseDetail;
+        return {
+          ...opt,
+          label: nextLabel,
+          detail: fullDetail ?? null,
+        };
+      });
+      return {
+        ...asked,
+        text: nextText,
+        options: nextOptions,
+      };
+    }
+  }
+
+  // 2. Plan approval prompt: hydrate full Markdown plan from tool call
+  if (asked.plan) {
+    const planText =
+      typeof given["plan"] === "string"
+        ? given["plan"]
+        : typeof given["content"] === "string"
+          ? given["content"]
+          : typeof given["markdown"] === "string"
+            ? given["markdown"]
+            : typeof detail.answer === "string" && detail.answer.trim().length > 0
+              ? detail.answer
+              : null;
+    if (planText && planText.trim().length > 0) {
+      return {
+        ...asked,
+        about: planText,
+      };
+    }
+  }
+
+  // 3. Truncated command / permission prompt hydration (`cut` with `about`/`command`, or `called`)
+  if (!asked.called && !asked.about && !asked.command) {
+    return null;
+  }
+  if (asked.called?.tool) {
+    const want = normalizeForMatch(asked.called.tool);
+    const have = normalizeForMatch(toolName);
+    if (want && have && have !== want && !have.includes(want) && !want.includes(have)) {
+      return null;
+    }
+  }
+
+  const extracted = detailTextFromGiven(detail, cwd);
+  if (!extracted.about) return null;
+
+  const fragment = asked.called?.part || asked.command || asked.about;
+  const fragmentOk =
+    !fragment ||
+    fragment.trim() === "" ||
+    fragment.trim() === "…" ||
+    matchesTruncated(fragment, extracted.about);
+  if (!fragmentOk && !asked.called?.tool) {
+    return null;
+  }
+
+  const beside = asked.called?.beside?.trim();
+  const fullAbout = beside ? `${extracted.about}\n\n${beside}` : extracted.about;
+  return {
+    ...asked,
+    about: fullAbout,
+    ...(extracted.command ? { command: extracted.command } : {}),
+  };
+}
+
+function toPendingQuestion(
+  asked: Asked,
+  agent: Agent,
+  screen: string,
+  nowMs: number,
+): PendingQuestion {
+  if (isUnreadableAsked(asked)) {
+    return {
+      text: "",
+      about: null,
+      many: false,
+      write: false,
+      unreadable: true,
+      screen_snippet: buildScreenSnippet(screen),
+      keys: [...KEYS],
+      options: [],
+    };
+  }
+
   const rawOptions = answersOf(asked);
-  const options = rawOptions.map((opt) => {
+  const options: PendingQuestionOption[] = rawOptions.map((opt) => {
     let key: string | undefined;
-    if (agent.press) {
+    let shows: boolean | undefined;
+    if (agent.press && !opt.away) {
       try {
         const press = agent.press(screen, { options: [opt.id], text: null });
-        if (press && "key" in press) key = press.key;
+        if (press && "key" in press) {
+          key = press.key;
+          if (press.shows) shows = true;
+        }
       } catch {
         // ignore
       }
@@ -640,18 +952,56 @@ function toPendingQuestion(asked: Asked, agent: Agent, screen: string): PendingQ
       label: opt.label,
       detail: opt.detail,
       ...(key ? { key } : {}),
+      ...(opt.away ? { away: true } : {}),
+      ...(shows ? { shows: true } : {}),
     };
   });
+
+  const ends =
+    typeof asked.left === "number" && Number.isFinite(asked.left) && asked.left >= 0
+      ? nowMs + Math.round(asked.left * 1000)
+      : undefined;
+
   return {
     text: asked.text,
     about: asked.about,
     ...(asked.command ? { command: asked.command } : {}),
+    ...(asked.plan ? { plan: true } : {}),
+    ...(asked.prose ? { prose: true } : {}),
     ...(asked.topic ? { topic: asked.topic } : {}),
     ...(asked.place ? { place: asked.place } : {}),
     many: asked.many,
     write: asked.write,
+    ...(asked.optional ? { optional: true } : {}),
+    ...(asked.sends ? { sends: true } : {}),
+    ...(asked.away ? { away: true } : {}),
+    ...(asked.back ? { back: asked.back } : {}),
+    ...(typeof asked.left === "number" ? { left: asked.left } : {}),
+    ...(ends !== undefined ? { ends } : {}),
+    ...(asked.given ? { given: { options: [...asked.given.options], text: asked.given.text } } : {}),
     options,
   };
+}
+
+function stripZeroWidth(text: string): string {
+  return text.replace(/\u200B/g, "");
+}
+
+export function matchesPastedText(shown: string, expected: string): boolean {
+  const normShown = normalizeForMatch(stripZeroWidth(shown));
+  const normExpected = normalizeForMatch(stripZeroWidth(expected));
+  if (!normExpected) return true;
+  if (!normShown) return false;
+  if (/^\[(?:paste|pasted|\.{3}truncated)/i.test(normShown) || /\[paste #\d+ \+\d+ lines\]/i.test(normShown)) {
+    return expected.includes("\n") || expected.length >= 60;
+  }
+  if (normShown === normExpected) return true;
+  if (normShown.includes(normExpected)) return true;
+  const minPrefix = Math.min(16, normExpected.length);
+  if (normShown.length >= minPrefix && (normExpected.startsWith(normShown) || normExpected.endsWith(normShown))) {
+    return true;
+  }
+  return false;
 }
 
 function relativizePath(value: string, cwd: string): string {
@@ -981,10 +1331,12 @@ export class ChatService {
   readonly #modelPollMax: number;
   readonly #uploadRootDir: string;
   readonly #now: () => Date;
+  readonly #sleep: (ms: number) => Promise<void>;
   readonly #cache = new Map<string, CachedTranscript>();
   readonly #helperMeta = new Map<string, CachedHelperMeta>();
   readonly #commandsCache = new Map<string, CachedCommands>();
   readonly #sentAtByTab = new Map<string, number>();
+  readonly #lastInterruptAtByTab = new Map<string, number>();
   readonly #recordMeta = new Map<string, CachedRecordMeta>();
 
   constructor(muxer: MuxerClientLike, options: ChatServiceOptions = {}) {
@@ -994,6 +1346,7 @@ export class ChatService {
     this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
     this.#uploadRootDir = resolveUploadRootDir(options.uploadRootDir);
     this.#now = options.now ?? (() => new Date());
+    this.#sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
   }
 
   get uploadRootDir(): string {
@@ -1053,21 +1406,7 @@ export class ChatService {
           sentAt: this.#sentAtByTab.get(tab.id),
           nowMs,
         });
-        const statusMsg = liveStatusMsg(tab);
-        return {
-          id: tab.id,
-          title: tab.title || tab.app || tab.id,
-          app: tab.app,
-          workspace: tab.workspace,
-          workspace_label: tab.workspace_label,
-          cwd: tab.cwd,
-          cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
-          active: tab.active,
-          agent: info,
-          status,
-          ...(statusMsg ? { status_msg: statusMsg } : {}),
-          has_transcript: hasTranscript,
-        };
+        return this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
       }),
     );
 
@@ -1126,13 +1465,13 @@ export class ChatService {
     }
 
     const { info, agent } = this.#resolveAgent(tab);
-    const question = this.#readQuestion(agent, screen);
     const sentAt = this.#sentAtByTab.get(tab.id);
     const nowMs = this.#now().getTime();
     const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary =>
-      this.#buildPaneSummary(tab, info, hasTranscript, status);
+      this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
 
     if (!info) {
+      const question = this.#readQuestion(agent, screen, nowMs);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1153,7 +1492,37 @@ export class ChatService {
       };
     }
 
+    if (isRemoteTab(agent, tab)) {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, {});
+      const status = deriveStatus(tab, agent, {
+        screen,
+        hasQuestion: question !== null,
+        sentAt,
+        nowMs,
+      });
+      const suggestion = extractSuggestion(agent, screen, status);
+      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      return {
+        pane: basePane(false, status),
+        from: "none",
+        reason: "cloud",
+        conversation: null,
+        fresh: true,
+        before: null,
+        after: null,
+        entries: [],
+        ...(liveRuns ? { runs: liveRuns } : {}),
+        ...screenMeta,
+        question,
+        ...(suggestion ? { suggestion } : {}),
+        updated_at: Date.now(),
+      };
+    }
+
     if (!agent?.records) {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1172,6 +1541,7 @@ export class ChatService {
         after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
+        ...screenMeta,
         question,
         ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
@@ -1180,6 +1550,8 @@ export class ChatService {
 
     const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
     if (resolved.kind === "fresh") {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1197,6 +1569,7 @@ export class ChatService {
         after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
+        ...screenMeta,
         question,
         ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
@@ -1204,6 +1577,8 @@ export class ChatService {
     }
 
     if (resolved.kind === "none") {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1222,6 +1597,7 @@ export class ChatService {
         after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
+        ...screenMeta,
         question,
         ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
@@ -1251,6 +1627,8 @@ export class ChatService {
     }
 
     if (!parsed) {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1270,6 +1648,7 @@ export class ChatService {
         after: null,
         entries: [],
         ...(liveRuns ? { runs: liveRuns } : {}),
+        ...screenMeta,
         question,
         ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
@@ -1283,6 +1662,7 @@ export class ChatService {
     const hasCompletedAssistantEntry = fresh
       ? parsed.entries.some((e) => e.type === "text")
       : Boolean(prevMeta?.hasAssistantText) || parsed.entries.some((e) => e.type === "text");
+    const pendingTools = this.#updatePendingTools(prevMeta?.pendingTools, parsed.entries, fresh);
 
     this.#setRecordMeta(recordPath, {
       mark,
@@ -1290,8 +1670,18 @@ export class ChatService {
       hasAssistantText: hasCompletedAssistantEntry,
       work: workData,
       ...(pages ? { pages } : {}),
+      ...(pendingTools.length > 0 ? { pendingTools } : {}),
     });
 
+    const question = await this.#readAndHydrateQuestion(
+      agent,
+      screen,
+      recordPath,
+      tab.cwd,
+      pendingTools,
+      nowMs,
+    );
+    const screenMeta = this.#extractScreenMeta(agent, screen, workData);
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion: question !== null,
@@ -1318,6 +1708,7 @@ export class ChatService {
       ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
       ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
       ...(pages ? { pages } : {}),
+      ...screenMeta,
       question,
       ...(suggestion ? { suggestion } : {}),
       updated_at: Date.now(),
@@ -1355,14 +1746,15 @@ export class ChatService {
     }
 
     const { info, agent } = this.#resolveAgent(tab);
-    const question = this.#readQuestion(agent, screen);
     const compacts = readCompacts(agent, screen);
     const sentAt = this.#sentAtByTab.get(tab.id);
     const nowMs = this.#now().getTime();
     const basePane = (hasTranscript: boolean, status: PaneStatus): PaneSummary =>
-      this.#buildPaneSummary(tab, info, hasTranscript, status);
+      this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
 
-    if (!info || !agent?.records) {
+    if (!info || isRemoteTab(agent, tab) || !agent?.records) {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = info ? this.#extractScreenMeta(agent, screen, {}) : {};
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1371,17 +1763,23 @@ export class ChatService {
       });
       const suggestion = extractSuggestion(agent, screen, status);
       const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const reason = !info
+        ? "no_agent"
+        : isRemoteTab(agent, tab)
+          ? "cloud"
+          : "unsupported_agent";
       return {
         chat: {
           pane: basePane(false, status),
           from: "none",
-          reason: !info ? "no_agent" : "unsupported_agent",
+          reason,
           conversation: null,
           fresh: true,
           before: null,
           after: null,
           entries: [],
           ...(liveRuns ? { runs: liveRuns } : {}),
+          ...screenMeta,
           question,
           ...(suggestion ? { suggestion } : {}),
           updated_at: Date.now(),
@@ -1397,6 +1795,8 @@ export class ChatService {
 
     const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
     if (resolved.kind !== "record") {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, {});
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1416,6 +1816,7 @@ export class ChatService {
           after: null,
           entries: [],
           ...(liveRuns ? { runs: liveRuns } : {}),
+          ...screenMeta,
           question,
           ...(suggestion ? { suggestion } : {}),
           updated_at: Date.now(),
@@ -1444,6 +1845,15 @@ export class ChatService {
       if (hasRunningTask) {
         this.#setRecordMeta(recordPath, { ...cachedMeta, work: workData });
       }
+      const question = await this.#readAndHydrateQuestion(
+        agent,
+        screen,
+        recordPath,
+        tab.cwd,
+        cachedMeta.pendingTools ?? [],
+        nowMs,
+      );
+      const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1470,6 +1880,7 @@ export class ChatService {
           ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
           ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
           ...(cachedMeta.pages ? { pages: cachedMeta.pages } : {}),
+          ...screenMeta,
           question,
           ...(suggestion ? { suggestion } : {}),
           updated_at: Date.now(),
@@ -1499,6 +1910,8 @@ export class ChatService {
     }
 
     if (!parsed) {
+      const question = this.#readQuestion(agent, screen, nowMs);
+      const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
@@ -1519,6 +1932,7 @@ export class ChatService {
           after: null,
           entries: [],
           ...(liveRuns ? { runs: liveRuns } : {}),
+          ...screenMeta,
           question,
           ...(suggestion ? { suggestion } : {}),
           updated_at: Date.now(),
@@ -1538,6 +1952,7 @@ export class ChatService {
     const hasCompletedAssistantEntry = fresh
       ? parsed.entries.some((e) => e.type === "text")
       : Boolean(cachedMeta?.hasAssistantText) || parsed.entries.some((e) => e.type === "text");
+    const pendingTools = this.#updatePendingTools(cachedMeta?.pendingTools, parsed.entries, fresh);
 
     this.#setRecordMeta(recordPath, {
       mark,
@@ -1545,8 +1960,18 @@ export class ChatService {
       hasAssistantText: hasCompletedAssistantEntry,
       work: workData,
       ...(pages ? { pages } : {}),
+      ...(pendingTools.length > 0 ? { pendingTools } : {}),
     });
 
+    const question = await this.#readAndHydrateQuestion(
+      agent,
+      screen,
+      recordPath,
+      tab.cwd,
+      pendingTools,
+      nowMs,
+    );
+    const screenMeta = this.#extractScreenMeta(agent, screen, workData);
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion: question !== null,
@@ -1574,6 +1999,7 @@ export class ChatService {
         ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
         ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
         ...(pages ? { pages } : {}),
+        ...screenMeta,
         question,
         ...(suggestion ? { suggestion } : {}),
         updated_at: Date.now(),
@@ -1617,7 +2043,7 @@ export class ChatService {
     });
 
     return {
-      pane: this.#buildPaneSummary(tab, info, true, status),
+      pane: this.#buildPaneSummary(tab, info, agent, true, status),
       from: "record",
       conversation,
       fresh: false,
@@ -1755,6 +2181,7 @@ export class ChatService {
     const pane = this.#buildPaneSummary(
       tab,
       info,
+      agent,
       true,
       deriveStatus(tab, agent, {
         workActivity: workData.activity,
@@ -1944,6 +2371,12 @@ export class ChatService {
         resolvedRecordPath = resolved.path;
       }
     }
+    if (req.conversation) {
+      const actualConv = resolvedRecordPath ? basename(resolvedRecordPath) : null;
+      if (actualConv !== req.conversation) {
+        throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
+      }
+    }
     const workActivity = resolvedRecordPath && agent.records?.work
       ? (await agent.records.work(resolvedRecordPath, false).catch(() => null))?.activity
       : undefined;
@@ -2015,7 +2448,7 @@ export class ChatService {
     let lastPressKey = "";
 
     for (let step = 0; step < this.#modelPollMax; step++) {
-      await Bun.sleep(this.#modelPollMs);
+      await this.#sleep(this.#modelPollMs);
       try {
         latestScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
       } catch (error) {
@@ -2142,13 +2575,431 @@ export class ChatService {
     };
   }
 
-  async sendMessage(tabId: string, text: string): Promise<{ ok: true }> {
+  async sendMessage(
+    tabId: string,
+    text: string,
+    options: SendMessageOptions = {},
+  ): Promise<SendMessageResponse> {
     const trimmed = text.trim();
     if (!trimmed) {
       throw new ChatServiceError(400, "Message text cannot be empty");
     }
+
+    let tabsRes;
     try {
-      await this.#muxer.sendInput(tabId, { text, submit: true });
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { info, agent } = this.#resolveAgent(tab);
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_found") {
+        throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+      }
+      screen = "";
+    }
+
+    if (options.conversation) {
+      await this.#assertConversation(tab, agent, screen, liveTabIds, options.conversation);
+    }
+
+    // 1. Shell command execution guard (`mayRun` / `asWords`)
+    let preparedText = text;
+    if (info && agent) {
+      if (mayRun(agent, text)) {
+        throw new ChatServiceError(
+          409,
+          "Message starts with a shell command prefix and cannot be safely escaped for this agent.",
+          { code: "command" },
+        );
+      }
+      preparedText = asWords(agent, text);
+    }
+
+    // 2. Live prompt input check (`agent.input`, `written`, `typed`)
+    if (agent?.input && screen.trim().length > 0) {
+      let inputState: "empty" | "draft" | null = null;
+      try {
+        inputState = agent.input(screen);
+      } catch {
+        inputState = null;
+      }
+      if (inputState === null) {
+        throw new ChatServiceError(
+          409,
+          "Terminal input is unavailable (a modal or dialog is covering the prompt).",
+          { code: "no_input" },
+        );
+      }
+      if (inputState === "draft") {
+        const existingDraft = this.#readDraftText(agent, screen);
+        const allowOverride =
+          options.over === true ||
+          (typeof options.over === "string" &&
+            existingDraft !== null &&
+            normalizeForMatch(options.over) === normalizeForMatch(existingDraft));
+        if (!allowOverride) {
+          throw new ChatServiceError(
+            409,
+            "Unsent draft text is already in the terminal prompt.",
+            {
+              code: "draft",
+              ...(existingDraft ? { draft: existingDraft } : {}),
+            },
+          );
+        }
+        screen = await this.#clearTerminalDraft(tabId, agent, screen);
+      }
+    }
+
+    // 3. Working-turn queueing vs direct non-blocking reply (`replyTo`, `queueKey`, `queuesWords`)
+    const workActivity = await this.#cachedWorkActivity(tab, agent);
+    const hasQuestion = Boolean(
+      agent?.question &&
+        screen &&
+        (() => {
+          try {
+            const q = agent.question!(screen);
+            return Boolean(q && typeof q === "object");
+          } catch {
+            return false;
+          }
+        })(),
+    );
+    const status = deriveStatus(tab, agent, {
+      screen,
+      hasQuestion,
+      workActivity,
+      sentAt: this.#sentAtByTab.get(tab.id),
+      nowMs: this.#now().getTime(),
+    });
+
+    let replyingToPrompt = false;
+    if (agent?.replyTo && screen) {
+      try {
+        replyingToPrompt = Boolean(agent.replyTo(screen));
+      } catch {
+        replyingToPrompt = false;
+      }
+    }
+
+    const isSlashCmd = /^\s*\//.test(preparedText);
+    let queueKeySpec: string | null = null;
+    if (
+      status === "working" &&
+      !replyingToPrompt &&
+      agent?.queueKey &&
+      !(agent.queuesWords && isSlashCmd)
+    ) {
+      queueKeySpec = await this.#resolveQueueKey(agent, tab);
+    }
+
+    // 4. Slash command (`hasRow`, `takes`, `opensList`, `writesDown`) & `@skill` (`picks`) preparation
+    const trimmedPrepared = preparedText.trim();
+    const slashMatch = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmedPrepared);
+    let effectiveCmdName = slashMatch?.[1] ?? null;
+    const hasSlashArgs = Boolean(slashMatch?.[2]?.trim());
+    let rowKind: "own" | "added" | "none" | `/${string}` | null = null;
+
+    if (slashMatch && effectiveCmdName && agent?.hasRow) {
+      try {
+        rowKind = await agent.hasRow(effectiveCmdName, runningOf(tab), false);
+      } catch {
+        rowKind = null;
+      }
+      if (typeof rowKind === "string" && rowKind.startsWith("/")) {
+        const rest = slashMatch[2] ? ` ${slashMatch[2]}` : "";
+        preparedText = `${rowKind}${rest}`;
+        effectiveCmdName = rowKind.slice(1);
+      } else if (rowKind === "none" && !hasSlashArgs && !preparedText.endsWith(" ")) {
+        preparedText = `${preparedText} `;
+      }
+    }
+
+    let skillPick: { name: string; others: string[] } | null = null;
+    if (agent?.picks) {
+      const atMatch = /(?:^|\s)@([^\s]+)$/.exec(preparedText.trimEnd());
+      if (atMatch?.[1]) {
+        const candidateName = atMatch[1];
+        let otherSkillNames: string[] = [];
+        if (agent.commands) {
+          try {
+            const cmds = await agent.commands(runningOf(tab).folder || "", runningOf(tab).processes);
+            const atCmds = cmds.filter((c) => c.sign === "@").map((c) => c.name);
+            if (atCmds.includes(candidateName)) {
+              otherSkillNames = atCmds.filter((n) => n !== candidateName);
+              skillPick = { name: candidateName, others: otherSkillNames };
+            }
+          } catch {
+            // fallback: if screen opens a list we still check picks
+          }
+        }
+        if (!skillPick && !agent.commands) {
+          skillPick = { name: candidateName, others: [] };
+        }
+      }
+    }
+
+    const trailingSlashAnywhere =
+      !slashMatch &&
+      agent?.opensList === "anywhere" &&
+      /(?:^|\s)\/([^\s]+)$/.exec(preparedText.trimEnd());
+
+    const needsTwoPhase = Boolean(
+      queueKeySpec ||
+        (typeof agent?.entersAfter === "number" && agent.entersAfter > 0) ||
+        (process.platform === "win32" && agent?.asKeys) ||
+        (slashMatch && (agent?.takes || agent?.opensList || agent?.writesDown)) ||
+        trailingSlashAnywhere ||
+        skillPick ||
+        (agent?.pasted && screen.trim().length > 0),
+    );
+
+    if (!needsTwoPhase) {
+      try {
+        await this.#muxer.sendInput(tabId, { text: preparedText, submit: true });
+        this.#recordSentAt(tabId);
+        return { ok: true };
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+    }
+
+    // Two-phase send: paste text -> wait/verify/handle completion list -> send submit or queue key
+    const beforeScreen = screen;
+    try {
+      await this.#muxer.sendInput(tabId, { text: preparedText });
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+
+    const delayMs = this.#computePostPasteDelayMs(agent, preparedText);
+    if (delayMs > 0) {
+      await this.#sleep(delayMs);
+    } else if (slashMatch || trailingSlashAnywhere || skillPick || agent?.pasted) {
+      await this.#sleep(30);
+    }
+
+    let afterScreen = beforeScreen;
+    try {
+      afterScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch {
+      afterScreen = beforeScreen;
+    }
+
+    // 5. Post-paste verification (`agent.pasted` / `agent.typed` / `agent.input`)
+    if (agent && beforeScreen.trim().length > 0) {
+      let pasteVerdict: boolean | undefined;
+      if (agent.pasted) {
+        try {
+          pasteVerdict = agent.pasted(beforeScreen, afterScreen, preparedText);
+        } catch {
+          pasteVerdict = undefined;
+        }
+        if (pasteVerdict === false) {
+          throw new ChatServiceError(
+            409,
+            "Pasted text could not be verified in the terminal prompt; Enter was withheld.",
+            { code: "unclear", noEnter: true },
+          );
+        }
+      }
+
+      if (pasteVerdict !== true && afterScreen !== beforeScreen) {
+        if (agent.input) {
+          let afterInputState: "empty" | "draft" | null = "draft";
+          try {
+            afterInputState = agent.input(afterScreen);
+          } catch {
+            afterInputState = null;
+          }
+          if (afterInputState === null) {
+            throw new ChatServiceError(
+              409,
+              "Terminal prompt disappeared after pasting; Enter was withheld.",
+              { code: "unclear", noEnter: true },
+            );
+          }
+        }
+        if (agent.typed) {
+          let shown: string | null = null;
+          try {
+            shown = agent.typed(afterScreen);
+          } catch {
+            shown = null;
+          }
+          if (shown !== null && !matchesPastedText(shown, preparedText)) {
+            await this.#sleep(50);
+            try {
+              afterScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+              shown = agent.typed(afterScreen);
+            } catch {
+              // keep previous
+            }
+            const recheck = agent.pasted
+              ? (() => {
+                  try {
+                    return agent.pasted!(beforeScreen, afterScreen, preparedText);
+                  } catch {
+                    return undefined;
+                  }
+                })()
+              : undefined;
+            if (recheck !== true && shown !== null && !matchesPastedText(shown, preparedText)) {
+              throw new ChatServiceError(
+                409,
+                "Terminal prompt text did not match the pasted message; Enter was withheld.",
+                { code: "unclear", noEnter: true },
+              );
+            }
+          }
+        }
+      }
+    }
+
+    let currentScreen = afterScreen;
+
+    // 6. `@skill` list picker (`agent.picks`)
+    if (skillPick && agent?.picks) {
+      let lastPickKey = "";
+      for (let step = 0; step < MAX_PRESS_STEPS; step++) {
+        let pickRes: ReturnType<NonNullable<Agent["picks"]>> = null;
+        try {
+          pickRes = agent.picks(currentScreen, skillPick.name, skillPick.others);
+        } catch {
+          pickRes = null;
+        }
+        if (pickRes === "taken" || pickRes === null) break;
+        if (pickRes === "open") {
+          await this.#sendKeySpec(tabId, "esc");
+          await this.#sleep(30);
+          try {
+            currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+          } catch {
+            break;
+          }
+          break;
+        }
+        const pickSig = `${pickRes.at}:${pickRes.key}`;
+        if (step > 0 && pickSig === lastPickKey) break;
+        lastPickKey = pickSig;
+        await this.#sendKeySpec(tabId, pickRes.key);
+        await this.#sleep(30);
+        try {
+          currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+        } catch {
+          break;
+        }
+        if (pickRes.last) break;
+      }
+    }
+
+    // 7. Slash command completion menu handling (`takes`, `opensList`, `writesDown`)
+    if (slashMatch && effectiveCmdName && agent?.takes) {
+      let taken: number | null = null;
+      try {
+        taken = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+      } catch {
+        taken = null;
+      }
+
+      if (taken === 0) {
+        // Highlighted row is a different command; dismiss list before Enter
+        if (!hasSlashArgs && rowKind === "none") {
+          await this.#muxer.sendInput(tabId, { text: " " }).catch((e) => {
+            throw this.#mapMuxerError(e);
+          });
+        } else {
+          await this.#sendKeySpec(tabId, "esc");
+        }
+        await this.#sleep(30);
+        try {
+          currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+          taken = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+        } catch {
+          taken = null;
+        }
+        if (taken === 0) {
+          throw new ChatServiceError(
+            409,
+            `Command completion menu selected a different command than /${effectiveCmdName}; Enter was withheld.`,
+            { code: "unclear", noEnter: true },
+          );
+        }
+      } else if (
+        typeof taken === "number" &&
+        taken > 1 &&
+        (rowKind === "added" || rowKind === "none")
+      ) {
+        await this.#muxer.sendInput(tabId, { text: " " }).catch((e) => {
+          throw this.#mapMuxerError(e);
+        });
+        await this.#sleep(30);
+        try {
+          currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+        } catch {
+          // keep
+        }
+      } else if (typeof taken === "number" && taken >= 1 && agent.writesDown) {
+        // First Enter only writes down the command and closes the list; second Enter runs it
+        await this.#sendKeySpec(tabId, "enter");
+        await this.#sleep(40);
+        try {
+          currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+        } catch {
+          // proceed to final Enter
+        }
+        let stillOpen: number | null = null;
+        try {
+          stillOpen = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+        } catch {
+          stillOpen = null;
+        }
+        let afterWriteInput: "empty" | "draft" | null = "draft";
+        if (agent.input) {
+          try {
+            afterWriteInput = agent.input(currentScreen);
+          } catch {
+            afterWriteInput = null;
+          }
+        }
+        if (stillOpen === null && afterWriteInput === "empty") {
+          // First Enter already executed the command
+          this.#recordSentAt(tabId);
+          return { ok: true };
+        }
+      }
+    } else if (trailingSlashAnywhere && agent?.takes) {
+      let openCount: number | null = null;
+      try {
+        openCount = agent.takes(currentScreen, trailingSlashAnywhere[1]!, true);
+      } catch {
+        openCount = null;
+      }
+      if (openCount !== null) {
+        await this.#sendKeySpec(tabId, "esc");
+        await this.#sleep(30);
+      }
+    }
+
+    // 8. Final submit or queue key
+    if (queueKeySpec) {
+      await this.#sendKeySpec(tabId, queueKeySpec);
+      this.#recordSentAt(tabId);
+      return { ok: true, queued: true };
+    }
+
+    try {
+      await this.#muxer.sendInput(tabId, { keys: ["Enter"] });
       this.#recordSentAt(tabId);
       return { ok: true };
     } catch (error) {
@@ -2156,9 +3007,111 @@ export class ChatService {
     }
   }
 
-  async sendAction(tabId: string, action: ActionRequest): Promise<{ ok: true }> {
+  async readNow(tabId: string, req: ReadNowRequest = {}): Promise<ReadNowResponse> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    const { agent } = this.#resolveAgent(tab);
+    if (!agent?.readsNow) {
+      throw new ChatServiceError(400, "Read-now is not supported for this agent.");
+    }
+
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_found") {
+        throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+      }
+      screen = "";
+    }
+
+    if (req.conversation) {
+      await this.#assertConversation(tab, agent, screen, liveTabIds, req.conversation);
+    }
+
+    let calls: string[] = [];
+    let recordQueue: string[] = [];
+    if (agent.records?.work) {
+      const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+      if (resolved.kind === "record") {
+        const work = await agent.records.work(resolved.path, false).catch(() => null);
+        if (work) {
+          calls = [...work.calls.values()];
+          recordQueue = work.queue();
+        }
+      }
+    }
+
+    let keySpec: string | null = null;
+    try {
+      keySpec = agent.readsNow(screen, calls);
+    } catch {
+      keySpec = null;
+    }
+
+    if (!keySpec) {
+      const screenWaiting = agent.waiting
+        ? (() => {
+            try {
+              return agent.waiting!(screen);
+            } catch {
+              return [];
+            }
+          })()
+        : [];
+      const screenQueued = agent.queued
+        ? (() => {
+            try {
+              return agent.queued!(screen);
+            } catch {
+              return 0;
+            }
+          })()
+        : 0;
+      if (recordQueue.length === 0 && screenWaiting.length === 0 && screenQueued === 0) {
+        return { ok: true, triggered: false };
+      }
+      throw new ChatServiceError(
+        409,
+        "Agent cannot read queued messages right now.",
+        { code: "no_queue" },
+      );
+    }
+
+    await this.#sendKeySpec(tabId, keySpec);
+    return { ok: true, triggered: true };
+  }
+
+  async sendAction(tabId: string, action: ActionRequest): Promise<ActionResponse> {
     if (action.interrupt) {
-      await this.#interruptTab(tabId);
+      await this.#interruptTab(tabId, action.conversation);
+      return { ok: true };
+    }
+
+    if (action.back) {
+      await this.#goBackQuestion(tabId, action.conversation);
+      return { ok: true };
+    }
+
+    if (typeof action.screen_key === "string" && action.screen_key.length > 0) {
+      const key = action.screen_key.trim().toLowerCase();
+      if (!ALLOWED_SCREEN_KEYS.has(key)) {
+        throw new ChatServiceError(400, `Unsupported screen key: ${action.screen_key}`);
+      }
+      if (action.conversation) {
+        await this.#assertTabConversation(tabId, action.conversation);
+      }
+      await this.#sendKeySpec(tabId, key);
       return { ok: true };
     }
 
@@ -2167,9 +3120,18 @@ export class ChatService {
         ? action.answer_text.trim()
         : null;
 
-    if (action.option_id || answerText) {
-      await this.#answerOption(tabId, action.option_id ?? null, answerText);
-      return { ok: true };
+    const optionIds = Array.isArray(action.options)
+      ? action.options.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      : action.option_id
+        ? [action.option_id]
+        : [];
+
+    if (optionIds.length > 0 || answerText || action.skip) {
+      return this.#answerOption(tabId, optionIds, answerText, Boolean(action.skip), action.conversation);
+    }
+
+    if (action.conversation) {
+      await this.#assertTabConversation(tabId, action.conversation);
     }
 
     const keys: string[] = [];
@@ -2184,7 +3146,10 @@ export class ChatService {
     }
 
     if (keys.length === 0 && !action.text && !action.submit) {
-      throw new ChatServiceError(400, "Action requires interrupt, option_id, keys, text, or submit");
+      throw new ChatServiceError(
+        400,
+        "Action requires interrupt, back, skip, screen_key, option_id, options, keys, text, or submit",
+      );
     }
 
     try {
@@ -2202,13 +3167,16 @@ export class ChatService {
   #buildPaneSummary(
     tab: MuxerTab,
     info: AgentInfo | null,
+    agent: Agent | undefined,
     hasTranscript: boolean,
     status: PaneStatus,
   ): PaneSummary {
     const statusMsg = liveStatusMsg(tab);
+    const { title, topic } = extractPaneTitleAndTopic(tab, agent);
     return {
       id: tab.id,
-      title: tab.title || tab.app || tab.id,
+      title,
+      ...(topic ? { topic } : {}),
       app: tab.app,
       workspace: tab.workspace,
       workspace_label: tab.workspace_label,
@@ -2222,17 +3190,398 @@ export class ChatService {
     };
   }
 
-  #readQuestion(agent: Agent | undefined, screen: string): PendingQuestion | null {
+  #readQuestion(
+    agent: Agent | undefined,
+    screen: string,
+    nowMs = this.#now().getTime(),
+  ): PendingQuestion | null {
     if (!agent?.question || !screen) return null;
     try {
       const asked = agent.question(screen);
       if (asked && typeof asked === "object") {
-        return toPendingQuestion(asked, agent, screen);
+        return toPendingQuestion(asked, agent, screen, nowMs);
       }
     } catch {
       // ignore screen question parse error
     }
     return null;
+  }
+
+  async #readAndHydrateQuestion(
+    agent: Agent | undefined,
+    screen: string,
+    recordPath: string | null,
+    cwd: string,
+    pendingTools: readonly PendingToolRef[],
+    nowMs: number,
+  ): Promise<PendingQuestion | null> {
+    if (!agent?.question || !screen) return null;
+    let asked: Asked | null | false = null;
+    try {
+      asked = agent.question(screen);
+    } catch {
+      return null;
+    }
+    if (!asked || typeof asked !== "object") return null;
+
+    if (
+      !isUnreadableAsked(asked) &&
+      !asked.elsewhere &&
+      recordPath &&
+      agent.records?.detail &&
+      (asked.cut || asked.called || asked.plan) &&
+      pendingTools.length > 0
+    ) {
+      const candidates = pendingTools.slice(-MAX_HYDRATE_TOOL_LOOKUPS).reverse();
+      for (const tool of candidates) {
+        const detail = await agent.records.detail(recordPath, tool.id).catch(() => null);
+        if (!detail) continue;
+        const hydrated = hydrateAskedFromDetail(asked, tool.name, detail, cwd);
+        if (hydrated) {
+          asked = hydrated;
+          break;
+        }
+      }
+    }
+
+    return toPendingQuestion(asked, agent, screen, nowMs);
+  }
+
+  #updatePendingTools(
+    prev: readonly PendingToolRef[] | undefined,
+    entries: readonly ChatEntry[],
+    fresh: boolean,
+  ): PendingToolRef[] {
+    const byId = new Map<string, PendingToolRef>();
+    if (!fresh && prev) {
+      for (const ref of prev) byId.set(ref.id, ref);
+    }
+    for (const entry of entries) {
+      if (entry.type !== "tool") continue;
+      if (entry.ok === null && entry.detail) {
+        byId.set(entry.id, { id: entry.id, name: entry.name });
+      } else {
+        byId.delete(entry.id);
+      }
+    }
+    return [...byId.values()].slice(-MAX_HYDRATE_TOOL_LOOKUPS * 2);
+  }
+
+  #extractScreenMeta(
+    agent: Agent | undefined,
+    screen: string,
+    workData: CollectedWork,
+  ): ScreenMeta {
+    const meta: ScreenMeta = {};
+    const plainScreen = screen ? Bun.stripANSI(screen) : "";
+
+    let screenWaiting: string[] = [];
+    if (screen && agent?.waiting) {
+      try {
+        const w = agent.waiting(screen);
+        if (Array.isArray(w)) screenWaiting = w.filter((s) => typeof s === "string" && s.trim().length > 0);
+      } catch {
+        screenWaiting = [];
+      }
+    }
+
+    let screenQueued = 0;
+    if (screen && agent?.queued) {
+      try {
+        const n = agent.queued(screen);
+        if (typeof n === "number" && Number.isFinite(n) && n > 0) screenQueued = Math.floor(n);
+      } catch {
+        screenQueued = 0;
+      }
+    }
+
+    const queue =
+      workData.queue && workData.queue.length > 0 ? workData.queue : screenWaiting;
+    const queuedCount = Math.max(queue.length, screenQueued);
+    if (queue.length > 0) meta.queue = queue;
+    if (queuedCount > 0) {
+      meta.queued_count = queuedCount;
+      meta.waits = true;
+    }
+
+    if (agent?.clears && queue.length > 0) {
+      try {
+        if (queue.some((words) => agent.clears!(words))) {
+          meta.clears = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (screen && agent?.readsNow) {
+      try {
+        const keySpec = agent.readsNow(screen, workData.calls ?? []);
+        if (typeof keySpec === "string" && keySpec.trim().length > 0) {
+          meta.now = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (screen && agent?.asides) {
+      try {
+        const count = agent.asides(screen);
+        if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+          meta.asides = Math.floor(count);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (screen && agent?.replyTo) {
+      try {
+        const prompt = agent.replyTo(screen);
+        if (typeof prompt === "string" && prompt.trim().length > 0) {
+          meta.reply_to = prompt.trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (plainScreen && agent?.isUp) {
+      try {
+        if (agent.isUp(plainScreen) === true) {
+          meta.scrolled_up = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (plainScreen && agent?.isBeside) {
+      try {
+        if (agent.isBeside(plainScreen) === true) {
+          meta.beside = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return meta;
+  }
+
+  #readDraftText(agent: Agent, screen: string): string | null {
+    if (agent.written) {
+      try {
+        const w = agent.written(screen);
+        if (typeof w === "string") return w;
+      } catch {
+        // fall through
+      }
+    }
+    if (agent.typed) {
+      try {
+        const t = agent.typed(screen);
+        if (typeof t === "string") return t;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  async #clearTerminalDraft(tabId: string, agent: Agent, initialScreen: string): Promise<string> {
+    let currentScreen = initialScreen;
+    for (let step = 0; step < MAX_CLEAR_DRAFT_STEPS; step++) {
+      try {
+        await this.#muxer.sendInput(tabId, { keys: ["Ctrl-U", "Ctrl-K"] });
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+      await this.#sleep(25);
+      try {
+        currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch {
+        return currentScreen;
+      }
+      let state: "empty" | "draft" | null = null;
+      try {
+        state = agent.input ? agent.input(currentScreen) : "empty";
+      } catch {
+        state = null;
+      }
+      if (state === "empty") return currentScreen;
+      if (state === null) {
+        throw new ChatServiceError(
+          409,
+          "Terminal input became unavailable while clearing the draft.",
+          { code: "no_input" },
+        );
+      }
+    }
+    const remaining = this.#readDraftText(agent, currentScreen);
+    throw new ChatServiceError(
+      409,
+      "Could not clear existing draft text from the terminal prompt.",
+      { code: "draft", ...(remaining ? { draft: remaining } : {}) },
+    );
+  }
+
+  async #resolveQueueKey(agent: Agent, tab: MuxerTab): Promise<string | null> {
+    if (!agent.queueKey) return null;
+    let raw: string | undefined;
+    if (typeof agent.queueKey === "string") {
+      raw = agent.queueKey;
+    } else {
+      try {
+        const list = await agent.queueKey(runningOf(tab), false);
+        raw = list.find((item) => typeof item === "string" && item.trim().length > 0);
+      } catch {
+        raw = undefined;
+      }
+    }
+    const trimmed = raw?.trim();
+    if (!trimmed) return null;
+    const lower = trimmed.toLowerCase();
+    if (lower === "enter" || lower === "return") return null;
+    return trimmed;
+  }
+
+  #computePostPasteDelayMs(agent: Agent | undefined, text: string): number {
+    let delay = typeof agent?.entersAfter === "number" && agent.entersAfter > 0 ? agent.entersAfter : 0;
+    if (process.platform === "win32" && agent?.asKeys) {
+      const asKeysDelay = Math.min(4_000, agent.asKeys.each * text.length + agent.asKeys.after);
+      delay = Math.max(delay, asKeysDelay);
+    }
+    return delay;
+  }
+
+  async #sendKeySpec(tabId: string, spec: string): Promise<void> {
+    const tokens = spec.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return;
+
+    const normalized: Array<{ kind: "key"; value: string } | { kind: "text"; value: string }> = [];
+    for (const token of tokens) {
+      const muxerKey = normalizeMuxerKey(token);
+      if (muxerKey) {
+        normalized.push({ kind: "key", value: muxerKey });
+      } else {
+        normalized.push({ kind: "text", value: token });
+      }
+    }
+
+    if (normalized.every((item) => item.kind === "key")) {
+      const keys = normalized.map((item) => item.value);
+      try {
+        if (keys.length === 1 && keys[0] === "Ctrl-C") {
+          await this.#muxer.sendInput(tabId, { interrupt: true });
+        } else {
+          await this.#muxer.sendInput(tabId, { keys });
+        }
+        return;
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+    }
+
+    for (const item of normalized) {
+      try {
+        if (item.kind === "key") {
+          if (item.value === "Ctrl-C") {
+            await this.#muxer.sendInput(tabId, { interrupt: true });
+          } else {
+            await this.#muxer.sendInput(tabId, { keys: [item.value] });
+          }
+        } else {
+          await this.#muxer.sendInput(tabId, { text: item.value });
+        }
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+    }
+  }
+
+  async #assertTabConversation(tabId: string, expectedConversation: string): Promise<void> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+    const { agent } = this.#resolveAgent(tab);
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch {
+      screen = "";
+    }
+    await this.#assertConversation(tab, agent, screen, liveTabIds, expectedConversation);
+  }
+
+  async #assertConversation(
+    tab: MuxerTab,
+    agent: Agent | undefined,
+    screen: string,
+    liveTabIds: ReadonlySet<string>,
+    expectedConversation: string,
+  ): Promise<void> {
+    const want = expectedConversation.trim();
+    if (!want) return;
+    if (!agent?.records) {
+      throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
+    }
+    const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds, true);
+    const actual =
+      resolved.kind === "record"
+        ? basename(resolved.path)
+        : resolved.kind === "fresh" && resolved.begun
+          ? basename(resolved.begun)
+          : null;
+    if (actual !== want) {
+      throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
+    }
+  }
+
+  async #goBackQuestion(tabId: string, expectedConversation?: string): Promise<void> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+
+    const { agent } = this.#resolveAgent(tab);
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch {
+      screen = "";
+    }
+
+    if (expectedConversation) {
+      await this.#assertConversation(tab, agent, screen, liveTabIds, expectedConversation);
+    }
+
+    let backKey = "left";
+    if (agent?.question && screen) {
+      try {
+        const asked = agent.question(screen);
+        if (asked && typeof asked === "object" && asked.back) {
+          backKey = asked.back;
+        }
+      } catch {
+        // fallback to left
+      }
+    }
+    await this.#sendKeySpec(tabId, backKey);
   }
 
   #setRecordMeta(recordPath: string, meta: CachedRecordMeta): void {
@@ -2446,6 +3795,11 @@ export class ChatService {
         this.#cache.delete(tabId);
       }
     }
+    for (const tabId of this.#lastInterruptAtByTab.keys()) {
+      if (!liveById.has(tabId)) {
+        this.#lastInterruptAtByTab.delete(tabId);
+      }
+    }
     return new Set(liveById.keys());
   }
 
@@ -2462,13 +3816,14 @@ export class ChatService {
     return work?.activity;
   }
 
-  async #interruptTab(tabId: string): Promise<void> {
+  async #interruptTab(tabId: string, expectedConversation?: string): Promise<void> {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
@@ -2476,6 +3831,9 @@ export class ChatService {
 
     const { agent } = this.#resolveAgent(tab);
     if (!agent) {
+      if (expectedConversation) {
+        throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
+      }
       try {
         await this.#muxer.sendInput(tabId, { interrupt: true });
         return;
@@ -2484,9 +3842,9 @@ export class ChatService {
       }
     }
 
-    let stopSpec: string | null = "esc";
-    if (agent.stop) {
-      let screen = "";
+    let screen = "";
+    const needsScreen = Boolean(agent.stop || agent.turn || expectedConversation);
+    if (needsScreen) {
       try {
         screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
       } catch (error) {
@@ -2495,6 +3853,53 @@ export class ChatService {
         }
         screen = "";
       }
+    }
+
+    if (expectedConversation) {
+      await this.#assertConversation(tab, agent, screen, liveTabIds, expectedConversation);
+    }
+
+    // If an overlay/list covers part of the screen (`turn.open`), the first Esc only closes it.
+    if (agent.turn && screen) {
+      let turnInfo: ReturnType<NonNullable<Agent["turn"]>> | null = null;
+      try {
+        turnInfo = agent.turn(screen);
+      } catch {
+        turnInfo = null;
+      }
+      if (turnInfo?.open) {
+        const initialStop = agent.stop
+          ? (() => {
+              try {
+                return agent.stop!(screen);
+              } catch {
+                return null;
+              }
+            })()
+          : "esc";
+        if (initialStop && /^esc\b/i.test(initialStop.trim())) {
+          await this.#sendKeySpec(tabId, "esc");
+          await this.#sleep(80);
+          try {
+            screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+          } catch {
+            return;
+          }
+          // If closing the overlay uncovered an already-stopped turn, do not send another Esc
+          try {
+            const afterTurn = agent.turn(screen);
+            if (afterTurn.seconds === null && afterTurn.stops > turnInfo.stops) {
+              return;
+            }
+          } catch {
+            // continue with stop
+          }
+        }
+      }
+    }
+
+    let stopSpec: string | null = "esc";
+    if (agent.stop) {
       try {
         stopSpec = agent.stop(screen);
       } catch {
@@ -2517,12 +3922,25 @@ export class ChatService {
       return;
     }
 
+    // Honor `agent.forgets` double-stop window so an earlier stop timer cannot expire mid-pair
+    if (typeof agent.forgets === "number" && agent.forgets > 0 && keys.length >= 2) {
+      const lastAt = this.#lastInterruptAtByTab.get(tabId);
+      if (lastAt !== undefined) {
+        const elapsed = this.#now().getTime() - lastAt;
+        const remaining = agent.forgets - elapsed;
+        if (elapsed >= 0 && remaining > 0 && remaining <= 300) {
+          await this.#sleep(remaining + 20);
+        }
+      }
+    }
+
     try {
       if (keys.length === 1 && keys[0] === "Ctrl-C") {
         await this.#muxer.sendInput(tabId, { interrupt: true });
       } else {
         await this.#muxer.sendInput(tabId, { keys });
       }
+      this.#lastInterruptAtByTab.set(tabId, this.#now().getTime());
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
@@ -2588,26 +4006,34 @@ export class ChatService {
         ? Math.round(work.worked)
         : undefined;
 
+    const queue = work.queue().filter((item) => typeof item === "string" && item.trim().length > 0);
+    const calls = [...work.calls.values()];
+
     return {
       ...(tasks.length > 0 ? { tasks } : {}),
       ...(planSteps.length > 0 ? { plan: { steps: planSteps } } : {}),
       ...(goal ? { goal } : {}),
       ...(workedMs !== undefined ? { worked: workedMs, worked_whole: Boolean(work.whole) } : {}),
       ...(work.activity ? { activity: work.activity } : {}),
+      ...(queue.length > 0 ? { queue } : {}),
+      ...(calls.length > 0 ? { calls } : {}),
     };
   }
 
   async #answerOption(
     tabId: string,
-    optionId: string | null,
+    optionIds: readonly string[],
     answerText: string | null,
-  ): Promise<void> {
+    skip = false,
+    expectedConversation?: string,
+  ): Promise<ActionResponse> {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    const liveTabIds = this.#pruneCache(tabsRes.tabs);
     const tab = tabsRes.tabs.find((t) => t.id === tabId);
     if (!tab) throw new ChatServiceError(404, `Pane not found: ${tabId}`);
 
@@ -2619,20 +4045,69 @@ export class ChatService {
       screen = "";
     }
 
+    if (expectedConversation) {
+      await this.#assertConversation(tab, agent, screen, liveTabIds, expectedConversation);
+    }
+
+    let initialAsked: Asked | null = null;
+    if (agent?.question && screen) {
+      try {
+        const q = agent.question(screen);
+        if (q && typeof q === "object") initialAsked = q;
+      } catch {
+        initialAsked = null;
+      }
+    }
+
+    let selectedLabel: string | null = null;
+    if (initialAsked && !isUnreadableAsked(initialAsked)) {
+      const offered = answersOf(initialAsked);
+      for (const chosenId of optionIds) {
+        const match = offered.find((opt) => opt.id === chosenId);
+        if (match?.away) {
+          throw new ChatServiceError(
+            409,
+            "This option may allow more than shown here and must be answered in the terminal.",
+            { code: "question" },
+          );
+        }
+        if (match && selectedLabel === null) {
+          selectedLabel = match.label;
+        }
+      }
+      if (skip && optionIds.length === 0 && !answerText && !initialAsked.optional) {
+        throw new ChatServiceError(400, "This question is required and cannot be skipped.");
+      }
+    }
+
+    const isMany = Boolean(initialAsked?.many) || optionIds.length > 1;
+    const overGiven = initialAsked?.given;
+
     if (agent?.press && screen) {
       let currentScreen = screen;
       let didPress = false;
       let lastPressKey = "";
       for (let step = 0; step < MAX_PRESS_STEPS; step++) {
         let press = null;
-        if (answerText) {
+        const makeChoice = (opts: string[], txt: string | null): Choice => ({
+          options: opts,
+          text: txt,
+          ...(isMany ? { many: true } : {}),
+          ...(overGiven ? { over: overGiven } : {}),
+        });
+
+        if (isMany) {
+          press = agent.press(currentScreen, makeChoice([...optionIds], answerText));
+        } else if (answerText) {
           // Ovis agents expect options: [] with text for single-select free-text answers.
-          press = agent.press(currentScreen, { options: [], text: answerText });
-          if (!press && optionId) {
-            press = agent.press(currentScreen, { options: [optionId], text: answerText });
+          press = agent.press(currentScreen, makeChoice([], answerText));
+          if (!press && optionIds.length > 0) {
+            press = agent.press(currentScreen, makeChoice([...optionIds], answerText));
           }
-        } else if (optionId) {
-          press = agent.press(currentScreen, { options: [optionId], text: null });
+        } else if (optionIds.length > 0) {
+          press = agent.press(currentScreen, makeChoice([...optionIds], null));
+        } else if (skip) {
+          press = agent.press(currentScreen, makeChoice([], null));
         }
         if (!press) break;
 
@@ -2647,25 +4122,43 @@ export class ChatService {
             throw this.#mapMuxerError(e);
           });
         } else {
-          const norm = normalizeMuxerKey(press.key);
-          if (norm) {
-            await this.#muxer.sendInput(tabId, { keys: [norm] }).catch((e) => {
-              throw this.#mapMuxerError(e);
-            });
-          } else {
-            await this.#muxer.sendInput(tabId, { text: press.key }).catch((e) => {
-              throw this.#mapMuxerError(e);
-            });
+          await this.#sendKeySpec(tabId, press.key);
+          if (press.shows) {
+            // Two-stage inspection: pointer moved to reveal `under[id]` details; wait for user confirmation
+            return { ok: true, shows: true };
           }
-          if (press.last) return;
+          if (press.last) {
+            // Check `agent.asksMore(screen, label)` for follow-up confirmation prompts (e.g. OpenCode Reject reason)
+            if (agent.asksMore && selectedLabel) {
+              await this.#sleep(60);
+              let nextScreen = "";
+              try {
+                nextScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+              } catch {
+                nextScreen = "";
+              }
+              if (nextScreen) {
+                let moreKey: string | null | undefined;
+                try {
+                  moreKey = agent.asksMore(nextScreen, selectedLabel);
+                } catch {
+                  moreKey = undefined;
+                }
+                if (typeof moreKey === "string" && moreKey.trim().length > 0) {
+                  await this.#sendKeySpec(tabId, moreKey);
+                }
+              }
+            }
+            return { ok: true };
+          }
         }
         try {
           currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
         } catch {
-          return;
+          return { ok: true };
         }
       }
-      if (didPress) return;
+      if (didPress) return { ok: true };
     }
 
     // Fallback when agent.press is unavailable or returned null immediately
@@ -2675,20 +4168,22 @@ export class ChatService {
       } catch (error) {
         throw this.#mapMuxerError(error);
       }
-      return;
+      return { ok: true };
     }
 
-    if (!optionId) return;
-    const norm = normalizeMuxerKey(optionId);
+    const firstOptionId = optionIds[0];
+    if (!firstOptionId) return { ok: true };
+    const norm = normalizeMuxerKey(firstOptionId);
     try {
       if (norm) {
         await this.#muxer.sendInput(tabId, { keys: [norm] });
       } else {
-        await this.#muxer.sendInput(tabId, { text: optionId, submit: true });
+        await this.#muxer.sendInput(tabId, { text: firstOptionId, submit: true });
       }
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    return { ok: true };
   }
 
   async #hasAnyTranscript(tab: MuxerTab, agent: Agent | undefined): Promise<boolean> {
@@ -2713,6 +4208,7 @@ export class ChatService {
     records: Records,
     screen: string,
     liveTabIds?: ReadonlySet<string>,
+    freshOwn = false,
   ): Promise<ResolvedRecord> {
     const pid = pidOf(tab);
     const existingCache = this.#cache.get(tab.id);
@@ -2738,7 +4234,7 @@ export class ChatService {
 
     let parsedClaim: ParsedClaim = { kind: "none" };
     if (records.own) {
-      const rawClaim = await records.own(running, []).catch(() => undefined);
+      const rawClaim = await records.own(running, [], freshOwn || undefined).catch(() => undefined);
       parsedClaim = parseClaim(rawClaim as ClaimLike);
     }
 
@@ -2820,7 +4316,27 @@ export class ChatService {
       return { kind: "none" };
     }
 
-    const matchScreen = prepareScreenForMatch(agent, plainScreen);
+    const screenObscured = Boolean(
+      plainScreen &&
+        ((agent.isUp &&
+          (() => {
+            try {
+              return agent.isUp!(plainScreen) === true;
+            } catch {
+              return false;
+            }
+          })()) ||
+          (agent.isBeside &&
+            (() => {
+              try {
+                return agent.isBeside!(plainScreen) === true;
+              } catch {
+                return false;
+              }
+            })())),
+    );
+
+    const matchScreen = screenObscured ? "" : prepareScreenForMatch(agent, plainScreen);
     if (matchScreen) {
       let bestPath: string | null = null;
       let bestScore = 0;

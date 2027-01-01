@@ -19,7 +19,7 @@ import {
 } from "./Icons.tsx";
 import { formatEffortLabel } from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
-import { extractSlashQuery, filterSlashCommands } from "./slash-commands.ts";
+import { extractCommandQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
 import { formatDuration, formatTokens } from "./work-groups.ts";
 
@@ -79,6 +79,12 @@ export function syncTextareaHeight(ta: TextareaHeightLike, draft: string): void 
   ta.style.height = nextHeight > 0 ? `${nextHeight}px` : "";
 }
 
+export interface DraftConflictState {
+  pendingId?: string;
+  text: string;
+  terminalDraft: string;
+}
+
 export function Composer({
   paneId,
   draft,
@@ -87,6 +93,16 @@ export function Composer({
   worked,
   workedWhole,
   suggestion = null,
+  queue = [],
+  queuedCount = 0,
+  canReadNow = false,
+  queueClears = false,
+  readNowBusy = false,
+  replyTo = null,
+  asidesCount = 0,
+  scrolledUp = false,
+  beside = false,
+  draftConflict = null,
   commands = [],
   models = [],
   modelsKeeps = false,
@@ -100,6 +116,9 @@ export function Composer({
   onChangeDraft,
   onSend,
   onInterrupt,
+  onReadNow,
+  onOverrideDraft,
+  onDismissDraftConflict,
   onSelectModel,
   onSelectEffort,
   onClearModelError,
@@ -111,6 +130,16 @@ export function Composer({
   worked?: number;
   workedWhole?: boolean;
   suggestion?: string | null;
+  queue?: readonly string[];
+  queuedCount?: number;
+  canReadNow?: boolean;
+  queueClears?: boolean;
+  readNowBusy?: boolean;
+  replyTo?: string | null;
+  asidesCount?: number;
+  scrolledUp?: boolean;
+  beside?: boolean;
+  draftConflict?: DraftConflictState | null;
   commands?: readonly SlashCommand[];
   models?: readonly ModelChoiceItem[];
   modelsKeeps?: boolean;
@@ -124,6 +153,9 @@ export function Composer({
   onChangeDraft: (next: string) => void;
   onSend: (text?: string) => void;
   onInterrupt: () => void;
+  onReadNow?: () => void;
+  onOverrideDraft?: () => void;
+  onDismissDraftConflict?: () => void;
   onSelectModel?: (modelId: string) => Promise<boolean> | void;
   onSelectEffort?: (effort: string) => Promise<boolean> | void;
   onClearModelError?: () => void;
@@ -160,16 +192,20 @@ export function Composer({
   const canSend = Boolean(paneId) && !sending && !hasUploading && hasPayload;
   const hasModels = models.length > 0;
 
-  const slashQuery = useMemo(() => extractSlashQuery(draft), [draft]);
+  const commandQuery = useMemo(() => extractCommandQuery(draft, commands), [draft, commands]);
   const slashMatches = useMemo(() => {
-    if (slashQuery === null || dismissedDraft === draft) return [];
-    return filterSlashCommands(commands, slashQuery);
-  }, [commands, slashQuery, dismissedDraft, draft]);
+    if (commandQuery === null || dismissedDraft === draft) return [];
+    return filterSlashCommands(commands, commandQuery.query, 12, commandQuery.sign);
+  }, [commands, commandQuery, dismissedDraft, draft]);
 
   const menuOpen =
-    !modelMenuOpen && slashQuery !== null && dismissedDraft !== draft && slashMatches.length > 0;
+    !modelMenuOpen && commandQuery !== null && dismissedDraft !== draft && slashMatches.length > 0;
   const safeIndex =
     slashMatches.length > 0 ? Math.min(activeIndex, slashMatches.length - 1) : 0;
+
+  const effectiveQueueCount = Math.max(queue.length, queuedCount);
+  const showQueueStrip = effectiveQueueCount > 0;
+  const cleanReplyTo = replyTo?.trim() || null;
 
   const cleanSuggestion = suggestion?.trim() || null;
   const showSuggestion =
@@ -177,12 +213,15 @@ export function Composer({
     !hasDraft &&
     !menuOpen &&
     !modelMenuOpen &&
-    !isWorking;
+    !isWorking &&
+    !showQueueStrip &&
+    !cleanReplyTo;
 
-  // Reset active highlight when slash query or pane changes
+  // Reset active highlight when command query or pane changes
+  const commandQueryKey = commandQuery ? `${commandQuery.sign}:${commandQuery.query}` : null;
   useEffect(() => {
     setActiveIndex(0);
-  }, [slashQuery, paneId]);
+  }, [commandQueryKey, paneId]);
 
   useEffect(() => {
     setDismissedDraft(null);
@@ -414,7 +453,9 @@ export function Composer({
   };
 
   const selectSlashCommand = (cmd: SlashCommand) => {
-    const next = `/${cmd.name} `;
+    const prefix = cmd.sign ?? "/";
+    const before = commandQuery && commandQuery.start > 0 ? draft.slice(0, commandQuery.start) : "";
+    const next = `${before}${prefix}${cmd.name} `;
     setDismissedDraft(null);
     setActiveIndex(0);
     onChangeDraft(next);
@@ -432,7 +473,7 @@ export function Composer({
     onClearModelError?.();
     setModelMenuOpen((prev) => {
       const next = !prev;
-      if (next && slashQuery !== null) {
+      if (next && commandQuery !== null) {
         setDismissedDraft(draft);
       }
       return next;
@@ -492,7 +533,12 @@ export function Composer({
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         const chosen = slashMatches[safeIndex];
-        if (chosen && draft !== `/${chosen.name}`) {
+        const chosenPrefix = chosen?.sign ?? "/";
+        const exactMatch =
+          chosen &&
+          commandQuery &&
+          draft.slice(commandQuery.start) === `${chosenPrefix}${chosen.name}`;
+        if (chosen && !exactMatch) {
           selectSlashCommand(chosen);
         } else {
           setDismissedDraft(draft);
@@ -556,6 +602,58 @@ export function Composer({
             onSelectModel={(id) => void handleChooseModel(id)}
             onSelectEffort={(effort) => void handleChooseEffort(effort)}
           />
+        )}
+
+        {cleanReplyTo && (
+          <div className="reply-strip" role="status">
+            <span className="dot dot-blocked" aria-hidden="true" />
+            <span className="reply-strip-label">Direct reply</span>
+            <span className="reply-strip-sep" aria-hidden="true">·</span>
+            <span className="reply-strip-text" title={cleanReplyTo}>
+              {cleanReplyTo}
+            </span>
+          </div>
+        )}
+
+        {showQueueStrip && (
+          <div className="queue-strip" role="region" aria-label="Queued messages">
+            <div className="queue-strip-head">
+              <div className="queue-strip-meta">
+                <span className="queue-strip-title">
+                  {effectiveQueueCount === 1 ? "Queued" : `Queued (${effectiveQueueCount})`}
+                </span>
+                {queueClears && (
+                  <>
+                    <span className="queue-strip-sep" aria-hidden="true">·</span>
+                    <span className="queue-strip-note">starts new conversation</span>
+                  </>
+                )}
+              </div>
+              {canReadNow && onReadNow && (
+                <button
+                  type="button"
+                  className="queue-now-btn"
+                  disabled={readNowBusy}
+                  onClick={onReadNow}
+                >
+                  {readNowBusy && <SpinnerIcon size={11} />}
+                  <span>Read now</span>
+                </button>
+              )}
+            </div>
+            {queue.length > 0 && (
+              <div className="queue-strip-items">
+                {queue.slice(0, 3).map((item, idx) => (
+                  <div key={`${idx}:${item}`} className="queue-strip-item" title={item}>
+                    {item}
+                  </div>
+                ))}
+                {queue.length > 3 && (
+                  <div className="queue-strip-more">+{queue.length - 3} more queued</div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {showSuggestion && cleanSuggestion && (
@@ -633,9 +731,13 @@ export function Composer({
             disabled={!paneId}
             placeholder={
               paneId
-                ? isWorking
-                  ? "Type to steer or queue next message…"
-                  : "Message agent…"
+                ? cleanReplyTo
+                  ? "Reply directly…"
+                  : asidesCount > 0
+                    ? `Answer ${asidesCount === 1 ? "pending question" : `${asidesCount} pending questions`}…`
+                    : isWorking
+                      ? "Type to steer or queue next message…"
+                      : "Message agent…"
                 : "Select a pane…"
             }
             onCompositionStart={() => {
@@ -647,7 +749,7 @@ export function Composer({
             onPaste={handlePaste}
             onChange={(e) => {
               setDismissedDraft(null);
-              if (modelMenuOpen && extractSlashQuery(e.target.value) !== null) {
+              if (modelMenuOpen && extractCommandQuery(e.target.value, commands) !== null) {
                 setModelMenuOpen(false);
               }
               onChangeDraft(e.target.value);
@@ -748,6 +850,18 @@ export function Composer({
                 </>
               )}
               {runs?.plans && <span className="composer-plan-tag">Plan</span>}
+              {scrolledUp && (
+                <>
+                  <span className="composer-meta-sep" aria-hidden="true">·</span>
+                  <span className="composer-meta-note">Scrolled up</span>
+                </>
+              )}
+              {beside && (
+                <>
+                  <span className="composer-meta-sep" aria-hidden="true">·</span>
+                  <span className="composer-meta-note">Aside view</span>
+                </>
+              )}
             </div>
 
             <div className="composer-actions">
@@ -802,6 +916,39 @@ export function Composer({
           </div>
         </div>
       </div>
+
+      {draftConflict && (
+        <div className="draft-conflict-bar" role="alert">
+          <div className="draft-conflict-text">
+            <span>Terminal prompt has unsent text</span>
+            {draftConflict.terminalDraft && (
+              <code className="draft-conflict-preview" title={draftConflict.terminalDraft}>
+                {draftConflict.terminalDraft}
+              </code>
+            )}
+          </div>
+          <div className="draft-conflict-actions">
+            {onOverrideDraft && (
+              <button
+                type="button"
+                className="draft-conflict-btn primary"
+                onClick={onOverrideDraft}
+              >
+                Replace &amp; send
+              </button>
+            )}
+            {onDismissDraftConflict && (
+              <button
+                type="button"
+                className="draft-conflict-btn"
+                onClick={onDismissDraftConflict}
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {sendError && <div className="send-error">{sendError}</div>}
     </div>

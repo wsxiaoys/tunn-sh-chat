@@ -6,6 +6,8 @@ import {
   shouldShowStreamingText,
 } from "../../src/chat-merge.ts";
 import type {
+  ActionRequest,
+  ApiErrorResponse,
   ChatEntry,
   ChatResponse,
   ChatTask,
@@ -18,7 +20,7 @@ import type {
   SlashCommand,
   WritingEvent,
 } from "../../src/types.ts";
-import { Composer } from "./Composer.tsx";
+import { Composer, type DraftConflictState } from "./Composer.tsx";
 import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
 import {
   advanceTouchGesture,
@@ -269,7 +271,9 @@ export function App() {
   const [activeHelper, setActiveHelper] = useState<ChatTask | null>(null);
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const [actionBusyPaneId, setActionBusyPaneId] = useState<string | null>(null);
+  const [readNowBusyPaneId, setReadNowBusyPaneId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [draftConflict, setDraftConflict] = useState<DraftConflictState | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [hasNewOutput, setHasNewOutput] = useState(false);
 
@@ -296,6 +300,7 @@ export function App() {
     setModelsInfo(nextId ? (modelsCache.peek(nextId) ?? EMPTY_MODELS) : EMPTY_MODELS);
     setActiveHelper(null);
     setActionError(null);
+    setDraftConflict(null);
     setModelError(null);
     setShowJump(false);
     setHasNewOutput(false);
@@ -310,6 +315,7 @@ export function App() {
 
   const modelBusy = Boolean(route.paneId) && modelBusyPaneId === route.paneId;
   const actionBusy = Boolean(route.paneId) && actionBusyPaneId === route.paneId;
+  const readNowBusy = Boolean(route.paneId) && readNowBusyPaneId === route.paneId;
 
   const activePaneIdRef = useRef<string | null>(route.paneId);
   activePaneIdRef.current = route.paneId;
@@ -1038,21 +1044,36 @@ export function App() {
   };
 
   const transmitPending = useCallback(
-    async (paneId: string, pendingId: string, text: string) => {
+    async (
+      paneId: string,
+      pendingId: string,
+      text: string,
+      opts?: { conversation?: string | null; over?: string | boolean },
+    ) => {
       try {
+        const payload: Record<string, unknown> = { text };
+        if (opts?.conversation) payload.conversation = opts.conversation;
+        if (opts?.over !== undefined) payload.over = opts.over;
         const res = await fetch(`/api/panes/${encodeURIComponent(paneId)}/send`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify(payload),
         });
         if (activePaneIdRef.current !== paneId) return;
         if (!res.ok) {
-          const err = (await res.json().catch(() => ({}))) as { error?: string };
-          setPendingMessages((prev) =>
-            markPendingFailed(prev, pendingId, err.error ?? `Failed to send (${res.status})`),
-          );
+          const err = (await res.json().catch(() => ({}))) as Partial<ApiErrorResponse>;
+          const errMsg = err.error ?? `Failed to send (${res.status})`;
+          if (err.code === "draft") {
+            setDraftConflict({
+              pendingId,
+              text,
+              terminalDraft: err.draft ?? "",
+            });
+          }
+          setPendingMessages((prev) => markPendingFailed(prev, pendingId, errMsg));
           return;
         }
+        setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
         setPendingMessages((prev) => markPendingQueued(prev, pendingId));
       } catch (error) {
         if (activePaneIdRef.current !== paneId) return;
@@ -1070,11 +1091,13 @@ export function App() {
 
     const paneId = route.paneId;
     const entries = chat?.pane.id === paneId ? chat.entries : [];
+    const conversation = chat?.pane.id === paneId ? chat.conversation : null;
     const pending = createPendingMessage(paneId, text, entries);
 
     setDraft("");
     writeStoredDraft(paneId, "", draftsRef.current);
     setActionError(null);
+    setDraftConflict(null);
     setPendingMessages((prev) => [...prev, pending]);
 
     stickRef.current = true;
@@ -1085,7 +1108,7 @@ export function App() {
       if (el) el.scrollTop = el.scrollHeight;
     });
 
-    void transmitPending(paneId, pending.id, text);
+    void transmitPending(paneId, pending.id, text, { conversation });
   };
 
   const handleRetryPending = useCallback(
@@ -1093,33 +1116,87 @@ export function App() {
       const target = pendingMessages.find((m) => m.id === pendingId);
       if (!target) return;
       const entries = chat?.pane.id === target.paneId ? chat.entries : [];
+      const conversation = chat?.pane.id === target.paneId ? chat.conversation : null;
       setActionError(null);
+      setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
       setPendingMessages((prev) => markPendingRetrying(prev, pendingId, entries));
-      void transmitPending(target.paneId, target.id, target.text);
+      void transmitPending(target.paneId, target.id, target.text, { conversation });
     },
     [chat, pendingMessages, transmitPending],
   );
 
+  const handleOverrideDraft = useCallback(() => {
+    const conflict = draftConflict;
+    const paneId = route.paneId;
+    if (!conflict || !paneId) return;
+    const entries = chat?.pane.id === paneId ? chat.entries : [];
+    const conversation = chat?.pane.id === paneId ? chat.conversation : null;
+    const overValue = conflict.terminalDraft || true;
+    setDraftConflict(null);
+    setActionError(null);
+    if (conflict.pendingId && pendingMessages.some((m) => m.id === conflict.pendingId)) {
+      setPendingMessages((prev) => markPendingRetrying(prev, conflict.pendingId!, entries));
+      void transmitPending(paneId, conflict.pendingId, conflict.text, {
+        conversation,
+        over: overValue,
+      });
+    } else {
+      const pending = createPendingMessage(paneId, conflict.text, entries);
+      setPendingMessages((prev) => [...prev, pending]);
+      void transmitPending(paneId, pending.id, conflict.text, {
+        conversation,
+        over: overValue,
+      });
+    }
+  }, [draftConflict, route.paneId, chat, pendingMessages, transmitPending]);
+
   const handleDismissPending = useCallback((pendingId: string) => {
+    setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
     setPendingMessages((prev) => dismissPendingMessage(prev, pendingId));
   }, []);
 
-  const handleAction = async (payload: {
-    option_id?: string;
-    answer_text?: string;
-    text?: string;
-    submit?: boolean;
-    interrupt?: boolean;
-  }): Promise<boolean> => {
+  const handleReadNow = useCallback(async () => {
+    const targetPaneId = route.paneId;
+    if (!targetPaneId || readNowBusy) return;
+    setReadNowBusyPaneId(targetPaneId);
+    setActionError(null);
+    try {
+      const conversation = chat?.pane.id === targetPaneId ? chat.conversation : null;
+      const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/now`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(conversation ? { conversation } : {}),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        if (activePaneIdRef.current === targetPaneId) {
+          setActionError(err.error ?? `Failed to read queued messages (${res.status})`);
+        }
+      }
+    } catch (error) {
+      if (activePaneIdRef.current === targetPaneId) {
+        setActionError(error instanceof Error ? error.message : "Failed to read queued messages");
+      }
+    } finally {
+      setReadNowBusyPaneId((prev) => (prev === targetPaneId ? null : prev));
+    }
+  }, [route.paneId, readNowBusy, chat]);
+
+  const handleAction = async (payload: ActionRequest): Promise<boolean> => {
     const targetPaneId = route.paneId;
     if (!targetPaneId || actionBusy) return false;
     setActionBusyPaneId(targetPaneId);
     setActionError(null);
     try {
+      const conversation = chat?.pane.id === targetPaneId ? chat.conversation : null;
+      const bodyPayload: ActionRequest = {
+        ...payload,
+        ...(conversation && !payload.conversation ? { conversation } : {}),
+      };
       const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/action`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyPayload),
       });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1146,10 +1223,16 @@ export function App() {
       setModelBusyPaneId(targetPaneId);
       setModelError(null);
       try {
+        const cachedForConv = chatCache.peek(targetPaneId);
+        const conversation = cachedForConv?.conversation ?? undefined;
+        const bodyReq: ModelChangeRequest = {
+          ...req,
+          ...(conversation && !req.conversation ? { conversation } : {}),
+        };
         const res = await fetch(`/api/panes/${encodeURIComponent(targetPaneId)}/model`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(req),
+          body: JSON.stringify(bodyReq),
         });
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -1295,6 +1378,16 @@ export function App() {
             <p>
               No coding agent detected in this pane. Start Claude Code, Codex, or another supported
               agent to see a structured chat stream here.
+            </p>
+          </div>
+        );
+      case "cloud":
+        return (
+          <div className="empty-state">
+            <h2>Cloud session</h2>
+            <p>
+              {activePane?.agent?.name ?? "This agent"} is running a remote cloud session with no
+              local transcript on this machine.
             </p>
           </div>
         );
@@ -1511,8 +1604,18 @@ export function App() {
               <QuestionBar
                 question={chat.question}
                 busy={actionBusy}
+                embed={route.embed}
                 onSelect={(optionId) => void handleAction({ option_id: optionId })}
+                onSubmitMulti={(options, text) =>
+                  handleAction({
+                    options,
+                    ...(text ? { answer_text: text } : {}),
+                  })
+                }
                 onSubmitText={handleQuestionSubmitText}
+                onBack={() => void handleAction({ back: true })}
+                onSkip={() => void handleAction({ skip: true })}
+                onSendScreenKey={(key) => void handleAction({ screen_key: key })}
               />
             )}
 
@@ -1524,6 +1627,16 @@ export function App() {
               worked={chat?.worked}
               workedWhole={chat?.worked_whole}
               suggestion={chat?.suggestion ?? null}
+              queue={chat?.queue}
+              queuedCount={chat?.queued_count}
+              canReadNow={Boolean(chat?.now)}
+              queueClears={Boolean(chat?.clears)}
+              readNowBusy={readNowBusy}
+              replyTo={chat?.reply_to ?? null}
+              asidesCount={chat?.asides ?? 0}
+              scrolledUp={Boolean(chat?.scrolled_up)}
+              beside={Boolean(chat?.beside)}
+              draftConflict={draftConflict}
               commands={slashCommands}
               models={modelsInfo.models}
               modelsKeeps={Boolean(modelsInfo.keeps)}
@@ -1537,6 +1650,9 @@ export function App() {
               onChangeDraft={handleDraftChange}
               onSend={handleSend}
               onInterrupt={() => void handleAction({ interrupt: true })}
+              onReadNow={() => void handleReadNow()}
+              onOverrideDraft={handleOverrideDraft}
+              onDismissDraftConflict={() => setDraftConflict(null)}
               onSelectModel={(model) => handleChangeModel({ model })}
               onSelectEffort={(effort) => handleChangeModel({ effort })}
               onClearModelError={() => setModelError(null)}

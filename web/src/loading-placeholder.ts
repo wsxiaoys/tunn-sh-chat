@@ -22,6 +22,7 @@ export type EmptyStateKind =
   | "loading-hidden"
   | "loading"
   | "no-agent"
+  | "cloud"
   | "no-transcript"
   | "empty-conversation";
 
@@ -80,7 +81,9 @@ export function resolveEmptyStateKind(params: {
     return params.showLoadingPlaceholder ? "loading" : "loading-hidden";
   }
   if (params.chat.from === "none") {
-    return params.chat.reason === "no_agent" ? "no-agent" : "no-transcript";
+    if (params.chat.reason === "no_agent") return "no-agent";
+    if (params.chat.reason === "cloud") return "cloud";
+    return "no-transcript";
   }
   return "empty-conversation";
 }

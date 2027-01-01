@@ -112,7 +112,11 @@ describe("HTTP & SSE Server", () => {
         }
         if (url.pathname === "/v1/muxer/tabs/t15g/screen") {
           screenRequests++;
-          return Response.json({ id: "t15g", ansi: true, screen: "Pong from assistant." });
+          return Response.json({
+            id: "t15g",
+            ansi: true,
+            screen: "Pong from assistant.\n────────────────────\n❯ \n────────────────────",
+          });
         }
         if (
           (url.pathname === "/v1/muxer/tabs/t15g/input" ||

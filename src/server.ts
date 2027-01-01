@@ -13,6 +13,8 @@ import type {
   ChatResponse,
   ModelChangeRequest,
   QuickHealthResponse,
+  ReadNowRequest,
+  SendMessageOptions,
   WritingEvent,
 } from "./types.ts";
 
@@ -111,6 +113,21 @@ async function readJsonBody<T>(req: Request): Promise<T> {
       throw new ChatServiceError(400, "JSON body must be an object");
     }
     return body as T;
+  } catch (error) {
+    if (error instanceof ChatServiceError) throw error;
+    throw new ChatServiceError(400, "Invalid JSON request body");
+  }
+}
+
+async function readOptionalJsonBody<T>(req: Request): Promise<Partial<T>> {
+  const raw = await req.text();
+  if (!raw.trim()) return {};
+  try {
+    const body = JSON.parse(raw) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new ChatServiceError(400, "JSON body must be an object");
+    }
+    return body as Partial<T>;
   } catch (error) {
     if (error instanceof ChatServiceError) throw error;
     throw new ChatServiceError(400, "Invalid JSON request body");
@@ -745,7 +762,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         );
       }
 
-      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|commands|models|model|upload)$/.exec(pathname);
+      const paneMatch = /^\/api\/panes\/([^/]+)\/(chat|events|send|action|now|commands|models|model|upload)$/.exec(pathname);
       if (paneMatch) {
         let tabId: string;
         try {
@@ -784,11 +801,46 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         }
         if (action === "send") {
           if (req.method !== "POST") return methodNotAllowed("POST");
-          const body = await readJsonBody<{ text?: unknown }>(req);
+          const body = await readJsonBody<{
+            text?: unknown;
+            conversation?: unknown;
+            over?: unknown;
+          }>(req);
           if (typeof body.text !== "string") {
             return jsonResponse({ error: "Field `text` must be a string" }, 400);
           }
-          return jsonResponse(await service.sendMessage(tabId, body.text));
+          if (
+            body.conversation !== undefined &&
+            body.conversation !== null &&
+            typeof body.conversation !== "string"
+          ) {
+            return jsonResponse({ error: "Field `conversation` must be a string or null" }, 400);
+          }
+          if (
+            body.over !== undefined &&
+            typeof body.over !== "string" &&
+            typeof body.over !== "boolean"
+          ) {
+            return jsonResponse({ error: "Field `over` must be a string or boolean" }, 400);
+          }
+          const sendOpts: SendMessageOptions = {
+            ...(body.conversation !== undefined ? { conversation: body.conversation } : {}),
+            ...(body.over !== undefined ? { over: body.over } : {}),
+          };
+          return jsonResponse(await service.sendMessage(tabId, body.text, sendOpts));
+        }
+        if (action === "now") {
+          if (req.method !== "POST") return methodNotAllowed("POST");
+          const body = await readOptionalJsonBody<ReadNowRequest>(req);
+          if (body.conversation !== undefined && typeof body.conversation !== "string") {
+            return jsonResponse({ error: "Field `conversation` must be a string" }, 400);
+          }
+          return jsonResponse(
+            await service.readNow(
+              tabId,
+              body.conversation !== undefined ? { conversation: body.conversation } : undefined,
+            ),
+          );
         }
         if (action === "commands") {
           if (req.method !== "GET") return methodNotAllowed("GET");
@@ -849,7 +901,15 @@ export function startServer(options: ServerOptions = {}): RunningServer {
       });
     } catch (error) {
       if (error instanceof ChatServiceError) {
-        return jsonResponse({ error: error.message }, error.status);
+        return jsonResponse(
+          {
+            error: error.message,
+            ...(error.code ? { code: error.code } : {}),
+            ...(error.draft !== undefined ? { draft: error.draft } : {}),
+            ...(error.noEnter ? { no_enter: true } : {}),
+          },
+          error.status,
+        );
       }
       const message = error instanceof Error ? error.message : String(error);
       return jsonResponse({ error: message }, 500);

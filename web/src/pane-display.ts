@@ -66,7 +66,11 @@ export function formatWorkspaceLabel(
 
 export function formatPaneDisplay(pane: PaneSummary): PaneDisplay {
   const workspaceLabel = formatWorkspaceLabel(pane);
-  const rawTitle = pane.title.trim();
+  const rawTopic = pane.topic?.trim() ?? "";
+  const rawTitle =
+    rawTopic && !isShellPromptTitle(rawTopic) && !isOpaqueWorkspaceLabel(rawTopic)
+      ? rawTopic
+      : pane.title.trim();
   const rawCwd = pane.cwd_label.trim();
   const fullAgent = pane.agent?.name.trim() || null;
   const shortAgent = fullAgent ? shortAgentLabel(fullAgent) : null;
