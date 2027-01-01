@@ -1,0 +1,7 @@
+node_modules/
+web/dist/
+dist/
+tunn-sh-chat
+src/generated-assets.ts
+*.log
+.DS_Store

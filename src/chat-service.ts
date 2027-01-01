@@ -1,0 +1,777 @@
+import { basename } from "node:path";
+import type { Agent, Asked, Claim, Records, Running } from "../vendor/ovis/packages/agents/agent.ts";
+import { agentOf, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
+import { answersOf } from "../vendor/ovis/packages/agents/screen.ts";
+import type { Detail, Entry } from "../vendor/ovis/packages/wire/v1.ts";
+import {
+  type MuxerClientLike,
+  MuxerClientError,
+  type MuxerTab,
+  normalizeMuxerKey,
+} from "./muxer-client.ts";
+import type {
+  ActionRequest,
+  AgentInfo,
+  ChatEntry,
+  ChatResponse,
+  ChatRuns,
+  HealthResponse,
+  PanesResponse,
+  PaneStatus,
+  PaneSummary,
+  PendingQuestion,
+  ToolDetail,
+} from "./types.ts";
+
+const MAX_CANDIDATES = 8;
+const MAX_TOOL_OUTPUT_CHARS = 6_000;
+const MAX_TOOL_DIFF_CHARS = 6_000;
+const MAX_TOOL_ARGS_CHARS = 2_000;
+const MAX_PRESS_STEPS = 6;
+
+interface CachedTranscript {
+  recordPath: string;
+  agentId: string;
+  cwd: string;
+}
+
+export class ChatServiceError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ChatServiceError";
+    this.status = status;
+  }
+}
+
+function normalizeStatus(raw?: string): PaneStatus | null {
+  switch (raw?.toLowerCase()) {
+    case "working":
+    case "running":
+    case "busy":
+      return "working";
+    case "blocked":
+    case "waiting":
+    case "asks":
+    case "approval":
+      return "blocked";
+    case "error":
+    case "failed":
+      return "error";
+    case "done":
+    case "completed":
+      return "done";
+    case "idle":
+    case "ready":
+      return "idle";
+    default:
+      return null;
+  }
+}
+
+function commandsOf(tab: MuxerTab): readonly (readonly string[])[] {
+  if (tab.foreground?.argv && tab.foreground.argv.length > 0) {
+    return [tab.foreground.argv];
+  }
+  if (tab.foreground?.name) {
+    return [[tab.foreground.name]];
+  }
+  return [];
+}
+
+function runningOf(tab: MuxerTab): Running {
+  const folder = tab.foreground?.cwd || tab.cwd || "";
+  const argv =
+    tab.foreground?.argv && tab.foreground.argv.length > 0
+      ? tab.foreground.argv
+      : tab.foreground?.name
+        ? [tab.foreground.name]
+        : [];
+  const processes =
+    tab.foreground?.pid || argv.length > 0
+      ? [{ pid: tab.foreground?.pid ?? 0, argv }]
+      : [];
+  return { folder, processes, session: null };
+}
+
+export function identifyAgent(tab: MuxerTab): { info: AgentInfo | null; agent: Agent | undefined } {
+  const { agent: id } = whoIsIn({
+    told: tab.app || null,
+    commands: commandsOf(tab),
+    title: tab.title,
+  });
+  if (!id) return { info: null, agent: undefined };
+  const resolved = agentOf(id);
+  return {
+    info: { id: resolved?.id ?? id, name: resolved?.name ?? id },
+    agent: resolved,
+  };
+}
+
+function deriveStatus(tab: MuxerTab, agent: Agent | undefined, screen?: string, hasQuestion = false): PaneStatus {
+  if (hasQuestion) return "blocked";
+  const fromTab = normalizeStatus(tab.status?.state);
+  if (fromTab === "blocked" || fromTab === "error" || fromTab === "working") {
+    return fromTab;
+  }
+  if (screen && agent?.turn) {
+    try {
+      const turn = agent.turn(screen);
+      if (turn.seconds !== null) return "working";
+    } catch {
+      // ignore screen parse error
+    }
+  }
+  if (fromTab) return fromTab;
+  if (agent?.says && tab.title) {
+    const titleStatus = agent.says(tab.title);
+    if (titleStatus && titleStatus !== "unknown") {
+      return titleStatus;
+    }
+  }
+  return "idle";
+}
+
+function normalizeForMatch(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function scoreShownAgainstScreen(shown: readonly string[], plainScreen: string): number {
+  if (!plainScreen || shown.length === 0) return 0;
+  const normScreen = normalizeForMatch(plainScreen);
+  if (!normScreen) return 0;
+
+  let score = 0;
+  const tail = shown.slice(-24);
+  for (const rawLine of tail) {
+    const line = normalizeForMatch(rawLine);
+    if (line.length < 6) continue;
+    if (normScreen.includes(line)) {
+      score += Math.min(line.length, 48);
+    } else if (line.length > 24 && normScreen.includes(line.slice(0, 24))) {
+      score += 12;
+    }
+  }
+  return score;
+}
+
+function extractPathFromClaim(claim: Claim): { exact?: string; among?: readonly string[] } {
+  if (typeof claim === "string") return { exact: claim };
+  if (!claim || typeof claim !== "object") return {};
+  if ("path" in claim && typeof claim.path === "string") return { exact: claim.path };
+  if ("among" in claim && Array.isArray(claim.among)) return { among: claim.among };
+  return {};
+}
+
+function truncateText(text: string, maxChars: number): { value: string; truncated: boolean } {
+  if (text.length <= maxChars) return { value: text, truncated: false };
+  return { value: `${text.slice(0, maxChars)}\n… (truncated)`, truncated: true };
+}
+
+function buildUnifiedDiff(oldStr: string, newStr: string): string {
+  const oldLines = oldStr.split(/\r?\n/);
+  const newLines = newStr.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of oldLines) out.push(`- ${line}`);
+  for (const line of newLines) out.push(`+ ${line}`);
+  return out.join("\n");
+}
+
+function formatToolDetail(detail: Detail | null): ToolDetail | undefined {
+  if (!detail) return undefined;
+  const given = detail.given ?? {};
+  const result: ToolDetail = {};
+  let truncated = false;
+
+  const command =
+    typeof given["command"] === "string"
+      ? given["command"]
+      : typeof given["cmd"] === "string"
+        ? given["cmd"]
+        : undefined;
+  if (command) result.command = command;
+
+  const path =
+    typeof given["file_path"] === "string"
+      ? given["file_path"]
+      : typeof given["path"] === "string"
+        ? given["path"]
+        : typeof given["filename"] === "string"
+          ? given["filename"]
+          : undefined;
+  if (path) result.path = path;
+
+  let diffText: string | undefined;
+  if (typeof given["old_string"] === "string" && typeof given["new_string"] === "string") {
+    diffText = buildUnifiedDiff(given["old_string"], given["new_string"]);
+  } else if (typeof given["old_str"] === "string" && typeof given["new_str"] === "string") {
+    diffText = buildUnifiedDiff(given["old_str"], given["new_str"]);
+  } else if (typeof given["patch"] === "string") {
+    diffText = given["patch"];
+  } else if (typeof given["diff"] === "string") {
+    diffText = given["diff"];
+  } else if (typeof given["content"] === "string" && path) {
+    diffText = given["content"]
+      .split(/\r?\n/)
+      .map((line) => `+ ${line}`)
+      .join("\n");
+  }
+
+  if (diffText) {
+    const t = truncateText(diffText, MAX_TOOL_DIFF_CHARS);
+    result.diff = t.value;
+    truncated ||= t.truncated;
+  }
+
+  if (!result.command && !result.diff && Object.keys(given).length > 0) {
+    try {
+      const json = JSON.stringify(given, null, 2);
+      if (json && json !== "{}") {
+        const t = truncateText(json, MAX_TOOL_ARGS_CHARS);
+        result.args_preview = t.value;
+        truncated ||= t.truncated;
+      }
+    } catch {
+      // ignore unserializable args
+    }
+  }
+
+  if (typeof detail.answer === "string" && detail.answer.trim().length > 0) {
+    const t = truncateText(detail.answer, MAX_TOOL_OUTPUT_CHARS);
+    result.output = t.value;
+    truncated ||= t.truncated;
+  }
+
+  if (truncated) result.truncated = true;
+  if (
+    !result.command &&
+    !result.path &&
+    !result.diff &&
+    !result.args_preview &&
+    !result.output
+  ) {
+    return undefined;
+  }
+  return result;
+}
+
+function toPendingQuestion(asked: Asked, agent: Agent, screen: string): PendingQuestion {
+  const rawOptions = answersOf(asked);
+  const options = rawOptions.map((opt) => {
+    let key: string | undefined;
+    if (agent.press) {
+      try {
+        const press = agent.press(screen, { options: [opt.id], text: null });
+        if (press && "key" in press) key = press.key;
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      id: opt.id,
+      label: opt.label,
+      detail: opt.detail,
+      ...(key ? { key } : {}),
+    };
+  });
+  return {
+    text: asked.text,
+    about: asked.about,
+    ...(asked.command ? { command: asked.command } : {}),
+    ...(asked.topic ? { topic: asked.topic } : {}),
+    ...(asked.place ? { place: asked.place } : {}),
+    many: asked.many,
+    write: asked.write,
+    options,
+  };
+}
+
+function relativizePath(value: string, cwd: string): string {
+  if (!cwd) return value;
+  const prefix = cwd.endsWith("/") ? cwd : cwd + "/";
+  return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+}
+
+function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEntry {
+  switch (entry.type) {
+    case "user":
+      return {
+        type: "user",
+        id: entry.id,
+        at: entry.at,
+        text: entry.text,
+        files: entry.files,
+      };
+    case "text":
+      return {
+        type: "text",
+        id: entry.id,
+        at: entry.at,
+        text: entry.text,
+        ...(entry.update ? { update: true } : {}),
+        ...(entry.ends ? { ends: true } : {}),
+      };
+    case "thinking":
+      return {
+        type: "thinking",
+        id: entry.id,
+        at: entry.at,
+        text: entry.text,
+      };
+    case "tool":
+      return {
+        type: "tool",
+        id: entry.id,
+        at: entry.at,
+        name: entry.name,
+        summary: relativizePath(entry.summary, cwd),
+        ok: entry.ok,
+        detail: entry.detail,
+        ...(toolDetail ? { tool_detail: toolDetail.path ? { ...toolDetail, path: relativizePath(toolDetail.path, cwd) } : toolDetail } : {}),
+      };
+    case "files":
+      return {
+        type: "files",
+        id: entry.id,
+        at: entry.at,
+        changed: entry.changed,
+        ...(entry.added ? { added: entry.added } : {}),
+        ...(entry.deleted ? { deleted: entry.deleted } : {}),
+        ...(entry.lines ? { lines: entry.lines } : {}),
+      };
+    case "note":
+      return {
+        type: "note",
+        id: entry.id,
+        at: entry.at,
+        text: entry.text,
+        ...(entry.failed ? { failed: true } : {}),
+        ...(entry.of ? { of: entry.of } : {}),
+        ...(entry.title ? { title: entry.title } : {}),
+      };
+  }
+}
+
+export class ChatService {
+  readonly #muxer: MuxerClientLike;
+  readonly #cache = new Map<string, CachedTranscript>();
+
+  constructor(muxer: MuxerClientLike) {
+    this.#muxer = muxer;
+  }
+
+  async health(): Promise<HealthResponse> {
+    try {
+      const res = await this.#muxer.listTabs();
+      return {
+        ok: true,
+        sock_connected: true,
+        muxer: res.muxer,
+        sock_path: this.#muxer.sockPath,
+      };
+    } catch (error) {
+      return {
+        ok: true,
+        sock_connected: false,
+        muxer: "",
+        sock_path: this.#muxer.sockPath,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async listPanes(): Promise<PanesResponse> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      return {
+        sock_connected: false,
+        muxer: "",
+        panes: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    const panes = await Promise.all(
+      tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
+        const { info, agent } = identifyAgent(tab);
+        const hasTranscript = await this.#hasAnyTranscript(tab, agent);
+        const status = deriveStatus(tab, agent);
+        return {
+          id: tab.id,
+          title: tab.title || tab.app || tab.id,
+          app: tab.app,
+          workspace: tab.workspace,
+          workspace_label: tab.workspace_label,
+          cwd: tab.cwd,
+          cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
+          active: tab.active,
+          agent: info,
+          status,
+          ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+          has_transcript: hasTranscript,
+        };
+      }),
+    );
+
+    return {
+      sock_connected: true,
+      muxer: tabsRes.muxer,
+      panes,
+    };
+  }
+
+  async getPaneChat(tabId: string): Promise<ChatResponse> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "offline") {
+        throw new ChatServiceError(503, error.message);
+      }
+      throw new ChatServiceError(502, error instanceof Error ? error.message : String(error));
+    }
+
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) {
+      throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+    }
+
+    let screen = "";
+    try {
+      const screenRes = await this.#muxer.getScreen(tabId, { ansi: true });
+      screen = screenRes.screen;
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_found") {
+        throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+      }
+      // 501 Not Implemented or transient capture miss: proceed with empty screen
+    }
+
+    const { info, agent } = identifyAgent(tab);
+    let question: PendingQuestion | null = null;
+    if (agent?.question && screen) {
+      try {
+        const asked = agent.question(screen);
+        if (asked && typeof asked === "object") {
+          question = toPendingQuestion(asked, agent, screen);
+        }
+      } catch {
+        // ignore screen question parse error
+      }
+    }
+
+    const basePane = (hasTranscript: boolean): PaneSummary => ({
+      id: tab.id,
+      title: tab.title || tab.app || tab.id,
+      app: tab.app,
+      workspace: tab.workspace,
+      workspace_label: tab.workspace_label,
+      cwd: tab.cwd,
+      cwd_label: tab.cwd_label || (tab.cwd ? basename(tab.cwd) : ""),
+      active: tab.active,
+      agent: info,
+      status: deriveStatus(tab, agent, screen, question !== null),
+      ...(tab.status?.msg ? { status_msg: tab.status.msg } : {}),
+      has_transcript: hasTranscript,
+    });
+
+    if (!info) {
+      return {
+        pane: basePane(false),
+        from: "none",
+        reason: "no_agent",
+        conversation: null,
+        entries: [],
+        question,
+        updated_at: Date.now(),
+      };
+    }
+
+    if (!agent?.records) {
+      return {
+        pane: basePane(false),
+        from: "none",
+        reason: "unsupported_agent",
+        conversation: null,
+        entries: [],
+        question,
+        updated_at: Date.now(),
+      };
+    }
+
+    const recordPath = await this.#resolveRecord(tab, agent, agent.records, screen);
+    if (!recordPath) {
+      return {
+        pane: basePane(false),
+        from: "none",
+        reason: "no_transcript",
+        conversation: null,
+        entries: [],
+        question,
+        updated_at: Date.now(),
+      };
+    }
+
+    const stretch = await agent.records.read(recordPath, { files: true }).catch(() => null);
+    if (!stretch) {
+      return {
+        pane: basePane(false),
+        from: "none",
+        reason: "unreadable_transcript",
+        conversation: null,
+        entries: [],
+        question,
+        updated_at: Date.now(),
+      };
+    }
+
+    const entries = await Promise.all(
+      stretch.entries.map(async (entry): Promise<ChatEntry> => {
+        if (entry.type === "tool" && entry.detail) {
+          const detail = await agent.records!.detail(recordPath, entry.id).catch(() => null);
+          return toChatEntry(entry, tab.cwd, formatToolDetail(detail));
+        }
+        return toChatEntry(entry, tab.cwd);
+      }),
+    );
+
+    const runs: ChatRuns | undefined = stretch.runs
+      ? {
+          ...(stretch.runs.model ? { model: stretch.runs.model } : {}),
+          ...(stretch.runs.effort !== undefined ? { effort: stretch.runs.effort } : {}),
+          ...(stretch.runs.context !== undefined ? { context: stretch.runs.context } : {}),
+          ...(stretch.runs.plans !== undefined ? { plans: stretch.runs.plans } : {}),
+        }
+      : undefined;
+
+    return {
+      pane: basePane(true),
+      from: "record",
+      conversation: basename(recordPath),
+      entries,
+      ...(runs && Object.keys(runs).length > 0 ? { runs } : {}),
+      question,
+      updated_at: Date.now(),
+    };
+  }
+
+  async sendMessage(tabId: string, text: string): Promise<{ ok: true }> {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      throw new ChatServiceError(400, "Message text cannot be empty");
+    }
+    try {
+      await this.#muxer.sendInput(tabId, { text, submit: true });
+      return { ok: true };
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+  }
+
+  async sendAction(tabId: string, action: ActionRequest): Promise<{ ok: true }> {
+    if (action.interrupt) {
+      try {
+        await this.#muxer.sendInput(tabId, { interrupt: true });
+        return { ok: true };
+      } catch (error) {
+        throw this.#mapMuxerError(error);
+      }
+    }
+
+    if (action.option_id) {
+      await this.#answerOption(tabId, action.option_id, action.answer_text ?? null);
+      return { ok: true };
+    }
+
+    const keys: string[] = [];
+    if (action.keys && action.keys.length > 0) {
+      for (const rawKey of action.keys) {
+        const normalized = normalizeMuxerKey(rawKey);
+        if (!normalized) {
+          throw new ChatServiceError(400, `Unsupported key: ${rawKey}`);
+        }
+        keys.push(normalized);
+      }
+    }
+
+    if (keys.length === 0 && !action.text && !action.submit) {
+      throw new ChatServiceError(400, "Action requires interrupt, option_id, keys, text, or submit");
+    }
+
+    try {
+      await this.#muxer.sendInput(tabId, {
+        ...(action.text ? { text: action.text } : {}),
+        ...(keys.length > 0 ? { keys } : {}),
+        ...(action.submit ? { submit: true } : {}),
+      });
+      return { ok: true };
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+  }
+
+  async #answerOption(tabId: string, optionId: string, answerText: string | null): Promise<void> {
+    let tabsRes;
+    try {
+      tabsRes = await this.#muxer.listTabs();
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+    const tab = tabsRes.tabs.find((t) => t.id === tabId);
+    if (!tab) throw new ChatServiceError(404, `Pane not found: ${tabId}`);
+
+    const { agent } = identifyAgent(tab);
+    let screen = "";
+    try {
+      screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+    } catch {
+      screen = "";
+    }
+
+    if (agent?.press && screen) {
+      let currentScreen = screen;
+      for (let step = 0; step < MAX_PRESS_STEPS; step++) {
+        const press = agent.press(currentScreen, { options: [optionId], text: answerText });
+        if (!press) break;
+        if ("text" in press) {
+          await this.#muxer.sendInput(tabId, { text: press.text }).catch((e) => {
+            throw this.#mapMuxerError(e);
+          });
+        } else {
+          const norm = normalizeMuxerKey(press.key);
+          if (norm) {
+            await this.#muxer.sendInput(tabId, { keys: [norm] }).catch((e) => {
+              throw this.#mapMuxerError(e);
+            });
+          } else {
+            await this.#muxer.sendInput(tabId, { text: press.key }).catch((e) => {
+              throw this.#mapMuxerError(e);
+            });
+          }
+          if (press.last) return;
+        }
+        try {
+          currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+
+    // Fallback when agent.press is unavailable: treat optionId as literal shortcut or key
+    const norm = normalizeMuxerKey(optionId);
+    try {
+      if (norm) {
+        await this.#muxer.sendInput(tabId, { keys: [norm] });
+      } else {
+        await this.#muxer.sendInput(tabId, { text: optionId, submit: true });
+      }
+    } catch (error) {
+      throw this.#mapMuxerError(error);
+    }
+  }
+
+  async #hasAnyTranscript(tab: MuxerTab, agent: Agent | undefined): Promise<boolean> {
+    if (!agent?.records) return false;
+    const cached = this.#cache.get(tab.id);
+    if (cached && cached.agentId === agent.id && cached.cwd === tab.cwd) {
+      return true;
+    }
+    const running = runningOf(tab);
+    if (!running.folder && !agent.records.anywhere) return false;
+    try {
+      const candidates = await agent.records.of(running);
+      return candidates.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async #resolveRecord(
+    tab: MuxerTab,
+    agent: Agent,
+    records: Records,
+    screen: string,
+  ): Promise<string | null> {
+    const running = runningOf(tab);
+    if (!running.folder && !records.anywhere) return null;
+
+    if (records.own) {
+      const claim = await records.own(running, []).catch(() => undefined);
+      const { exact } = extractPathFromClaim(claim);
+      if (exact) {
+        this.#cache.set(tab.id, { recordPath: exact, agentId: agent.id, cwd: tab.cwd });
+        return exact;
+      }
+    }
+
+    let rawCandidates: string[] = [];
+    try {
+      rawCandidates = await records.of(running);
+    } catch {
+      rawCandidates = [];
+    }
+    if (rawCandidates.length === 0) return null;
+
+    const candidates: string[] = [];
+    for (const candidate of rawCandidates.slice(0, MAX_CANDIDATES)) {
+      const isFed = records.fed ? await records.fed(candidate).catch(() => false) : false;
+      if (!isFed) candidates.push(candidate);
+    }
+    if (candidates.length === 0) return null;
+
+    const plainScreen = screen ? Bun.stripANSI(screen) : "";
+    if (plainScreen) {
+      let bestPath: string | null = null;
+      let bestScore = 0;
+
+      for (const candidate of candidates) {
+        const shown = records.known
+          ? await records.known(candidate).catch(() => [])
+          : (await records.read(candidate).catch(() => null))?.shown ?? [];
+        const score = scoreShownAgainstScreen(shown, plainScreen);
+        if (score > bestScore) {
+          bestScore = score;
+          bestPath = candidate;
+        }
+      }
+
+      if (bestPath && bestScore > 0) {
+        this.#cache.set(tab.id, { recordPath: bestPath, agentId: agent.id, cwd: tab.cwd });
+        return bestPath;
+      }
+    }
+
+    const cached = this.#cache.get(tab.id);
+    if (
+      cached &&
+      cached.agentId === agent.id &&
+      cached.cwd === tab.cwd &&
+      candidates.includes(cached.recordPath)
+    ) {
+      return cached.recordPath;
+    }
+
+    const fallback = candidates[0] ?? null;
+    if (fallback) {
+      this.#cache.set(tab.id, { recordPath: fallback, agentId: agent.id, cwd: tab.cwd });
+    }
+    return fallback;
+  }
+
+  #mapMuxerError(error: unknown): ChatServiceError {
+    if (error instanceof ChatServiceError) return error;
+    if (error instanceof MuxerClientError) {
+      if (error.kind === "offline") return new ChatServiceError(503, error.message);
+      if (error.kind === "not_found") return new ChatServiceError(404, error.message);
+      if (error.kind === "not_implemented") return new ChatServiceError(501, error.message);
+      if (error.kind === "bad_request") return new ChatServiceError(400, error.message);
+      return new ChatServiceError(error.status ?? 502, error.message);
+    }
+    return new ChatServiceError(500, error instanceof Error ? error.message : String(error));
+  }
+}

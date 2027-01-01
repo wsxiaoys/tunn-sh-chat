@@ -1,0 +1,343 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { MuxerInputRequest, MuxerTab } from "../src/muxer-client.ts";
+import { createPaneWatcherHub, startServer } from "../src/server.ts";
+import type { ChatResponse } from "../src/types.ts";
+import { projectOf } from "../vendor/ovis/packages/agents/claude/projects.ts";
+
+const cleanupDirs: string[] = [];
+const savedEnv: Record<string, string | undefined> = {};
+
+function setTempEnv(key: string, value: string): void {
+  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+  process.env[key] = value;
+}
+
+afterEach(() => {
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+    delete savedEnv[k];
+  }
+  while (cleanupDirs.length > 0) {
+    rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("HTTP & SSE Server", () => {
+  it("serves /api/health, /api/panes, /api/panes/:id/{chat,events,send,action}, and SPA fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-srv-"));
+    cleanupDirs.push(dir);
+    const sockPath = join(dir, "daemon.sock");
+    const claudeHome = join(dir, "claude-home");
+    const repoDir = join(dir, "demo-repo");
+    mkdirSync(repoDir, { recursive: true });
+    setTempEnv("CLAUDE_CONFIG_DIR", claudeHome);
+
+    const projectDir = join(claudeHome, "projects", projectOf(repoDir));
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      join(projectDir, "33333333-3333-3333-3333-333333333333.jsonl"),
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          timestamp: "2027-01-01T05:00:00.000Z",
+          cwd: repoDir,
+          message: { role: "user", content: "Ping from HTTP server test" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a1",
+          timestamp: "2027-01-01T05:00:02.000Z",
+          cwd: repoDir,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Pong from assistant." }],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const inputs: MuxerInputRequest[] = [];
+    let screenRequests = 0;
+    const tabs: MuxerTab[] = [
+      {
+        id: "t15g",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "workstation-a",
+        cwd: repoDir,
+        cwd_label: "demo-repo",
+        active: true,
+        status: { state: "idle" },
+        foreground: { pid: 888, name: "claude", argv: ["claude"], cwd: repoDir },
+      },
+    ];
+
+    const fakeDaemon = Bun.serve({
+      unix: sockPath,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/muxer/tabs") {
+          return Response.json({ muxer: "fake-mux", tabs });
+        }
+        if (url.pathname === "/v1/muxer/tabs/t15g/screen") {
+          screenRequests++;
+          return Response.json({ id: "t15g", ansi: true, screen: "Pong from assistant." });
+        }
+        if (url.pathname === "/v1/muxer/tabs/t15g/input" && req.method === "POST") {
+          inputs.push((await req.json()) as MuxerInputRequest);
+          return Response.json({ ok: true });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      },
+    });
+
+    const srv = startServer({ port: 0, sockPath, ssePollMs: 120 });
+
+    try {
+      // Health
+      const healthRes = await fetch(`${srv.url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { ok: boolean; sock_connected: boolean; muxer: string };
+      expect(health.ok).toBe(true);
+      expect(health.sock_connected).toBe(true);
+      expect(health.muxer).toBe("fake-mux");
+
+      // Wrong method returns 405
+      const badMethod = await fetch(`${srv.url}/api/health`, { method: "POST" });
+      expect(badMethod.status).toBe(405);
+      expect(badMethod.headers.get("allow")).toBe("GET");
+
+      // Panes list does not poll screen
+      const panesRes = await fetch(`${srv.url}/api/panes`);
+      expect(panesRes.status).toBe(200);
+      const panes = (await panesRes.json()) as { panes: Array<{ id: string; has_transcript: boolean }> };
+      expect(panes.panes).toHaveLength(1);
+      expect(panes.panes[0]?.has_transcript).toBe(true);
+      expect(screenRequests).toBe(0);
+
+      // Pane chat
+      const chatRes = await fetch(`${srv.url}/api/panes/t15g/chat`);
+      expect(chatRes.status).toBe(200);
+      const chat = (await chatRes.json()) as { from: string; entries: Array<{ type: string; text?: string }> };
+      expect(chat.from).toBe("record");
+      expect(chat.entries.some((e) => e.type === "text" && e.text === "Pong from assistant.")).toBe(true);
+
+      // Unknown pane returns 404
+      const missingRes = await fetch(`${srv.url}/api/panes/unknown/chat`);
+      expect(missingRes.status).toBe(404);
+
+      // Send message
+      const sendRes = await fetch(`${srv.url}/api/panes/t15g/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "Run checks" }),
+      });
+      expect(sendRes.status).toBe(200);
+      expect(inputs.at(-1)).toEqual({ text: "Run checks", submit: true });
+
+      // Empty message rejected
+      const emptySend = await fetch(`${srv.url}/api/panes/t15g/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "   " }),
+      });
+      expect(emptySend.status).toBe(400);
+
+      // Action (interrupt & keys)
+      const interruptRes = await fetch(`${srv.url}/api/panes/t15g/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ interrupt: true }),
+      });
+      expect(interruptRes.status).toBe(200);
+      expect(inputs.at(-1)).toEqual({ interrupt: true });
+
+      const keyRes = await fetch(`${srv.url}/api/panes/t15g/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ keys: ["enter"] }),
+      });
+      expect(keyRes.status).toBe(200);
+      expect(inputs.at(-1)).toEqual({ keys: ["Enter"] });
+
+      const badKeyRes = await fetch(`${srv.url}/api/panes/t15g/action`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ keys: ["NotAKey"] }),
+      });
+      expect(badKeyRes.status).toBe(400);
+
+      // SSE delivers initial event and stops polling when disconnected
+      const ac = new AbortController();
+      const sseRes = await fetch(`${srv.url}/api/panes/t15g/events`, { signal: ac.signal });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      const reader = sseRes.body!.getReader();
+      const firstChunk = await reader.read();
+      const textChunk = new TextDecoder().decode(firstChunk.value);
+      expect(textChunk).toContain("event: chat");
+      expect(textChunk).toContain("Pong from assistant.");
+      ac.abort();
+      await reader.cancel().catch(() => {});
+
+      const countAfterDisconnect = screenRequests;
+      await Bun.sleep(280);
+      expect(screenRequests).toBeLessThanOrEqual(countAfterDisconnect + 1);
+
+      // SPA fallback on /pane/:id
+      const spaRes = await fetch(`${srv.url}/pane/t15g?embed=1`);
+      expect(spaRes.status).toBe(200);
+      expect(spaRes.headers.get("content-type")).toContain("text/html");
+      const html = await spaRes.text();
+      expect(html).toContain("<div id=\"root\">");
+    } finally {
+      srv.stop();
+      fakeDaemon.stop(true);
+    }
+  });
+
+  it("handles offline daemon.sock gracefully on /api/health and /api/panes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tunn-chat-off-"));
+    cleanupDirs.push(dir);
+    const srv = startServer({ port: 0, sockPath: join(dir, "absent.sock") });
+    try {
+      const h = (await (await fetch(`${srv.url}/api/health`)).json()) as {
+        ok: boolean;
+        sock_connected: boolean;
+      };
+      expect(h.ok).toBe(true);
+      expect(h.sock_connected).toBe(false);
+
+      const p = (await (await fetch(`${srv.url}/api/panes`)).json()) as {
+        sock_connected: boolean;
+        panes: unknown[];
+      };
+      expect(p.sock_connected).toBe(false);
+      expect(p.panes).toEqual([]);
+    } finally {
+      srv.stop();
+    }
+  });
+
+  it("tears down PaneWatcher and stops polling when SSE enqueue throws or signal is already aborted", async () => {
+    let calls = 0;
+    let messageText = "initial";
+    const makeChat = (): ChatResponse => ({
+      pane: {
+        id: "p1",
+        title: "claude",
+        app: "claude",
+        workspace: "ws-1",
+        workspace_label: "workstation-a",
+        cwd: "/tmp/demo",
+        cwd_label: "demo",
+        active: true,
+        agent: { id: "claude", name: "Claude" },
+        status: "idle",
+        has_transcript: true,
+      },
+      from: "record",
+      conversation: "conv-1",
+      entries: [{ type: "text", id: "e1", at: 1, text: messageText }],
+      question: null,
+      updated_at: Date.now(),
+    });
+
+    const hub = createPaneWatcherHub(
+      {
+        async getPaneChat() {
+          calls++;
+          return makeChat();
+        },
+      },
+      30,
+    );
+
+    try {
+      // 1. Already-aborted signal at subscription start: closes sink, creates no watcher, makes 0 polls
+      let abortedClosed = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            throw new Error("should not enqueue when already aborted");
+          },
+          close() {
+            abortedClosed = true;
+          },
+        },
+        AbortSignal.abort(),
+      );
+      expect(abortedClosed).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+      await Bun.sleep(90);
+      expect(calls).toBe(0);
+
+      // 2. Enqueue error on initial snapshot (before abort/cancel fires): cleans up subscriber & stops polling
+      const ac1 = new AbortController();
+      let closedOnInitialError = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            throw new TypeError("Controller is already closed");
+          },
+          close() {
+            closedOnInitialError = true;
+          },
+        },
+        ac1.signal,
+      );
+      expect(hub.activeWatcherCount()).toBe(1);
+      await Bun.sleep(20);
+      expect(closedOnInitialError).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+      const callsAfterInitialError = calls;
+      expect(callsAfterInitialError).toBe(1);
+      await Bun.sleep(100);
+      expect(calls).toBe(callsAfterInitialError);
+
+      // 3. Enqueue succeeds initially, then throws on a subsequent poll broadcast: cleans up watcher & stops polling
+      const ac2 = new AbortController();
+      let enqueueCount = 0;
+      let closedOnPollError = false;
+      hub.attachSubscriber(
+        "p1",
+        {
+          enqueue() {
+            enqueueCount++;
+            if (enqueueCount > 1) {
+              throw new TypeError("Broken pipe");
+            }
+          },
+          close() {
+            closedOnPollError = true;
+          },
+        },
+        ac2.signal,
+      );
+      await Bun.sleep(20);
+      expect(enqueueCount).toBe(1);
+      expect(hub.activeWatcherCount()).toBe(1);
+
+      messageText = "updated reply";
+      await Bun.sleep(70);
+      expect(enqueueCount).toBe(2);
+      expect(closedOnPollError).toBe(true);
+      expect(hub.activeWatcherCount()).toBe(0);
+
+      const callsAfterPollError = calls;
+      await Bun.sleep(100);
+      expect(calls).toBe(callsAfterPollError);
+    } finally {
+      hub.stopAll();
+    }
+  });
+});

@@ -1,0 +1,141 @@
+export type PaneStatus = "working" | "blocked" | "error" | "done" | "idle";
+
+export interface AgentInfo {
+  id: string;
+  name: string;
+}
+
+export interface PaneSummary {
+  id: string;
+  title: string;
+  app: string;
+  workspace: string;
+  workspace_label: string;
+  cwd: string;
+  cwd_label: string;
+  active: boolean;
+  agent: AgentInfo | null;
+  status: PaneStatus;
+  status_msg?: string;
+  has_transcript: boolean;
+}
+
+export interface ToolDetail {
+  command?: string;
+  path?: string;
+  diff?: string;
+  args_preview?: string;
+  output?: string;
+  truncated?: boolean;
+}
+
+export type ChatEntry =
+  | {
+      type: "user";
+      id: string;
+      at: number | null;
+      text: string;
+      files: string[];
+    }
+  | {
+      type: "text";
+      id: string;
+      at: number | null;
+      text: string;
+      update?: boolean;
+      ends?: boolean;
+    }
+  | {
+      type: "thinking";
+      id: string;
+      at: number | null;
+      text: string;
+    }
+  | {
+      type: "tool";
+      id: string;
+      at: number | null;
+      name: string;
+      summary: string;
+      ok: boolean | null;
+      detail: boolean;
+      tool_detail?: ToolDetail;
+    }
+  | {
+      type: "files";
+      id: string;
+      at: number | null;
+      changed: string[];
+      added?: string[];
+      deleted?: string[];
+      lines?: Array<{ added: number; removed: number } | null>;
+    }
+  | {
+      type: "note";
+      id: string;
+      at: number | null;
+      text: string;
+      failed?: boolean;
+      of?: string;
+      title?: string;
+    };
+
+export interface PendingQuestionOption {
+  id: string;
+  label: string;
+  detail: string | null;
+  key?: string;
+}
+
+export interface PendingQuestion {
+  text: string;
+  about: string | null;
+  command?: string;
+  topic?: string;
+  place?: string;
+  many: boolean;
+  write: boolean;
+  options: PendingQuestionOption[];
+}
+
+export interface ChatRuns {
+  model?: { id: string; name: string };
+  effort?: string | null;
+  context?: { used: number; window: number } | null;
+  plans?: boolean;
+}
+
+export interface ChatResponse {
+  pane: PaneSummary;
+  from: "record" | "none";
+  reason?: string;
+  conversation: string | null;
+  entries: ChatEntry[];
+  runs?: ChatRuns;
+  question: PendingQuestion | null;
+  updated_at: number;
+}
+
+export interface HealthResponse {
+  ok: true;
+  sock_connected: boolean;
+  muxer: string;
+  sock_path: string;
+  error?: string;
+}
+
+export interface PanesResponse {
+  sock_connected: boolean;
+  muxer: string;
+  panes: PaneSummary[];
+  error?: string;
+}
+
+export interface ActionRequest {
+  keys?: string[];
+  text?: string;
+  submit?: boolean;
+  interrupt?: boolean;
+  option_id?: string;
+  answer_text?: string;
+}
