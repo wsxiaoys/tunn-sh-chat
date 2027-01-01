@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChatEntry, PaneStatus } from "../../src/types.ts";
+import { copyText as copyToClipboard } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
@@ -43,19 +44,16 @@ export function MessageFooter({
   }, []);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(copyText);
-      setCopied(true);
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-      timerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        timerRef.current = null;
-      }, 1500);
-    } catch {
-      // clipboard unavailable
+    const ok = await copyToClipboard(copyText);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
     }
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1500);
   };
 
   const relTime = at !== null ? formatRelativeTime(at, nowMs) : "";

@@ -275,6 +275,98 @@ describe("handleTimelineScroll resize-before-scroll race guard", () => {
     expect(growScroll.showJump).toBe(true);
   });
 
+  it("guards handleTimelineScroll when clientHeight <= 0 or NaN without mutating state", () => {
+    const el = new MockTimelineElement({ scrollHeight: 2000, clientHeight: 700, scrollTop: 1300 });
+    const state = createTimelineScrollAnchorState(true);
+    applyTimelineResizeAnchor(el, state);
+
+    const snapshot = { ...state };
+    el.clientHeight = 0;
+    el.scrollTop = 0;
+    const zeroRes = handleTimelineScroll(el, state);
+    expect(zeroRes).toEqual({
+      handledResize: false,
+      stuck: true,
+      showJump: false,
+      clearNewOutput: false,
+    });
+    expect(state).toEqual(snapshot);
+
+    const nanEl: ScrollContainerLike = { scrollTop: 0, scrollHeight: 2000, clientHeight: Number.NaN };
+    const nanRes = handleTimelineScroll(nanEl, state);
+    expect(nanRes.handledResize).toBe(false);
+    expect(state).toEqual(snapshot);
+  });
+
+  it("restores bottom-snap across Offstage H -> 0 -> H reveal even when H === prevHeight", () => {
+    const el = new MockTimelineElement({ scrollHeight: 2000, clientHeight: 700, scrollTop: 1300 });
+    const state = createTimelineScrollAnchorState(true);
+    applyTimelineResizeAnchor(el, state);
+
+    // Offstage(offstage: true): clientHeight collapses to 0 and WebView clamps scrollTop to 0
+    el.clientHeight = 0;
+    el.scrollTop = 0;
+    handleTimelineScroll(el, state);
+    applyTimelineResizeAnchor(el, state);
+    expect(state.wasHidden).toBe(true);
+    expect(state.stuck).toBe(true);
+    expect(state.lastClientHeight).toBe(700);
+    expect(state.lastScrollTop).toBe(1300);
+
+    // Offstage(offstage: false): clientHeight reveals back to exact same H = 700 with scrollTop still 0
+    el.clientHeight = 700;
+    el.scrollTop = 0;
+    const reveal = applyTimelineResizeAnchor(el, state);
+    expect(reveal.resized).toBe(true);
+    expect(reveal.snapToBottom).toBe(true);
+    expect(reveal.nextStuck).toBe(true);
+    expect(reveal.showJump).toBe(false);
+    expect(el.scrollTop).toBe(1300);
+    expect(state.wasHidden).toBe(false);
+    expect(state.stuck).toBe(true);
+  });
+
+  it("restores non-zero scrolled-up lastScrollTop across Offstage H -> 0 -> H reveal (both ResizeObserver and scroll-first)", () => {
+    const el = new MockTimelineElement({ scrollHeight: 2000, clientHeight: 700, scrollTop: 850 });
+    const state = createTimelineScrollAnchorState(false);
+    applyTimelineResizeAnchor(el, state);
+
+    // Hide: H -> 0 with browser resetting scrollTop to 0
+    el.clientHeight = 0;
+    el.scrollTop = 0;
+    applyTimelineResizeAnchor(el, state);
+    handleTimelineScroll(el, state);
+    expect(state.wasHidden).toBe(true);
+    expect(state.stuck).toBe(false);
+    expect(state.lastScrollTop).toBe(850);
+
+    // Reveal: 0 -> 700 with scrollTop still 0 (ResizeObserver fires first)
+    el.clientHeight = 700;
+    el.scrollTop = 0;
+    const reveal = applyTimelineResizeAnchor(el, state);
+    expect(reveal.resized).toBe(true);
+    expect(reveal.snapToBottom).toBe(false);
+    expect(reveal.nextStuck).toBe(false);
+    expect(reveal.showJump).toBe(true);
+    expect(el.scrollTop).toBe(850);
+    expect(state.wasHidden).toBe(false);
+
+    // Second hide -> reveal where scroll event fires BEFORE ResizeObserver
+    el.clientHeight = 0;
+    el.scrollTop = 0;
+    applyTimelineResizeAnchor(el, state);
+    expect(state.wasHidden).toBe(true);
+
+    el.clientHeight = 700;
+    el.scrollTop = 0;
+    const scrollReveal = handleTimelineScroll(el, state);
+    expect(scrollReveal.handledResize).toBe(true);
+    expect(scrollReveal.stuck).toBe(false);
+    expect(scrollReveal.showJump).toBe(true);
+    expect(el.scrollTop).toBe(850);
+    expect(state.wasHidden).toBe(false);
+  });
+
   it("tracks normal user scrolling accurately when clientHeight is unchanged", () => {
     expect(STICK_BOTTOM_THRESHOLD_PX).toBe(80);
     const el = new MockTimelineElement({ scrollHeight: 2000, clientHeight: 700, scrollTop: 1300 });

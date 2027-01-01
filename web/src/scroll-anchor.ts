@@ -10,6 +10,7 @@ export interface TimelineScrollAnchorState {
   stuck: boolean;
   lastClientHeight: number | null;
   lastScrollTop: number | null;
+  wasHidden: boolean;
 }
 
 export function createTimelineScrollAnchorState(
@@ -19,6 +20,7 @@ export function createTimelineScrollAnchorState(
     stuck,
     lastClientHeight: null,
     lastScrollTop: null,
+    wasHidden: false,
   };
 }
 
@@ -45,6 +47,7 @@ export interface TimelineResizeAnchorInput {
   scrollHeight: number;
   stuck: boolean;
   prevScrollTop?: number | null;
+  wasHidden?: boolean;
   thresholdPx?: number;
 }
 
@@ -72,6 +75,7 @@ export function computeTimelineResizeAnchor({
   scrollHeight,
   stuck,
   prevScrollTop = null,
+  wasHidden = false,
   thresholdPx = STICK_BOTTOM_THRESHOLD_PX,
 }: TimelineResizeAnchorInput): TimelineResizeAnchorOutcome {
   const safeScrollHeight = Number.isFinite(scrollHeight) ? Math.max(0, scrollHeight) : 0;
@@ -92,7 +96,7 @@ export function computeTimelineResizeAnchor({
 
   const maxScrollTop = Math.max(0, safeScrollHeight - nextHeight);
 
-  // First valid positive height observation (mount or Offstage reveal): record baseline.
+  // First valid positive height observation (mount or initial Offstage reveal): record baseline.
   if (prevHeight === null || !Number.isFinite(prevHeight) || prevHeight <= 0) {
     if (stuck) {
       return {
@@ -105,6 +109,19 @@ export function computeTimelineResizeAnchor({
         showJump: false,
       };
     }
+    if (wasHidden && prevScrollTop !== null && Number.isFinite(prevScrollTop)) {
+      const restored = Math.max(0, Math.min(maxScrollTop, prevScrollTop));
+      const near = isNearTimelineBottom(safeScrollHeight, restored, nextHeight, thresholdPx);
+      return {
+        resized: true,
+        shouldUpdateScroll: true,
+        snapToBottom: false,
+        nextScrollTop: restored,
+        nextClientHeight: nextHeight,
+        nextStuck: near,
+        showJump: !near,
+      };
+    }
     return {
       resized: false,
       shouldUpdateScroll: false,
@@ -113,6 +130,37 @@ export function computeTimelineResizeAnchor({
       nextClientHeight: nextHeight,
       nextStuck: false,
       showJump: true,
+    };
+  }
+
+  // Offstage hide -> reveal (0 -> H): restore bottom-snap or pre-hide scrollTop even when H === prevHeight.
+  if (wasHidden) {
+    if (stuck) {
+      return {
+        resized: true,
+        shouldUpdateScroll: true,
+        snapToBottom: true,
+        nextScrollTop: maxScrollTop,
+        nextClientHeight: nextHeight,
+        nextStuck: true,
+        showJump: false,
+      };
+    }
+    const delta = prevHeight - nextHeight;
+    const baseScrollTop =
+      prevScrollTop !== null && Number.isFinite(prevScrollTop)
+        ? prevScrollTop
+        : safeScrollTop;
+    const nextScrollTop = Math.max(0, Math.min(maxScrollTop, baseScrollTop + delta));
+    const near = isNearTimelineBottom(safeScrollHeight, nextScrollTop, nextHeight, thresholdPx);
+    return {
+      resized: true,
+      shouldUpdateScroll: true,
+      snapToBottom: false,
+      nextScrollTop,
+      nextClientHeight: nextHeight,
+      nextStuck: near,
+      showJump: !near,
     };
   }
 
@@ -178,6 +226,7 @@ export function applyTimelineResizeAnchor(
   state: TimelineScrollAnchorState,
   thresholdPx: number = STICK_BOTTOM_THRESHOLD_PX,
 ): TimelineResizeAnchorOutcome {
+  const isHidden = !Number.isFinite(el.clientHeight) || el.clientHeight <= 0;
   const outcome = computeTimelineResizeAnchor({
     prevHeight: state.lastClientHeight,
     nextHeight: el.clientHeight,
@@ -185,9 +234,16 @@ export function applyTimelineResizeAnchor(
     scrollHeight: el.scrollHeight,
     stuck: state.stuck,
     prevScrollTop: state.lastScrollTop,
+    wasHidden: state.wasHidden,
     thresholdPx,
   });
 
+  if (isHidden) {
+    state.wasHidden = true;
+    return outcome;
+  }
+
+  state.wasHidden = false;
   state.lastClientHeight = outcome.nextClientHeight;
   state.stuck = outcome.nextStuck;
 
@@ -214,13 +270,22 @@ export function handleTimelineScroll(
   state: TimelineScrollAnchorState,
   thresholdPx: number = STICK_BOTTOM_THRESHOLD_PX,
 ): TimelineScrollHandleResult {
-  // Check clientHeight change BEFORE recomputing stickiness so a browser firing
-  // `scroll` ahead of `ResizeObserver` never falsely unsticks or flashes "Jump to bottom".
+  // Ignore scroll events fired while collapsed/offstage (clientHeight <= 0)
+  // without mutating state so Flutter Offstage hiding never resets stickiness or scrollTop.
+  if (!Number.isFinite(el.clientHeight) || el.clientHeight <= 0) {
+    return {
+      handledResize: false,
+      stuck: state.stuck,
+      showJump: !state.stuck,
+      clearNewOutput: false,
+    };
+  }
+
+  // Check Offstage reveal or clientHeight change BEFORE recomputing stickiness so a browser
+  // firing `scroll` ahead of `ResizeObserver` never falsely unsticks or flashes "Jump to bottom".
   if (
-    Number.isFinite(el.clientHeight) &&
-    el.clientHeight > 0 &&
-    state.lastClientHeight !== null &&
-    el.clientHeight !== state.lastClientHeight
+    state.wasHidden ||
+    (state.lastClientHeight !== null && el.clientHeight !== state.lastClientHeight)
   ) {
     const outcome = applyTimelineResizeAnchor(el, state, thresholdPx);
     return {
@@ -231,9 +296,7 @@ export function handleTimelineScroll(
     };
   }
 
-  if (Number.isFinite(el.clientHeight) && el.clientHeight > 0) {
-    state.lastClientHeight = el.clientHeight;
-  }
+  state.lastClientHeight = el.clientHeight;
   const near = isNearTimelineBottom(
     el.scrollHeight,
     el.scrollTop,
@@ -242,10 +305,9 @@ export function handleTimelineScroll(
   );
   state.stuck = near;
   if (Number.isFinite(el.scrollTop)) {
-    const maxScrollTop =
-      Number.isFinite(el.scrollHeight) && Number.isFinite(el.clientHeight)
-        ? Math.max(0, el.scrollHeight - el.clientHeight)
-        : Number.POSITIVE_INFINITY;
+    const maxScrollTop = Number.isFinite(el.scrollHeight)
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Number.POSITIVE_INFINITY;
     state.lastScrollTop = Math.max(0, Math.min(maxScrollTop, el.scrollTop));
   }
   return {

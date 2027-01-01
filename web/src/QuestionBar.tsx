@@ -1,4 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 import type { PendingQuestion } from "../../src/types.ts";
 import { BackIcon, CheckIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
@@ -69,6 +72,7 @@ export function QuestionBar({
   const [customText, setCustomText] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const snippetRef = useRef<HTMLPreElement | null>(null);
 
   const questionKey = [
     question.unreadable ? "u" : "s",
@@ -94,6 +98,12 @@ export function QuestionBar({
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [question.ends]);
+
+  useIsomorphicLayoutEffect(() => {
+    const el = snippetRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [question.unreadable, question.screen_snippet]);
 
   const remainingSeconds =
     typeof question.ends === "number"
@@ -192,7 +202,7 @@ export function QuestionBar({
               This prompt could not be parsed structurally. Respond key by key:
             </div>
             {question.screen_snippet && (
-              <pre className="question-cmd question-screen-snippet">
+              <pre ref={snippetRef} className="question-cmd question-screen-snippet">
                 <code>{question.screen_snippet}</code>
               </pre>
             )}

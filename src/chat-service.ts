@@ -70,7 +70,7 @@ const ALLOWED_IMAGE_MIME_RE = /^image\/(?:png|jpeg|gif|webp)$/;
 
 const MAX_CLEAR_DRAFT_STEPS = 6;
 const MAX_HYDRATE_TOOL_LOOKUPS = 6;
-const SCREEN_SNIPPET_LINES = 18;
+const SCREEN_SNIPPET_LINES = 20;
 const ALLOWED_SCREEN_KEYS = new Set<string>(KEYS);
 
 export interface ChatServiceOptions {
@@ -331,13 +331,131 @@ export interface DeriveStatusContext {
   nowMs?: number;
 }
 
+const AGY_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const AGY_DIALOG_HINT_LINE_RE = /^ *(?:↑\/↓ navigate|enter submit(?: all)?)(?: ·|$)/i;
+const AGY_DIALOG_HINT_CANONICAL: readonly string[] = [
+  "↑/↓ Navigate",
+  "← Back",
+  "→ Next",
+  "space Toggle",
+  "enter Select",
+  "enter Submit All",
+  "enter Submit",
+  "enter Write-in",
+  "enter Confirm",
+  "esc Skip",
+  "esc Back",
+  "tab Amend",
+  "tab Complete",
+  "ctrl+r Review",
+];
+
+function normalizeAgyDialogHintLine(rawLine: string): string {
+  const stripped = Bun.stripANSI(rawLine);
+  const trimmedEnd = stripped.replace(/\r$/, "").trimEnd();
+  if (!AGY_DIALOG_HINT_LINE_RE.test(trimmedEnd)) {
+    return rawLine;
+  }
+
+  let plain = "";
+  const rawIndices: number[] = [];
+  AGY_ANSI_ESCAPE_RE.lastIndex = 0;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = AGY_ANSI_ESCAPE_RE.exec(rawLine)) !== null) {
+    for (let i = cursor; i < match.index; i++) {
+      plain += rawLine[i];
+      rawIndices.push(i);
+    }
+    cursor = match.index + match[0].length;
+  }
+  for (let i = cursor; i < rawLine.length; i++) {
+    plain += rawLine[i];
+    rawIndices.push(i);
+  }
+
+  const content = plain.replace(/\r$/, "").trimEnd();
+  const leadMatch = /^ */.exec(content);
+  const startOffset = leadMatch ? leadMatch[0].length : 0;
+  const bodyEnd = content.endsWith(" ·") ? content.length - 2 : content.length;
+
+  const rawChars = rawLine.split("");
+  let changed = false;
+  let pos = startOffset;
+
+  while (pos < bodyEnd) {
+    const sepIdx = content.indexOf(" · ", pos);
+    const segEnd = sepIdx >= 0 && sepIdx < bodyEnd ? sepIdx : bodyEnd;
+    const isLast = segEnd === bodyEnd;
+    const seg = content.slice(pos, segEnd);
+    const segLower = seg.toLowerCase();
+
+    let replacement: string | null = null;
+    for (const canonical of AGY_DIALOG_HINT_CANONICAL) {
+      if (canonical.toLowerCase() === segLower) {
+        replacement = canonical;
+        break;
+      }
+    }
+    if (!replacement && isLast && seg.length > 0) {
+      for (const canonical of AGY_DIALOG_HINT_CANONICAL) {
+        if (canonical.toLowerCase().startsWith(segLower)) {
+          replacement = canonical.slice(0, seg.length);
+          break;
+        }
+      }
+    }
+
+    if (replacement && replacement !== seg) {
+      for (let k = 0; k < replacement.length; k++) {
+        if (seg[k] !== replacement[k]) {
+          const rawIdx = rawIndices[pos + k];
+          if (rawIdx !== undefined) {
+            rawChars[rawIdx] = replacement[k]!;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    pos = segEnd + 3;
+  }
+
+  return changed ? rawChars.join("") : rawLine;
+}
+
+/**
+ * Normalize lowercase `agy 1.6.7` dialog key-hint lines back to the Title-Case
+ * tokens expected by `vendor/ovis/packages/agents/agy/screen.ts`, preserving any
+ * inline ANSI SGR escapes so `isBold` / `isOwn` checks remain intact.
+ */
+export function normalizeAgyDialogHints(screen: string): string {
+  if (!screen) return screen;
+  const lines = screen.split("\n");
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const next = normalizeAgyDialogHintLine(line);
+    if (next !== line) {
+      lines[i] = next;
+      changed = true;
+    }
+  }
+  return changed ? lines.join("\n") : screen;
+}
+
+function normalizeScreenForAgent(agent: Agent | undefined, screen: string): string {
+  if (!screen || agent?.id !== "agy") return screen;
+  return normalizeAgyDialogHints(screen);
+}
+
 function readScreenActivity(
   agent: Agent | undefined,
   screen: string | undefined,
 ): { working: boolean; count?: number } | null {
   if (!screen || !agent?.activity) return null;
   try {
-    return agent.activity(screen);
+    return agent.activity(normalizeScreenForAgent(agent, screen));
   } catch {
     return null;
   }
@@ -606,17 +724,18 @@ function prepareScreenForMatch(agent: Agent, plainScreen: string): string {
     }
   }
 
+  const normPlainScreen = normalizeScreenForAgent(agent, plainScreen);
   let draft: string | null | undefined = null;
   if (agent.written) {
     try {
-      draft = agent.written(plainScreen);
+      draft = agent.written(normPlainScreen);
     } catch {
       draft = null;
     }
   }
   if ((draft === null || draft === undefined) && agent.typed) {
     try {
-      draft = agent.typed(plainScreen);
+      draft = agent.typed(normPlainScreen);
     } catch {
       draft = null;
     }
@@ -745,15 +864,39 @@ function isUnreadableAsked(asked: Asked): boolean {
   );
 }
 
-function buildScreenSnippet(screen: string): string {
+export function buildScreenSnippet(screen: string): string {
   const plain = Bun.stripANSI(screen);
   const lines = plain
     .split(/\r?\n/)
     .map((line) => line.trimEnd());
   let end = lines.length;
   while (end > 0 && !lines[end - 1]?.trim()) end--;
-  const tail = lines.slice(Math.max(0, end - SCREEN_SNIPPET_LINES), end);
-  while (tail.length > 0 && !tail[0]?.trim()) tail.shift();
+  if (end === 0) return "";
+
+  let nonEmpty = 0;
+  let start = end;
+  for (let i = end - 1; i >= 0; i--) {
+    start = i;
+    if (lines[i]!.trim().length > 0) {
+      nonEmpty++;
+      if (nonEmpty >= SCREEN_SNIPPET_LINES) break;
+    }
+  }
+
+  const tail: string[] = [];
+  let prevBlank = false;
+  for (let i = start; i < end; i++) {
+    const line = lines[i]!;
+    if (line.trim().length === 0) {
+      if (tail.length > 0 && !prevBlank) {
+        tail.push("");
+      }
+      prevBlank = true;
+    } else {
+      tail.push(line);
+      prevBlank = false;
+    }
+  }
   return tail.join("\n");
 }
 
@@ -918,11 +1061,13 @@ function toPendingQuestion(
   agent: Agent,
   screen: string,
   nowMs: number,
+  fallbackTopic?: string,
 ): PendingQuestion {
   if (isUnreadableAsked(asked)) {
     return {
       text: "",
       about: null,
+      ...(fallbackTopic ? { topic: fallbackTopic } : {}),
       many: false,
       write: false,
       unreadable: true,
@@ -938,7 +1083,7 @@ function toPendingQuestion(
     let shows: boolean | undefined;
     if (agent.press && !opt.away) {
       try {
-        const press = agent.press(screen, { options: [opt.id], text: null });
+        const press = agent.press(normalizeScreenForAgent(agent, screen), { options: [opt.id], text: null });
         if (press && "key" in press) {
           key = press.key;
           if (press.shows) shows = true;
@@ -1148,7 +1293,7 @@ function mergeLiveRuns(
   }
   let live: Runs | undefined;
   try {
-    live = agent.runs(screen, (recorded ?? {}) as Runs);
+    live = agent.runs(normalizeScreenForAgent(agent, screen), (recorded ?? {}) as Runs);
   } catch {
     return extractRuns(recorded);
   }
@@ -2360,7 +2505,7 @@ export class ChatService {
     let hasQuestion = false;
     if (agent.question && screen) {
       try {
-        const asked = agent.question(screen);
+        const asked = agent.question(normalizeScreenForAgent(agent, screen));
         hasQuestion = Boolean(asked && typeof asked === "object");
       } catch {
         hasQuestion = false;
@@ -2632,7 +2777,7 @@ export class ChatService {
     if (agent?.input && screen.trim().length > 0) {
       let inputState: "empty" | "draft" | null = null;
       try {
-        inputState = agent.input(screen);
+        inputState = agent.input(normalizeScreenForAgent(agent, screen));
       } catch {
         inputState = null;
       }
@@ -2671,7 +2816,7 @@ export class ChatService {
         screen &&
         (() => {
           try {
-            const q = agent.question!(screen);
+            const q = agent.question!(normalizeScreenForAgent(agent, screen));
             return Boolean(q && typeof q === "object");
           } catch {
             return false;
@@ -2811,10 +2956,11 @@ export class ChatService {
       const PASTE_SETTLE_STEP_MS = 50;
       const PASTE_SETTLE_MAX_MS = 350;
 
+      const normBeforeScreen = normalizeScreenForAgent(agent, beforeScreen);
       const readTyped = (scr: string): string | null => {
         if (!agent.typed) return null;
         try {
-          return agent.typed(scr);
+          return agent.typed(normalizeScreenForAgent(agent, scr));
         } catch {
           return null;
         }
@@ -2823,7 +2969,7 @@ export class ChatService {
       const readInput = (scr: string): "empty" | "draft" | null => {
         if (!agent.input) return "draft";
         try {
-          return agent.input(scr);
+          return agent.input(normalizeScreenForAgent(agent, scr));
         } catch {
           return null;
         }
@@ -2832,7 +2978,7 @@ export class ChatService {
       const readPasted = (scr: string): boolean | undefined => {
         if (!agent.pasted) return undefined;
         try {
-          return agent.pasted(beforeScreen, scr, preparedText);
+          return agent.pasted(normBeforeScreen, normalizeScreenForAgent(agent, scr), preparedText);
         } catch {
           return undefined;
         }
@@ -2998,7 +3144,7 @@ export class ChatService {
         let afterWriteInput: "empty" | "draft" | null = "draft";
         if (agent.input) {
           try {
-            afterWriteInput = agent.input(currentScreen);
+            afterWriteInput = agent.input(normalizeScreenForAgent(agent, currentScreen));
           } catch {
             afterWriteInput = null;
           }
@@ -3103,7 +3249,7 @@ export class ChatService {
       const screenQueued = agent.queued
         ? (() => {
             try {
-              return agent.queued!(screen);
+              return agent.queued!(normalizeScreenForAgent(agent, screen));
             } catch {
               return 0;
             }
@@ -3230,7 +3376,7 @@ export class ChatService {
     if (!agent?.input || !screen.trim()) return null;
     let inputState: "empty" | "draft" | null = null;
     try {
-      inputState = agent.input(screen);
+      inputState = agent.input(normalizeScreenForAgent(agent, screen));
     } catch {
       return null;
     }
@@ -3258,16 +3404,17 @@ export class ChatService {
     nowMs = this.#now().getTime(),
   ): PendingQuestion | null {
     if (!screen) return null;
+    const parsedScreen = normalizeScreenForAgent(agent, screen);
     let asked: Asked | null | false = null;
     if (agent?.question) {
       try {
-        asked = agent.question(screen);
+        asked = agent.question(parsedScreen);
       } catch {
         asked = null;
       }
     }
     if (asked && typeof asked === "object") {
-      return toPendingQuestion(asked, agent!, screen, nowMs);
+      return toPendingQuestion(asked, agent!, screen, nowMs, liveStatusMsg(tab)?.trim() || undefined);
     }
     if (asked === false) return null;
     return this.#blockedUnreadableFallback(tab, agent, screen);
@@ -3283,10 +3430,11 @@ export class ChatService {
     nowMs: number,
   ): Promise<PendingQuestion | null> {
     if (!screen) return null;
+    const parsedScreen = normalizeScreenForAgent(agent, screen);
     let asked: Asked | null | false = null;
     if (agent?.question) {
       try {
-        asked = agent.question(screen);
+        asked = agent.question(parsedScreen);
       } catch {
         asked = null;
       }
@@ -3316,7 +3464,7 @@ export class ChatService {
       }
     }
 
-    return toPendingQuestion(asked, agent!, screen, nowMs);
+    return toPendingQuestion(asked, agent!, screen, nowMs, liveStatusMsg(tab)?.trim() || undefined);
   }
 
   #updatePendingTools(
@@ -3360,7 +3508,7 @@ export class ChatService {
     let screenQueued = 0;
     if (screen && agent?.queued) {
       try {
-        const n = agent.queued(screen);
+        const n = agent.queued(normalizeScreenForAgent(agent, screen));
         if (typeof n === "number" && Number.isFinite(n) && n > 0) screenQueued = Math.floor(n);
       } catch {
         screenQueued = 0;
@@ -3443,9 +3591,10 @@ export class ChatService {
   }
 
   #readDraftText(agent: Agent, screen: string): string | null {
+    const parsedScreen = normalizeScreenForAgent(agent, screen);
     if (agent.written) {
       try {
-        const w = agent.written(screen);
+        const w = agent.written(parsedScreen);
         if (typeof w === "string") return w;
       } catch {
         // fall through
@@ -3453,7 +3602,7 @@ export class ChatService {
     }
     if (agent.typed) {
       try {
-        const t = agent.typed(screen);
+        const t = agent.typed(parsedScreen);
         if (typeof t === "string") return t;
       } catch {
         // ignore
@@ -3478,7 +3627,7 @@ export class ChatService {
       }
       let state: "empty" | "draft" | null = null;
       try {
-        state = agent.input ? agent.input(currentScreen) : "empty";
+        state = agent.input ? agent.input(normalizeScreenForAgent(agent, currentScreen)) : "empty";
       } catch {
         state = null;
       }
@@ -3645,7 +3794,7 @@ export class ChatService {
     let backKey = "left";
     if (agent?.question && screen) {
       try {
-        const asked = agent.question(screen);
+        const asked = agent.question(normalizeScreenForAgent(agent, screen));
         if (asked && typeof asked === "object" && asked.back) {
           backKey = asked.back;
         }
@@ -4124,7 +4273,7 @@ export class ChatService {
     let initialAsked: Asked | null = null;
     if (agent?.question && screen) {
       try {
-        const q = agent.question(screen);
+        const q = agent.question(normalizeScreenForAgent(agent, screen));
         if (q && typeof q === "object") initialAsked = q;
       } catch {
         initialAsked = null;
@@ -4168,18 +4317,19 @@ export class ChatService {
           ...(overGiven ? { over: overGiven } : {}),
         });
 
+        const parsedCurrentScreen = normalizeScreenForAgent(agent, currentScreen);
         if (isMany) {
-          press = agent.press(currentScreen, makeChoice([...optionIds], answerText));
+          press = agent.press(parsedCurrentScreen, makeChoice([...optionIds], answerText));
         } else if (answerText) {
           // Ovis agents expect options: [] with text for single-select free-text answers.
-          press = agent.press(currentScreen, makeChoice([], answerText));
+          press = agent.press(parsedCurrentScreen, makeChoice([], answerText));
           if (!press && optionIds.length > 0) {
-            press = agent.press(currentScreen, makeChoice([...optionIds], answerText));
+            press = agent.press(parsedCurrentScreen, makeChoice([...optionIds], answerText));
           }
         } else if (optionIds.length > 0) {
-          press = agent.press(currentScreen, makeChoice([...optionIds], null));
+          press = agent.press(parsedCurrentScreen, makeChoice([...optionIds], null));
         } else if (skip) {
-          press = agent.press(currentScreen, makeChoice([], null));
+          press = agent.press(parsedCurrentScreen, makeChoice([], null));
         }
         if (!press) break;
 
@@ -4298,7 +4448,7 @@ export class ChatService {
     let isUnsaid = false;
     if (plainScreen && agent.unsaid) {
       try {
-        isUnsaid = agent.unsaid(plainScreen) !== null;
+        isUnsaid = agent.unsaid(normalizeScreenForAgent(agent, plainScreen)) !== null;
       } catch {
         isUnsaid = false;
       }
