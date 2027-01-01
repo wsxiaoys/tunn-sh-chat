@@ -1004,6 +1004,7 @@ export function App() {
           <SubagentView
             paneId={route.paneId}
             task={currentHelperTask}
+            embed={route.embed}
             onBack={() => setActiveHelper(null)}
           />
         ) : (
@@ -1023,6 +1024,7 @@ export function App() {
                     statusMsg={activePane?.status_msg}
                     paneId={route.paneId}
                     cwd={activePane?.cwd}
+                    embed={route.embed}
                     scrollContainerRef={timelineRef}
                     pendingMessages={activePending}
                     onRetryPending={handleRetryPending}

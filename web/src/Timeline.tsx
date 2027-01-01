@@ -153,14 +153,16 @@ function AssistantMessage({
   text,
   at,
   nowMs,
+  embed = false,
 }: {
   text: string;
   at: number | null;
   nowMs: number;
+  embed?: boolean;
 }) {
   return (
     <div className="msg-assistant">
-      <Markdown text={text} />
+      <Markdown text={text} embed={embed} />
       <MessageFooter
         at={at}
         nowMs={nowMs}
@@ -217,10 +219,12 @@ const StandaloneEntry = React.memo(
   function StandaloneEntry({
     entry,
     cwd,
+    embed = false,
     nowMs,
   }: {
     entry: ChatEntry;
     cwd?: string | null;
+    embed?: boolean;
     nowMs: number;
     nowTick: number;
   }) {
@@ -236,7 +240,7 @@ const StandaloneEntry = React.memo(
           />
         );
       case "text":
-        return <AssistantMessage text={entry.text} at={entry.at} nowMs={nowMs} />;
+        return <AssistantMessage text={entry.text} at={entry.at} nowMs={nowMs} embed={embed} />;
       case "files":
         if (entry.changed.length === 0) return null;
         return (
@@ -251,13 +255,14 @@ const StandaloneEntry = React.memo(
           </div>
         );
       case "note":
-        return <NoteRow entry={entry} />;
+        return <NoteRow entry={entry} embed={embed} />;
       default:
         return null;
     }
   },
   (prev, next) =>
     prev.cwd === next.cwd &&
+    prev.embed === next.embed &&
     prev.nowTick === next.nowTick &&
     areEntriesEqual(prev.entry, next.entry),
 );
@@ -346,6 +351,7 @@ export function TimelineList({
   statusMsg,
   paneId,
   cwd,
+  embed = false,
   scrollContainerRef,
   pendingMessages = [],
   onRetryPending,
@@ -356,6 +362,7 @@ export function TimelineList({
   statusMsg?: string;
   paneId?: string | null;
   cwd?: string | null;
+  embed?: boolean;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   pendingMessages?: readonly PendingMessage[];
   onRetryPending?: (id: string) => void;
@@ -451,12 +458,14 @@ export function TimelineList({
             entries={block.entries}
             active={block.active}
             cwd={cwd}
+            embed={embed}
           />
         ) : (
           <StandaloneEntry
             key={block.key}
             entry={block.entry}
             cwd={cwd}
+            embed={embed}
             nowMs={nowMs}
             nowTick={nowTick}
           />

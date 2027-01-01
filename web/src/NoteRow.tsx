@@ -17,7 +17,7 @@ function StopDivider({ text }: { text: string }) {
   );
 }
 
-function SummaryNote({ entry }: { entry: NoteEntry }) {
+function SummaryNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   const [open, setOpen] = useState(false);
   const hasBody = entry.text.trim().length > 0;
   const tokenText = entry.tokens
@@ -46,14 +46,14 @@ function SummaryNote({ entry }: { entry: NoteEntry }) {
       </div>
       {open && hasBody && (
         <div className="note-collapsible-body">
-          <Markdown text={entry.text} />
+          <Markdown text={entry.text} embed={embed} />
         </div>
       )}
     </div>
   );
 }
 
-function TaskNote({ entry }: { entry: NoteEntry }) {
+function TaskNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   const [open, setOpen] = useState(false);
   const hasBody = entry.text.trim().length > 0;
   const isFailed = entry.ended === "failed" || entry.failed === true;
@@ -85,7 +85,7 @@ function TaskNote({ entry }: { entry: NoteEntry }) {
       </button>
       {open && hasBody && (
         <div className="note-task-body">
-          <Markdown text={entry.text} />
+          <Markdown text={entry.text} embed={embed} />
         </div>
       )}
     </div>
@@ -121,15 +121,15 @@ function FailedNote({ entry }: { entry: NoteEntry }) {
   );
 }
 
-export function NoteRow({ entry }: { entry: NoteEntry }) {
+export function NoteRow({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   if (entry.of === "stop") {
     return <StopDivider text={entry.text} />;
   }
   if (entry.of === "summary") {
-    return <SummaryNote entry={entry} />;
+    return <SummaryNote entry={entry} embed={embed} />;
   }
   if (entry.of === "task") {
-    return <TaskNote entry={entry} />;
+    return <TaskNote entry={entry} embed={embed} />;
   }
   if (entry.failed) {
     return <FailedNote entry={entry} />;
@@ -148,7 +148,7 @@ export function NoteRow({ entry }: { entry: NoteEntry }) {
   return (
     <div className="note-row">
       {entry.title && <div className="note-meta-title">{entry.title}</div>}
-      <Markdown text={entry.text} />
+      <Markdown text={entry.text} embed={embed} />
     </div>
   );
 }
