@@ -13,6 +13,7 @@ import type {
 } from "../../src/types.ts";
 import { Composer } from "./Composer.tsx";
 import { ArrowDownIcon, MenuIcon, MoonIcon, SpinnerIcon, SunIcon } from "./Icons.tsx";
+import { applyPaletteOverrides, palettesEqual } from "./palette.ts";
 import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "./pane-cache.ts";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import {
@@ -42,6 +43,7 @@ export {
   buildHashPaneRoute,
   isHashRoute,
   parseRouteFromLocation,
+  type PaletteOverrides,
   type ParsedRoute,
   type RouteLocation,
   type Theme,
@@ -234,15 +236,25 @@ export function App() {
     }
   }, [theme, route.themeParam]);
 
+  // Apply optional URL palette CSS variable overrides synchronously before paint (never persisted)
+  useLayoutEffect(() => {
+    applyPaletteOverrides(route.palette);
+  }, [route.palette]);
+
   const syncRoute = useCallback(() => {
     const next = parseRoute();
-    setRoute((prev) =>
-      prev.paneId === next.paneId &&
-      prev.embed === next.embed &&
-      prev.themeParam === next.themeParam
-        ? prev
-        : next,
-    );
+    setRoute((prev) => {
+      const samePalette = palettesEqual(prev.palette, next.palette);
+      if (
+        prev.paneId === next.paneId &&
+        prev.embed === next.embed &&
+        prev.themeParam === next.themeParam &&
+        samePalette
+      ) {
+        return prev;
+      }
+      return samePalette ? { ...next, palette: prev.palette } : next;
+    });
   }, []);
 
   // Listen to both browser history navigation and hash navigation
