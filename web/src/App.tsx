@@ -1529,11 +1529,11 @@ export function App() {
           </header>
         )}
 
-        {currentHelperTask && route.paneId ? (
+        {currentHelperTask && route.paneId && !route.embed ? (
           <SubagentView
             paneId={route.paneId}
             task={currentHelperTask}
-            embed={route.embed}
+            embed={false}
             onBack={() => setActiveHelper(null)}
           />
         ) : (
@@ -1596,7 +1596,10 @@ export function App() {
             {visibleStripTasks.length > 0 && (
               <TasksStrip
                 tasks={visibleStripTasks}
-                onInspectHelper={(task) => setActiveHelper(task)}
+                onInspectHelper={(task) => {
+                  blurFocusedComposerInput(document.activeElement);
+                  setActiveHelper(task);
+                }}
               />
             )}
 
@@ -1658,6 +1661,15 @@ export function App() {
               onClearModelError={() => setModelError(null)}
             />
           </>
+        )}
+
+        {currentHelperTask && route.paneId && route.embed && (
+          <SubagentView
+            paneId={route.paneId}
+            task={currentHelperTask}
+            embed={true}
+            onBack={() => setActiveHelper(null)}
+          />
         )}
       </main>
     </div>
