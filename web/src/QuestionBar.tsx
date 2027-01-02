@@ -4,6 +4,7 @@ const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 import type { PendingQuestion } from "../../src/types.ts";
 import { BackIcon, CheckIcon } from "./Icons.tsx";
+import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 
 const DEFAULT_FALLBACK_KEYS = [
@@ -205,7 +206,9 @@ export function QuestionBar({
             </div>
             {question.screen_snippet && (
               <pre ref={snippetRef} className="question-cmd question-screen-snippet">
-                <code>{question.screen_snippet}</code>
+                <code>
+                  <LinkedText text={question.screen_snippet} embed={embed} />
+                </code>
               </pre>
             )}
             <div className="question-keys-group">
@@ -247,7 +250,9 @@ export function QuestionBar({
                   <Markdown text={question.text} embed={embed} />
                 </div>
               ) : (
-                <div className="question-text">{question.text}</div>
+                <div className="question-text">
+                  <LinkedText text={question.text} embed={embed} />
+                </div>
               ))}
 
             {question.plan && question.about ? (
@@ -256,15 +261,21 @@ export function QuestionBar({
               </div>
             ) : hasSeparateCommandAndAbout ? (
               <>
-                <div className="question-about-note">{question.about}</div>
+                <div className="question-about-note">
+                  <LinkedText text={question.about!} embed={embed} />
+                </div>
                 <pre className="question-cmd">
-                  <code>{question.command}</code>
+                  <code>
+                    <LinkedText text={question.command!} embed={embed} />
+                  </code>
                 </pre>
               </>
             ) : (
               singleCodeBlock && (
                 <pre className="question-cmd">
-                  <code>{singleCodeBlock}</code>
+                  <code>
+                    <LinkedText text={singleCodeBlock} embed={embed} />
+                  </code>
                 </pre>
               )
             )}

@@ -2635,7 +2635,13 @@ export function App() {
           />
         </div>
 
-        {chat?.goal && <GoalStrip key={`goal:${route.paneId ?? "none"}`} goal={chat.goal} />}
+        {chat?.goal && (
+          <GoalStrip
+            key={`goal:${route.paneId ?? "none"}`}
+            goal={chat.goal}
+            embed={route.embed}
+          />
+        )}
 
         {chat?.pages && chat.pages.length > 0 && (
           <PagesStrip key={`pages:${route.paneId ?? "none"}`} pages={chat.pages} embed={route.embed} />

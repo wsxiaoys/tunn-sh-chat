@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ChatGoal, ChatGoalState, ChatPage } from "../../src/types.ts";
 import { ChevronIcon, GlobeIcon } from "./Icons.tsx";
+import { LinkedText } from "./LinkedText.tsx";
 import { formatRelativeTime } from "./time-format.ts";
 
 function goalStateLabel(state: ChatGoalState): string | null {
@@ -37,8 +38,16 @@ function goalDotClass(state: ChatGoalState): string {
   }
 }
 
-export function GoalStrip({ goal }: { goal: ChatGoal }) {
-  const [open, setOpen] = useState(false);
+export function GoalStrip({
+  goal,
+  embed = false,
+  defaultOpen = false,
+}: {
+  goal: ChatGoal;
+  embed?: boolean;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   const text = goal.text.trim();
   if (!text) return null;
 
@@ -65,7 +74,11 @@ export function GoalStrip({ goal }: { goal: ChatGoal }) {
             </span>
           )}
         </button>
-        {open && <div className="goal-strip-body">{text}</div>}
+        {open && (
+          <div className="goal-strip-body">
+            <LinkedText text={text} embed={embed} />
+          </div>
+        )}
       </div>
     </div>
   );
