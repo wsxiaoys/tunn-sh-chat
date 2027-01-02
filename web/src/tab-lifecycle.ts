@@ -122,7 +122,8 @@ export function collectRecentDirectories(
 
 /**
  * Selects the default harness for the New Tab modal: matches the active pane's
- * agent if installed, otherwise falls back to the first installed harness or plain shell ("").
+ * agent if installed, otherwise falls back to the first installed harness or ""
+ * when no coding agent harnesses are available.
  */
 export function resolveDefaultHarnessId(
   harnesses: readonly HarnessInfo[],
@@ -149,6 +150,24 @@ export function resolveDefaultHarnessId(
   }
 
   return harnesses[0]!.id;
+}
+
+/**
+ * Keeps the selected harness valid when the detected harness list changes.
+ * Preserves `currentHarness` if it is still present in `harnesses`, otherwise
+ * falls back to `resolveDefaultHarnessId(harnesses, referencePane)` (or "" when
+ * no coding agent harnesses are available).
+ */
+export function resolveSelectedHarnessId(
+  currentHarness: string,
+  harnesses: readonly HarnessInfo[],
+  referencePane: PaneSummary | null,
+): string {
+  const trimmed = currentHarness.trim();
+  if (trimmed && harnesses.some((h) => h.id === trimmed)) {
+    return trimmed;
+  }
+  return resolveDefaultHarnessId(harnesses, referencePane);
 }
 
 /**
@@ -196,7 +215,8 @@ export function buildCreatePaneRequest(params: {
 }): CreatePaneRequest {
   const referencePane = params.targetWorkspace?.referencePane ?? params.activePane;
   const cleanCwd = expandTildePath(params.cwdInput, params.home);
-  const cleanPrompt = params.harness ? params.prompt.trim() : "";
+  const cleanHarness = params.harness.trim();
+  const cleanPrompt = cleanHarness ? params.prompt.trim() : "";
   const workspace =
     params.targetWorkspace?.workspace?.trim() ||
     referencePane?.workspace?.trim() ||
@@ -205,7 +225,7 @@ export function buildCreatePaneRequest(params: {
   return {
     ...(cleanCwd ? { cwd: cleanCwd } : {}),
     ...(workspace ? { workspace } : {}),
-    ...(params.harness ? { harness: params.harness } : {}),
+    ...(cleanHarness ? { harness: cleanHarness } : {}),
     ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
   };
 }

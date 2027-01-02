@@ -76,6 +76,9 @@ describe("T-671: @base-ui/react overlay migration contracts", () => {
     expect(newPaneSrc).toContain("disablePointerDismissal={submitting}");
     expect(newPaneSrc).toContain("if (submitting) {\n            eventDetails.cancel();");
     expect(newPaneSrc).toContain("initialFocus={defaultHarness ? promptInputRef : cwdInputRef}");
+    expect(newPaneSrc).not.toContain("Plain shell");
+    expect(newPaneSrc).not.toContain("isPlainShell");
+    expect(newPaneSrc).toContain("!harness.trim()");
     expect(subagentSrc).toContain("initialFocus={modalRef}");
   });
 

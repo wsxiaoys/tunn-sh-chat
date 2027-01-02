@@ -12,6 +12,7 @@ import {
   expandTildePath,
   formatTildePath,
   resolveDefaultHarnessId,
+  resolveSelectedHarnessId,
   type WorkspaceNewTabTarget,
 } from "./tab-lifecycle.ts";
 
@@ -84,7 +85,8 @@ export function NewPaneModalContent({
     [panes, home, referencePane?.id],
   );
 
-  const isPlainShell = harness === "";
+  const hasHarnesses = harnesses.length > 0;
+  const canSubmit = !submitting && hasHarnesses && harness.trim().length > 0;
   const expandedCwd = expandTildePath(cwdInput, home);
 
   return (
@@ -120,34 +122,30 @@ export function NewPaneModalContent({
       <div className="new-pane-body">
         <div className="new-pane-field">
           <span className="new-pane-label">Agent</span>
-          <div className="new-pane-harness-list" role="radiogroup" aria-label="Agent">
-            {harnesses.map((item) => {
-              const selected = harness === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  className={`new-pane-pill${selected ? " active" : ""}`}
-                  disabled={submitting}
-                  onClick={() => onChangeHarness(item.id)}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isPlainShell}
-              className={`new-pane-pill${isPlainShell ? " active" : ""}`}
-              disabled={submitting}
-              onClick={() => onChangeHarness("")}
-            >
-              Plain shell
-            </button>
-          </div>
+          {hasHarnesses ? (
+            <div className="new-pane-harness-list" role="radiogroup" aria-label="Agent">
+              {harnesses.map((item) => {
+                const selected = harness === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    className={`new-pane-pill${selected ? " active" : ""}`}
+                    disabled={submitting}
+                    onClick={() => onChangeHarness(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="new-pane-empty-harness" role="status">
+              No coding agent harnesses detected on this host.
+            </div>
+          )}
         </div>
 
         <div className="new-pane-field">
@@ -187,26 +185,24 @@ export function NewPaneModalContent({
           )}
         </div>
 
-        {!isPlainShell && (
-          <div className="new-pane-field">
-            <div className="new-pane-label-row">
-              <label htmlFor={promptInputId} className="new-pane-label">
-                Initial prompt
-              </label>
-              <span className="new-pane-hint">Optional · ⌘Enter</span>
-            </div>
-            <textarea
-              ref={promptInputRef}
-              id={promptInputId}
-              className="new-pane-textarea"
-              rows={3}
-              value={prompt}
-              placeholder="Ask the agent to start on something…"
-              disabled={submitting}
-              onChange={(e) => onChangePrompt(e.target.value)}
-            />
+        <div className="new-pane-field">
+          <div className="new-pane-label-row">
+            <label htmlFor={promptInputId} className="new-pane-label">
+              Initial prompt
+            </label>
+            <span className="new-pane-hint">Optional · ⌘Enter</span>
           </div>
-        )}
+          <textarea
+            ref={promptInputRef}
+            id={promptInputId}
+            className="new-pane-textarea"
+            rows={3}
+            value={prompt}
+            placeholder="Ask the agent to start on something…"
+            disabled={submitting}
+            onChange={(e) => onChangePrompt(e.target.value)}
+          />
+        </div>
 
         {error && (
           <div className="new-pane-error" role="alert">
@@ -229,7 +225,7 @@ export function NewPaneModalContent({
         <button
           type="submit"
           className="new-pane-btn new-pane-btn-primary"
-          disabled={submitting}
+          disabled={!canSubmit}
         >
           {submitting ? (
             <>
@@ -302,7 +298,11 @@ export function NewPaneModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [harness, setHarness] = useState<string>(defaultHarness);
+  const [selectedHarness, setSelectedHarness] = useState<string>(defaultHarness);
+  const harness = useMemo(
+    () => resolveSelectedHarnessId(selectedHarness, harnesses, referencePane),
+    [selectedHarness, harnesses, referencePane],
+  );
   const [cwdInput, setCwdInput] = useState<string>(initialCwd);
   const [prompt, setPrompt] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -313,7 +313,7 @@ export function NewPaneModal({
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (submitting) return;
+    if (submitting || harnesses.length === 0 || !harness.trim()) return;
 
     const body = buildCreatePaneRequest({
       cwdInput,
@@ -355,6 +355,7 @@ export function NewPaneModal({
     if (e.nativeEvent.isComposing) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
+      if (submitting || harnesses.length === 0 || !harness.trim()) return;
       void handleSubmit();
     }
   };
@@ -402,7 +403,7 @@ export function NewPaneModal({
               cwdInputRef={cwdInputRef}
               promptInputRef={promptInputRef}
               onChangeHarness={(next) => {
-                setHarness(next);
+                setSelectedHarness(next);
                 setError(null);
               }}
               onChangeCwd={(next) => {

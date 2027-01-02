@@ -32,6 +32,7 @@ import {
   requiresCloseConfirmation,
   resolveDefaultHarnessId,
   resolveNewPaneId,
+  resolveSelectedHarnessId,
   resolvePostCloseTarget,
 } from "../web/src/tab-lifecycle.ts";
 
@@ -322,13 +323,23 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
       expect(getPaneItem.status).toBe(405);
       expect(getPaneItem.headers.get("allow")).toBe("DELETE");
 
-      // POST /api/panes rejects prompt when harness is empty
-      const badPromptRes = await fetch(`${srv.url}/api/panes`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ cwd: "/home/dev/repo-a", harness: "", prompt: "run tests" }),
-      });
-      expect(badPromptRes.status).toBe(400);
+      // POST /api/panes rejects missing, empty, or whitespace-only harness without calling muxer.createTab
+      for (const invalidPayload of [
+        {},
+        { cwd: "/home/dev/repo-a" },
+        { cwd: "/home/dev/repo-a", harness: "" },
+        { cwd: "/home/dev/repo-a", harness: "   \t  " },
+        { cwd: "/home/dev/repo-a", harness: "", prompt: "run tests" },
+      ]) {
+        const badRes = await fetch(`${srv.url}/api/panes`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(invalidPayload),
+        });
+        expect(badRes.status).toBe(400);
+        const errBody = (await badRes.json()) as { error?: string };
+        expect(errBody.error).toBe("Selecting an agent harness is required");
+      }
       expect(createdReqs).toHaveLength(0);
 
       // POST /api/panes rejects non-string fields
@@ -365,10 +376,14 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
       const zellijRes = await fetch(`${srv.url}/api/panes`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ cwd: "/home/dev/zellij" }),
+        body: JSON.stringify({ cwd: "/home/dev/zellij", harness: "claude" }),
       });
       expect(zellijRes.status).toBe(200);
       expect((await zellijRes.json()) as CreatePaneResponse).toEqual({ id: "" });
+      expect(createdReqs[1]).toEqual({
+        cwd: "/home/dev/zellij",
+        harness: "claude",
+      });
 
       // DELETE /api/panes/:id decodes id and returns { ok: true, fallback_id }
       const delRes = await fetch(
@@ -553,6 +568,60 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
     createSupported = true;
     expect((await service.listPanes()).can_manage_tabs).toBe(true);
   });
+
+  it("ChatService.createPane rejects missing/empty/whitespace harness with 400 without calling muxer.createTab while listPanes keeps existing plain shells readable", async () => {
+    let createCalls = 0;
+    const muxer: MuxerClientLike = {
+      sockPath: "/tmp/no-plain-shell.sock",
+      async listTabs() {
+        return {
+          muxer: "tmux",
+          home: "/home/dev",
+          harnesses: [{ id: "claude", label: "Claude Code" }],
+          tabs: [
+            {
+              id: "t-shell",
+              title: "zsh",
+              app: "",
+              workspace: "ws-1",
+              workspace_label: "dev",
+              cwd: "/home/dev/app",
+              cwd_label: "app",
+              active: true,
+              foreground: { pid: 102, name: "zsh", argv: ["-zsh"] },
+              status: { state: "idle" },
+            },
+          ],
+        };
+      },
+      async getScreen(tabId) {
+        return { id: tabId, ansi: true, screen: "$ " };
+      },
+      async sendInput() {
+        return { ok: true };
+      },
+      async createTab() {
+        createCalls += 1;
+        return { id: "t-new" };
+      },
+    };
+
+    const service = new ChatService(muxer);
+
+    for (const req of [{}, { cwd: "/home/dev/app" }, { harness: "" }, { harness: "   " }]) {
+      await expect(service.createPane(req)).rejects.toMatchObject({
+        status: 400,
+        message: "Selecting an agent harness is required",
+      });
+    }
+    expect(createCalls).toBe(0);
+
+    // Existing plain-shell tabs remain safely listed read-only
+    const listed = await service.listPanes();
+    expect(listed.panes).toHaveLength(1);
+    expect(listed.panes[0]?.id).toBe("t-shell");
+    expect(listed.panes[0]?.agent).toBeNull();
+  });
 });
 
 describe("Frontend tab-lifecycle pure helpers", () => {
@@ -637,6 +706,30 @@ describe("Frontend tab-lifecycle pure helpers", () => {
     ).toBe("claude");
 
     expect(resolveDefaultHarnessId([], null)).toBe("");
+
+    // resolveSelectedHarnessId keeps valid selection and falls back cleanly when harnesses change
+    expect(
+      resolveSelectedHarnessId(
+        "codex",
+        harnesses,
+        makePane({ id: "p1", agent: { id: "agy", name: "Antigravity" } }),
+      ),
+    ).toBe("codex");
+    expect(
+      resolveSelectedHarnessId(
+        "",
+        harnesses,
+        makePane({ id: "p1", agent: { id: "agy", name: "Antigravity" } }),
+      ),
+    ).toBe("antigravity");
+    expect(
+      resolveSelectedHarnessId(
+        "removed-harness",
+        harnesses,
+        makePane({ id: "p2", agent: { id: "codex", name: "Codex" } }),
+      ),
+    ).toBe("codex");
+    expect(resolveSelectedHarnessId("codex", [], null)).toBe("");
   });
 
   it("requires confirmation for every pane status", () => {

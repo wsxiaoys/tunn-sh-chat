@@ -830,6 +830,15 @@ button, input, textarea {
   gap: 6px;
 }
 
+.new-pane-empty-harness {
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
 .new-pane-pill {
   min-height: 30px;
   padding: 5px 11px;
