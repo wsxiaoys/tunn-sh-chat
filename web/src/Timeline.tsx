@@ -9,6 +9,13 @@ import { Markdown } from "./Markdown.tsx";
 import { Grows } from "./ovis/left-open.ts";
 import { NoteRow } from "./NoteRow.tsx";
 import type { PendingMessage } from "./pending-messages.ts";
+import {
+  applyPrependScrollAnchor,
+  capturePrependScrollAnchor,
+  type PrependScrollAnchor,
+  type PrependScrollAnchorOutcome,
+  type TimelineScrollAnchorState,
+} from "./scroll-anchor.ts";
 import { formatFullTimestamp, formatRelativeTime } from "./time-format.ts";
 import { WorkGroup } from "./WorkGroup.tsx";
 import {
@@ -16,6 +23,7 @@ import {
   formatDuration,
   groupTimelineEntries,
   shouldClampUserText,
+  stabilizeWorkBlockKeys,
   TIMELINE_WINDOW_SIZE,
   windowTimelineBlocks,
 } from "./work-groups.ts";
@@ -471,6 +479,8 @@ export function TimelineList({
   cwd,
   embed = false,
   scrollContainerRef,
+  scrollAnchorStateRef,
+  onPrependAnchored,
   pendingMessages = [],
   draftConflictPendingId = null,
   onRetryPending,
@@ -492,6 +502,8 @@ export function TimelineList({
   cwd?: string | null;
   embed?: boolean;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  scrollAnchorStateRef?: React.RefObject<TimelineScrollAnchorState>;
+  onPrependAnchored?: (outcome: PrependScrollAnchorOutcome) => void;
   pendingMessages?: readonly PendingMessage[];
   draftConflictPendingId?: string | null;
   onRetryPending?: (id: string) => void;
@@ -506,11 +518,18 @@ export function TimelineList({
 }) {
   const [visibleCount, setVisibleCount] = useState(TIMELINE_WINDOW_SIZE);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const scrollAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const workKeyMapRef = useRef<Map<string, string>>(new Map());
+  const scrollAnchorRef = useRef<{
+    metrics: PrependScrollAnchor;
+    anchorEl: HTMLElement | null;
+    prevRelTop: number | null;
+  } | null>(null);
   const serverPrependAnchorRef = useRef<{
     firstEntryId: string | null;
-    prevScrollHeight: number;
-    prevScrollTop: number;
+    metrics: PrependScrollAnchor;
+    anchorEl: HTMLElement | null;
+    prevRelTop: number | null;
   } | null>(null);
   const workingStartRef = useRef<number>(Date.now());
 
@@ -519,18 +538,74 @@ export function TimelineList({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Reset window size when switching panes or conversations
+  // Reset window size and key map when switching panes or conversations
   useEffect(() => {
     setVisibleCount(TIMELINE_WINDOW_SIZE);
+    workKeyMapRef.current = new Map();
     scrollAnchorRef.current = null;
     serverPrependAnchorRef.current = null;
   }, [paneId, conversation, helperId]);
 
-  const blocks = useMemo(() => groupTimelineEntries(entries, status), [entries, status]);
+  const blocks = useMemo(
+    () => stabilizeWorkBlockKeys(groupTimelineEntries(entries, status), workKeyMapRef.current),
+    [entries, status],
+  );
   const { visible, hiddenCount } = useMemo(
     () => windowTimelineBlocks(blocks, visibleCount),
     [blocks, visibleCount],
   );
+
+  const captureAnchor = (el: HTMLDivElement) => {
+    const metrics = capturePrependScrollAnchor(el);
+    if (!metrics) return null;
+    let anchorEl: HTMLElement | null = null;
+    let prevRelTop: number | null = null;
+    const inner = innerRef.current;
+    if (inner && typeof el.getBoundingClientRect === "function") {
+      const boxTop = el.getBoundingClientRect().top;
+      for (const child of Array.from(inner.children)) {
+        const htmlChild = child as HTMLElement;
+        if (htmlChild.classList.contains("show-earlier-wrap")) continue;
+        const rect = htmlChild.getBoundingClientRect();
+        if (rect.height > 0 && rect.bottom > boxTop) {
+          anchorEl = htmlChild;
+          prevRelTop = rect.top - boxTop;
+          break;
+        }
+      }
+    }
+    return { metrics, anchorEl, prevRelTop };
+  };
+
+  const restoreAnchor = (
+    el: HTMLDivElement,
+    captured: {
+      metrics: PrependScrollAnchor;
+      anchorEl: HTMLElement | null;
+      prevRelTop: number | null;
+    },
+  ) => {
+    let anchorShiftPx: number | null = null;
+    if (
+      captured.anchorEl?.isConnected &&
+      captured.prevRelTop !== null &&
+      typeof el.getBoundingClientRect === "function"
+    ) {
+      const rect = captured.anchorEl.getBoundingClientRect();
+      if (rect.height > 0) {
+        anchorShiftPx = rect.top - el.getBoundingClientRect().top - captured.prevRelTop;
+      }
+    }
+    const outcome = applyPrependScrollAnchor(
+      el,
+      captured.metrics,
+      scrollAnchorStateRef?.current,
+      { anchorShiftPx },
+    );
+    if (outcome.applied) {
+      onPrependAnchored?.(outcome);
+    }
+  };
 
   // Preserve scroll position when revealing earlier local blocks
   useLayoutEffect(() => {
@@ -539,10 +614,7 @@ export function TimelineList({
     scrollAnchorRef.current = null;
     const el = scrollContainerRef?.current;
     if (!el) return;
-    const delta = el.scrollHeight - anchor.prevScrollHeight;
-    if (delta > 0) {
-      el.scrollTop = anchor.prevScrollTop + delta;
-    }
+    restoreAnchor(el, anchor);
   }, [visible.length, scrollContainerRef]);
 
   // Preserve scroll position when prepending an older server page
@@ -554,10 +626,7 @@ export function TimelineList({
       serverPrependAnchorRef.current = null;
       const el = scrollContainerRef?.current;
       if (!el) return;
-      const delta = el.scrollHeight - anchor.prevScrollHeight;
-      if (delta > 0) {
-        el.scrollTop = anchor.prevScrollTop + delta;
-      }
+      restoreAnchor(el, anchor);
     } else if (!loadingEarlier) {
       serverPrependAnchorRef.current = null;
     }
@@ -566,10 +635,7 @@ export function TimelineList({
   const handleShowEarlier = () => {
     const el = scrollContainerRef?.current;
     if (el) {
-      scrollAnchorRef.current = {
-        prevScrollHeight: el.scrollHeight,
-        prevScrollTop: el.scrollTop,
-      };
+      scrollAnchorRef.current = captureAnchor(el);
     }
     setVisibleCount((prev) => prev + TIMELINE_WINDOW_SIZE);
   };
@@ -578,11 +644,13 @@ export function TimelineList({
     if (loadingEarlier || !onLoadEarlier) return;
     const el = scrollContainerRef?.current;
     if (el) {
-      serverPrependAnchorRef.current = {
-        firstEntryId,
-        prevScrollHeight: el.scrollHeight,
-        prevScrollTop: el.scrollTop,
-      };
+      const captured = captureAnchor(el);
+      if (captured) {
+        serverPrependAnchorRef.current = {
+          firstEntryId,
+          ...captured,
+        };
+      }
     }
     setVisibleCount((prev) => Math.max(prev + TIMELINE_WINDOW_SIZE, blocks.length + TIMELINE_WINDOW_SIZE));
     onLoadEarlier();
@@ -620,7 +688,7 @@ export function TimelineList({
   const nowTick = Math.floor(nowMs / 30_000);
 
   return (
-    <div className="timeline-inner">
+    <div className="timeline-inner" ref={innerRef}>
       {hiddenCount > 0 ? (
         <div className="show-earlier-wrap">
           <button
