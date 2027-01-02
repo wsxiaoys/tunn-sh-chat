@@ -1040,7 +1040,7 @@ export function Composer({
       {draftConflict && (
         <div className="draft-conflict-bar" role="alert">
           <div className="draft-conflict-text">
-            <span>Terminal prompt has unsent text</span>
+            <span className="draft-conflict-label">Terminal prompt has unsent text</span>
             {draftConflict.terminalDraft && (
               <code className="draft-conflict-preview" title={draftConflict.terminalDraft}>
                 {draftConflict.terminalDraft}

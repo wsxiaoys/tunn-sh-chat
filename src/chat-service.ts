@@ -536,23 +536,30 @@ function findAgyPromptBox(lines: readonly string[]): {
   return null;
 }
 
+const AGY_MODE_TRUNCATED_PREFIX_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode:(?: |$)/;
+
 function isAgyModePlaceholderText(
   text: string,
   opts: { lastLineWidth: number; ruleWidth: number },
 ): boolean {
   const trimmed = text.trim();
-  if (!AGY_MODE_PREFIX_RE.test(trimmed)) return false;
   if (AGY_MODE_PLACEHOLDERS.includes(trimmed)) return true;
   if (AGY_MODE_FULL_RE.test(trimmed)) return true;
 
   const ellipsisMatch = /^(.*?)(?:…|\.{3})$/.exec(trimmed);
   const candidate = ellipsisMatch ? ellipsisMatch[1]!.trimEnd() : trimmed;
-  if (!AGY_MODE_PREFIX_RE.test(candidate)) return false;
-  const isKnownPrefix = AGY_MODE_PLACEHOLDERS.some((placeholder) =>
+  const prefixRe = ellipsisMatch ? AGY_MODE_TRUNCATED_PREFIX_RE : AGY_MODE_PREFIX_RE;
+  if (!prefixRe.test(candidate)) return false;
+  const matched = AGY_MODE_PLACEHOLDERS.find((placeholder) =>
     placeholder.startsWith(candidate),
   );
-  if (!isKnownPrefix) return false;
-  return Boolean(ellipsisMatch) || opts.lastLineWidth >= opts.ruleWidth - 2;
+  if (!matched) return false;
+  if (ellipsisMatch) {
+    // Only treat ellipsis truncation as a mode placeholder when the pane is actually
+    // too narrow to display the full placeholder (plus the leading `> `).
+    return opts.ruleWidth < matched.length + 2;
+  }
+  return opts.lastLineWidth >= opts.ruleWidth - 2;
 }
 
 function joinAgyPromptLines(
@@ -596,7 +603,7 @@ function joinAgyPromptLines(
  * clear a placeholder.
  */
 export function normalizeAgyEmptyModePrompt(screen: string): string {
-  if (!screen || !screen.includes("mode")) return screen;
+  if (!screen || !screen.includes("─")) return screen;
   const plainLines = linesOf(screen);
   const prompt = findAgyPromptBox(plainLines);
   if (!prompt || prompt.away || prompt.lists || prompt.end <= prompt.from) {
@@ -643,7 +650,8 @@ export function normalizeAgyEmptyModePrompt(screen: string): string {
       .slice(1);
     if (promptCells.length === 0) return screen;
     const allStyledAsPlaceholder = promptCells.every(
-      ({ dim, color, inverse }, index) => dim || color !== "" || (index === 0 && inverse),
+      ({ dim, color, inverse, back }, index) =>
+        dim || color !== "" || (index === 0 && (inverse || back !== "")),
     );
     if (!allStyledAsPlaceholder) return screen;
   }

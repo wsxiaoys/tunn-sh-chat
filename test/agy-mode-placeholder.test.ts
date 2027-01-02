@@ -14,19 +14,27 @@ import type {
 } from "../src/muxer-client.ts";
 import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
 
-class MockHcAgyMuxer implements MuxerClientLike {
-  readonly sockPath = "/tmp/mock-hc-agy.sock";
+class MockPlainAgyMuxer implements MuxerClientLike {
+  readonly sockPath = "/tmp/mock-plain-agy.sock";
+  muxerName: string;
   tabs: MuxerTab[];
   screens: Record<string, string>;
   inputs: Array<{ id: string; req: MuxerInputRequest }> = [];
+  onInput?: (tabId: string, req: MuxerInputRequest) => void;
 
-  constructor(tabs: MuxerTab[], screens: Record<string, string>) {
+  constructor(
+    tabs: MuxerTab[],
+    screens: Record<string, string>,
+    opts: { muxerName?: string; onInput?: (tabId: string, req: MuxerInputRequest) => void } = {},
+  ) {
+    this.muxerName = opts.muxerName ?? "hc";
     this.tabs = tabs;
     this.screens = screens;
+    this.onInput = opts.onInput;
   }
 
   async listTabs(): Promise<MuxerTabsResponse> {
-    return { muxer: "hc", tabs: this.tabs };
+    return { muxer: this.muxerName, tabs: this.tabs };
   }
 
   async getScreen(tabId: string): Promise<MuxerScreenResponse> {
@@ -35,16 +43,22 @@ class MockHcAgyMuxer implements MuxerClientLike {
 
   async sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse> {
     this.inputs.push({ id: tabId, req });
+    this.onInput?.(tabId, req);
     return { ok: true };
   }
 }
 
-function makePlainAgyScreen(promptLines: string[], width = 80, statusLine?: string): string {
+function makePlainAgyScreen(
+  promptLines: string[],
+  width = 80,
+  statusLine?: string,
+  eol = "\n",
+): string {
   const rule = "─".repeat(width);
   const footer =
     statusLine ??
     `? for shortcuts${" ".repeat(Math.max(2, width - 41))}auto · Gemini Neon · high`;
-  return ["", rule, ...promptLines, rule, footer].join("\n");
+  return ["", rule, ...promptLines, rule, footer].join(eol);
 }
 
 function makeAgyTab(id: string, title: string): MuxerTab {
@@ -127,6 +141,9 @@ describe("normalizeAgyEmptyModePrompt", () => {
     const ellipsisAscii = makePlainAgyScreen(["> Auto mode: e..."], 24);
     expect(realAgy.input!(normalizeAgyEmptyModePrompt(ellipsisAscii))).toBe("empty");
 
+    const ellipsisAfterColon = makePlainAgyScreen(["> Accept-edits mode:…"], 22);
+    expect(realAgy.input!(normalizeAgyEmptyModePrompt(ellipsisAfterColon))).toBe("empty");
+
     const rightClipped = makePlainAgyScreen(["> Auto mode: edits & safe comm"], 30);
     expect(realAgy.input!(normalizeAgyEmptyModePrompt(rightClipped))).toBe("empty");
   });
@@ -149,11 +166,56 @@ describe("normalizeAgyEmptyModePrompt", () => {
     expect(realAgy.activity!(normalized)).toEqual({ working: false, count: 1 });
   });
 
-  it("preserves real user drafts on plain-text screens", () => {
+  it("preserves CRLF line endings, runs(), unsaid(), and pasted() compatibility", () => {
+    const crlfScreen = makePlainAgyScreen(
+      ["> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"],
+      80,
+      undefined,
+      "\r\n",
+    );
+    const normCrlf = normalizeAgyEmptyModePrompt(crlfScreen);
+    expect(normCrlf).toContain("\r\n>\r\n");
+    expect(realAgy.input!(normCrlf)).toBe("empty");
+    expect(
+      realAgy.runs!(normCrlf, {
+        model: { id: "gemini-4-neon", name: "gemini-4-neon" },
+        effort: "medium",
+      }),
+    ).toEqual({
+      model: { id: "Gemini Neon", name: "Gemini Neon" },
+      effort: "high",
+    });
+
+    const freshTerminal = [
+      "  Antigravity CLI 1.6.7",
+      "",
+      "─".repeat(58),
+      "> Auto mode: edits & safe commands auto-approved",
+      "  (shift+tab to cycle)",
+      "─".repeat(58),
+      "? for shortcuts                  auto · Gemini Neon · high",
+    ].join("\n");
+    const normFresh = normalizeAgyEmptyModePrompt(freshTerminal);
+    expect(realAgy.unsaid!(normFresh)).not.toBeNull();
+
+    const pastedScreen = [
+      "  Antigravity CLI 1.6.7",
+      "",
+      "─".repeat(58),
+      "> hello world",
+      "─".repeat(58),
+      "                                 auto · Gemini Neon · high",
+    ].join("\n");
+    expect(realAgy.pasted!(normFresh, pastedScreen, "hello world")).toBe(true);
+  });
+
+  it("preserves real user drafts on plain-text screens, including wide-pane ellipsis prefixes", () => {
     const realDrafts = [
       makePlainAgyScreen(["> fix the bug"], 80),
       makePlainAgyScreen(["> Auto mode: please fix the bug"], 80),
       makePlainAgyScreen(["> Auto mode: edits"], 80),
+      makePlainAgyScreen(["> Auto mode: edits..."], 80),
+      makePlainAgyScreen(["> Plan mode: research…"], 80),
       makePlainAgyScreen(["> Plan mode: step 1"], 80),
       makePlainAgyScreen(["! Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"], 80),
     ];
@@ -190,7 +252,7 @@ describe("normalizeAgyEmptyModePrompt", () => {
     expect(normalizeAgyEmptyModePrompt(listOpenScreen)).toBe(listOpenScreen);
   });
 
-  it("handles ANSI screens: normalizes styled placeholders but preserves unstyled user drafts", () => {
+  it("handles ANSI screens: normalizes styled placeholders (including bg-color cursors) but preserves unstyled user drafts", () => {
     const rule = "─".repeat(80);
     const placeholder = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
 
@@ -227,6 +289,17 @@ describe("normalizeAgyEmptyModePrompt", () => {
     expect(realAgy.input!(inverseCursorPlaceholder)).toBe("draft");
     expect(realAgy.input!(normalizeAgyEmptyModePrompt(inverseCursorPlaceholder))).toBe("empty");
 
+    // Colored status bar + background-color block cursor on first char + dim rest
+    const bgCursorPlaceholder = [
+      "",
+      rule,
+      `> \x1b[47mA\x1b[0m\x1b[2m${placeholder.slice(1)}\x1b[0m`,
+      rule,
+      "\x1b[90m? for shortcuts                                         auto · Gemini Neon · high\x1b[0m",
+    ].join("\n");
+    expect(realAgy.input!(bgCursorPlaceholder)).toBe("draft");
+    expect(realAgy.input!(normalizeAgyEmptyModePrompt(bgCursorPlaceholder))).toBe("empty");
+
     // Colored status bar + user literally typed the exact placeholder text in unstyled default foreground
     const userTypedExactPlaceholder = [
       "",
@@ -241,7 +314,7 @@ describe("normalizeAgyEmptyModePrompt", () => {
 
   it("allows ChatService.sendMessage on hc muxer when agy shows an empty-prompt mode placeholder", async () => {
     const tab = makeAgyTab("t-agy-fresh", "New agy session");
-    const muxer = new MockHcAgyMuxer([tab], {
+    const muxer = new MockPlainAgyMuxer([tab], {
       "t-agy-fresh": makePlainAgyScreen(
         [
           "> Auto mode: edits & safe commands auto-approved",
@@ -265,9 +338,82 @@ describe("normalizeAgyEmptyModePrompt", () => {
     ]);
   });
 
+  it("allows Replace & send (over: true) to clear a real draft back into an agy mode placeholder", async () => {
+    const tab = makeAgyTab("t-agy-override", "Override agy session");
+    const placeholderScreen = makePlainAgyScreen(
+      [
+        "> Auto mode: edits & safe commands auto-approved",
+        "  (shift+tab to cycle)",
+      ],
+      58,
+    );
+    const muxer = new MockPlainAgyMuxer(
+      [tab],
+      { "t-agy-override": makePlainAgyScreen(["> leftover draft"], 58) },
+      {
+        muxerName: "hc",
+        onInput: (tabId, req) => {
+          if (req.keys?.includes("Ctrl-U")) {
+            muxer.screens[tabId] = placeholderScreen;
+          }
+        },
+      },
+    );
+
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: realAgy }),
+      sleep: async () => {},
+    });
+    const res = await service.sendMessage("t-agy-override", "fresh message", { over: true });
+    expect(res).toEqual({ ok: true });
+    expect(muxer.inputs).toEqual([
+      { id: "t-agy-override", req: { keys: ["Ctrl-U", "Ctrl-K"] } },
+      { id: "t-agy-override", req: { text: "fresh message", submit: true } },
+    ]);
+  });
+
+  it("supports two-phase non-hc plain-text muxer sendMessage from a wrapped agy mode placeholder", async () => {
+    const tab = makeAgyTab("t-agy-zellij", "Zellij agy session");
+    const muxer = new MockPlainAgyMuxer(
+      [tab],
+      {
+        "t-agy-zellij": makePlainAgyScreen(
+          [
+            "> Auto mode: edits & safe commands auto-approved",
+            "  (shift+tab to cycle)",
+          ],
+          58,
+        ),
+      },
+      {
+        muxerName: "zellij",
+        onInput: (tabId, req) => {
+          if (req.text) {
+            muxer.screens[tabId] = makePlainAgyScreen(
+              [`> ${req.text}`],
+              58,
+              "                                 auto · Gemini Neon · high",
+            );
+          }
+        },
+      },
+    );
+
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: realAgy }),
+      sleep: async () => {},
+    });
+    const res = await service.sendMessage("t-agy-zellij", "hello zellij");
+    expect(res).toEqual({ ok: true });
+    expect(muxer.inputs).toEqual([
+      { id: "t-agy-zellij", req: { text: "hello zellij" } },
+      { id: "t-agy-zellij", req: { keys: ["Enter"] } },
+    ]);
+  });
+
   it("still blocks ChatService.sendMessage with 409 draft for real user draft text on hc muxer", async () => {
     const tab = makeAgyTab("t-agy-draft", "Draft agy session");
-    const muxer = new MockHcAgyMuxer([tab], {
+    const muxer = new MockPlainAgyMuxer([tab], {
       "t-agy-draft": makePlainAgyScreen(["> Auto mode: fix this bug"], 80),
     });
 
