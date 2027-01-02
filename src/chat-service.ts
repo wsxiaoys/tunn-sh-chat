@@ -510,9 +510,10 @@ function normalizeAgyDialogHintLine(rawLine: string): string {
 }
 
 /**
- * Normalize lowercase `agy 1.6.7` dialog key-hint lines back to the Title-Case
- * tokens expected by `vendor/ovis/packages/agents/agy/screen.ts`, preserving any
- * inline ANSI SGR escapes so `isBold` / `isOwn` checks remain intact.
+ * Normalize lowercase `agy 1.6.7` dialog key-hint lines to Title-Case tokens,
+ * preserving inline ANSI SGR escapes so `isBold` / `isOwn` checks remain intact.
+ * Upstream `vendor/ovis/packages/agents/agy/screen.ts` now parses lowercase
+ * 1.6.7 hints natively; kept exported for backwards compatibility.
  */
 export function normalizeAgyDialogHints(screen: string): string {
   if (!screen) return screen;
@@ -531,23 +532,24 @@ export function normalizeAgyDialogHints(screen: string): string {
 
 const AGY_RULE_RE = /^─{8,}$/;
 const AGY_PROMPT_SIGN_RE = /^[>!](?: |$)/;
-const AGY_COMMAND_TAKES_RE = /^ *↑\/↓ Navigate · enter Select · tab C/;
+const AGY_COMMAND_TAKES_RE = /^ *↑\/↓ navigate · enter select · tab c/i;
+const AGY_DIALOG_KEYS_BEGIN_RE = /^ *(?:↑\/↓ navigate|enter submit)\b/i;
 const AGY_DIALOG_KEYS_HINTS: readonly string[] = [
-  "← Back",
-  "→ Next",
-  "space Toggle",
-  "enter Select",
-  "enter Submit",
-  "enter Submit All",
-  "enter Write-in",
-  "enter Confirm",
-  "esc Skip",
-  "esc Back",
-  "tab Amend",
+  "← back",
+  "→ next",
+  "space toggle",
+  "enter select",
+  "enter submit",
+  "enter submit all",
+  "enter write-in",
+  "enter confirm",
+  "esc skip",
+  "esc back",
+  "tab amend",
   "ctrl+g edit/expand",
   "ctrl+g edit/expand command",
   "f full diff",
-  "ctrl+r Review",
+  "ctrl+r review",
 ];
 const AGY_MODE_PREFIX_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode: /;
 const AGY_MODE_FULL_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode: .+ \(shift\+tab to cycle\)$/;
@@ -558,18 +560,40 @@ const AGY_MODE_PLACEHOLDERS: readonly string[] = [
   "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
 ];
 
-function isAgyDialogKeysLine(line: string, paneWidth: number): boolean {
-  const cut = Bun.stringWidth(line) >= paneWidth - 2;
-  const [first, ...hints] = line.trim().replace(/ ·$/, "").split(" · ");
-  return (
-    (first === "↑/↓ Navigate" || /^enter Submit(?: All)?$/.test(first ?? "")) &&
-    hints.length > 0 &&
-    hints.every((hint, at) =>
+function matchAgyDialogKeys(
+  lines: readonly string[],
+  at: number,
+  paneWidth: number,
+): { keys: string; rows: number } | null {
+  if (!AGY_DIALOG_KEYS_BEGIN_RE.test(lines[at] ?? "")) return null;
+  const partsOf = (line: string): string[] =>
+    line.trim().replace(/ ·$/, "").toLowerCase().split(" · ");
+  const areKnown = (hints: readonly string[], line: string): boolean =>
+    hints.every((hint, i) =>
       AGY_DIALOG_KEYS_HINTS.some(
-        (known) => known === hint || (cut && at === hints.length - 1 && known.startsWith(hint)),
+        (known) =>
+          known === hint ||
+          (i === hints.length - 1 &&
+            Bun.stringWidth(line) >= paneWidth - 2 &&
+            known.startsWith(hint)),
       ),
-    )
-  );
+    );
+  const [first, ...hints] = partsOf(lines[at]!);
+  if (
+    (first !== "↑/↓ navigate" && !/^enter submit(?: all)?$/.test(first ?? "")) ||
+    !areKnown(hints, lines[at]!)
+  ) {
+    return null;
+  }
+  let rows = 1;
+  for (
+    let line = lines[at + rows];
+    line !== undefined && /^ {2}\S/.test(line) && areKnown(partsOf(line), line);
+    line = lines[at + ++rows]
+  ) {
+    hints.push(...partsOf(line));
+  }
+  return hints.length > 0 ? { keys: [first, ...hints].join(" · "), rows } : null;
 }
 
 function findAgyPromptBox(lines: readonly string[]): {
@@ -586,7 +610,7 @@ function findAgyPromptBox(lines: readonly string[]): {
   const lists = takes >= 0;
   const under = below.slice(takes + 1);
   const ruleWidth = Bun.stringWidth(lines[last]!);
-  if (under.length === 0 || under.length > 3 || isAgyDialogKeysLine(under[0]!, ruleWidth)) {
+  if (under.length === 0 || under.length > 3 || matchAgyDialogKeys(under, 0, ruleWidth)) {
     return null;
   }
   const rules = lines.flatMap((line, at) => (line === lines[last] ? [at] : []));
@@ -772,7 +796,7 @@ export function readAgyQueuedMessages(screen: string): string[] {
 
 function normalizeScreenForAgent(agent: Agent | undefined, screen: string): string {
   if (!screen || agent?.id !== "agy") return screen;
-  return normalizeAgyEmptyModePrompt(normalizeAgyDialogHints(screen));
+  return normalizeAgyEmptyModePrompt(screen);
 }
 
 function readScreenActivity(
@@ -1763,10 +1787,11 @@ const AGY_EFFORT_LEVELS = new Set([
   "max",
 ]);
 const AGY_FOOTER_RULE_RE = /^─{8,}$/;
-const AGY_FOOTER_KEYS_RE = /^ *(?:Keyboard: |↑\/↓ Navigate\b|enter Submit\b)/;
+const AGY_FOOTER_KEYS_RE = /^ *(?:Keyboard: |↑\/↓ navigate\b|enter submit\b)/i;
 const AGY_FOOTER_HINTS = [
   "? for shortcuts",
   "esc to cancel",
+  "press ↑ to edit queued messages",
   "Press up to edit queued messages",
 ];
 const MODELS_WARM_RETRY_MS = 15_000;
@@ -1778,15 +1803,16 @@ function isAgyFooterHint(words = ""): boolean {
 
 function extractAgyFooterRight(screen: string): string | null {
   if (!screen) return null;
-  const normalized = normalizeAgyDialogHints(screen);
-  const lines = Bun.stripANSI(normalized)
+  const lines = Bun.stripANSI(screen)
     .split(/\r?\n/)
     .map((line) => line.trimEnd());
   const over = lines.findLastIndex(
     (line) => AGY_FOOTER_RULE_RE.test(line) || AGY_FOOTER_KEYS_RE.test(line),
   );
   if (over < 0) return null;
-  const below = lines.slice(over + 1).filter((line) => line.trim().length > 0);
+  const paneWidth = Math.max(0, ...lines.map((line) => Bun.stringWidth(line)));
+  const keys = matchAgyDialogKeys(lines, over, paneWidth);
+  const below = lines.slice(over + (keys?.rows ?? 1)).filter((line) => line.trim().length > 0);
   if (below.length === 0 || below.length > 3) return null;
   const rows = below.map((line) => line.split(/ {2,}/));
   const matchedRow =

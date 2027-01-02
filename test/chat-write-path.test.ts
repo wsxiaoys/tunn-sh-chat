@@ -1313,11 +1313,11 @@ describe("Question / Approval card parity", () => {
     const emptyScreenChat = await service.getPaneChat("t-trust");
     expect(emptyScreenChat.question).toBeNull();
 
-    // 8. Real `agy` agent reproduces lowercased agy 1.6.7 "Trust this folder?" fallback & screen_key enter
+    // 8. Real `agy` agent parses lowercased agy 1.6.7 hints and returns UNREADABLE for non-standard trust layout
     muxer.screens["t-trust"] = trustScreen;
     const { agentOf } = await import("../vendor/ovis/packages/agents/index.ts");
     const realAgy = agentOf("agy")!;
-    expect(realAgy.question!(trustScreen)).toBeNull();
+    expect(realAgy.question!(trustScreen)).toEqual(UNREADABLE);
     expect(realAgy.input!(trustScreen)).toBeNull();
     const realAgyService = new ChatService(muxer, {
       resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: realAgy }),
