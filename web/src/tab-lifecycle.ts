@@ -210,12 +210,39 @@ export function buildCreatePaneRequest(params: {
   };
 }
 
+export interface CloseConfirmCopy {
+  prompt: string;
+  confirmLabel: string;
+}
+
 /**
- * Working and blocked panes require inline confirmation before closing;
- * idle, done, and error panes close immediately.
+ * Every sidebar tab requires inline two-step confirmation before closing
+ * to prevent accidental one-click muxer tab termination.
  */
-export function requiresCloseConfirmation(status: PaneStatus): boolean {
-  return status === "working" || status === "blocked";
+export function requiresCloseConfirmation(_status: PaneStatus): boolean {
+  return true;
+}
+
+/**
+ * Returns status-accurate inline confirmation copy for `.pane-close-confirm`.
+ */
+export function formatCloseConfirmCopy(status: PaneStatus): CloseConfirmCopy {
+  if (status === "blocked") {
+    return {
+      prompt: "Waiting for input — close tab?",
+      confirmLabel: "Close anyway",
+    };
+  }
+  if (status === "working") {
+    return {
+      prompt: "Agent is working — close tab?",
+      confirmLabel: "Close anyway",
+    };
+  }
+  return {
+    prompt: "Close this tab?",
+    confirmLabel: "Close",
+  };
 }
 
 /**

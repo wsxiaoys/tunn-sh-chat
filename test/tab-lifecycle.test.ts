@@ -26,6 +26,7 @@ import {
   collectRecentDirectories,
   expandTildePath,
   filterOutPanePendingMessages,
+  formatCloseConfirmCopy,
   formatTildePath,
   purgePaneImperativeState,
   requiresCloseConfirmation,
@@ -638,12 +639,40 @@ describe("Frontend tab-lifecycle pure helpers", () => {
     expect(resolveDefaultHarnessId([], null)).toBe("");
   });
 
-  it("requires confirmation only for working and blocked panes", () => {
+  it("requires confirmation for every pane status", () => {
     expect(requiresCloseConfirmation("working")).toBe(true);
     expect(requiresCloseConfirmation("blocked")).toBe(true);
-    expect(requiresCloseConfirmation("idle")).toBe(false);
-    expect(requiresCloseConfirmation("done")).toBe(false);
-    expect(requiresCloseConfirmation("error")).toBe(false);
+    expect(requiresCloseConfirmation("idle")).toBe(true);
+    expect(requiresCloseConfirmation("done")).toBe(true);
+    expect(requiresCloseConfirmation("error")).toBe(true);
+    expect(requiresCloseConfirmation("unknown" as PaneSummary["status"])).toBe(true);
+  });
+
+  it("formats status-accurate inline close confirmation copy", () => {
+    expect(formatCloseConfirmCopy("blocked")).toEqual({
+      prompt: "Waiting for input — close tab?",
+      confirmLabel: "Close anyway",
+    });
+    expect(formatCloseConfirmCopy("working")).toEqual({
+      prompt: "Agent is working — close tab?",
+      confirmLabel: "Close anyway",
+    });
+    expect(formatCloseConfirmCopy("idle")).toEqual({
+      prompt: "Close this tab?",
+      confirmLabel: "Close",
+    });
+    expect(formatCloseConfirmCopy("done")).toEqual({
+      prompt: "Close this tab?",
+      confirmLabel: "Close",
+    });
+    expect(formatCloseConfirmCopy("error")).toEqual({
+      prompt: "Close this tab?",
+      confirmLabel: "Close",
+    });
+    expect(formatCloseConfirmCopy("unknown" as PaneSummary["status"])).toEqual({
+      prompt: "Close this tab?",
+      confirmLabel: "Close",
+    });
   });
 
   it("resolves post-close navigation (fallback_id -> adjacent -> active/first -> clear)", () => {

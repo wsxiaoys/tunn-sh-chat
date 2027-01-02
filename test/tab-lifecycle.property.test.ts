@@ -9,6 +9,7 @@ import {
   collectRecentDirectories,
   expandTildePath,
   filterOutPanePendingMessages,
+  formatCloseConfirmCopy,
   formatTildePath,
   purgePaneImperativeState,
   requiresCloseConfirmation,
@@ -340,10 +341,27 @@ describe("tab-lifecycle property invariants", () => {
             else expect(req.prompt).toBeUndefined();
           }
 
-          // Confirmation only for working/blocked
-          expect(requiresCloseConfirmation(status)).toBe(
-            status === "working" || status === "blocked",
-          );
+          // Two-step close confirmation is always required regardless of pane status
+          expect(requiresCloseConfirmation(status)).toBe(true);
+
+          // Inline confirmation copy matches pane status
+          const copy = formatCloseConfirmCopy(status);
+          if (status === "blocked") {
+            expect(copy).toEqual({
+              prompt: "Waiting for input — close tab?",
+              confirmLabel: "Close anyway",
+            });
+          } else if (status === "working") {
+            expect(copy).toEqual({
+              prompt: "Agent is working — close tab?",
+              confirmLabel: "Close anyway",
+            });
+          } else {
+            expect(copy).toEqual({
+              prompt: "Close this tab?",
+              confirmLabel: "Close",
+            });
+          }
 
           // Desktop tab management gated on !embed && sock_connected && can_manage_tabs && !unsupported
           expect(

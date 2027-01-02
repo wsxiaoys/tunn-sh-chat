@@ -117,6 +117,7 @@ import { SubagentView } from "./SubagentView.tsx";
 import {
   canManageDesktopTabs,
   filterOutPanePendingMessages,
+  formatCloseConfirmCopy,
   purgePaneImperativeState,
   requiresCloseConfirmation,
   resolveNewPaneId,
@@ -2333,6 +2334,9 @@ export function App() {
                     {items.map(({ pane, display }) => {
                       const selected = pane.id === route.paneId;
                       const confirmingClose = canManageTabs && confirmClosePaneId === pane.id;
+                      const closeConfirmCopy = confirmingClose
+                        ? formatCloseConfirmCopy(pane.status)
+                        : null;
                       const closing = closingPaneId === pane.id;
                       return (
                         <div
@@ -2370,16 +2374,14 @@ export function App() {
                               </button>
                             )}
                           </div>
-                          {confirmingClose && (
+                          {closeConfirmCopy && (
                             <div
                               className="pane-close-confirm"
                               role="group"
                               aria-label={`Confirm closing ${display.title}`}
                             >
                               <span className="pane-close-confirm-text">
-                                {pane.status === "blocked"
-                                  ? "Waiting for input — close tab?"
-                                  : "Agent is working — close tab?"}
+                                {closeConfirmCopy.prompt}
                               </span>
                               <div className="pane-close-confirm-actions">
                                 <button
@@ -2391,7 +2393,7 @@ export function App() {
                                     void handleConfirmClosePane(pane.id);
                                   }}
                                 >
-                                  {closing ? <SpinnerIcon size={12} /> : "Close anyway"}
+                                  {closing ? <SpinnerIcon size={12} /> : closeConfirmCopy.confirmLabel}
                                 </button>
                                 <button
                                   type="button"
