@@ -1,6 +1,18 @@
 import type { ChatEntry, PaneStatus } from "../../src/types.ts";
 
-export type WorkItemEntry = Extract<ChatEntry, { type: "thinking" | "tool" | "files" }>;
+export type WorkItemEntry = Extract<ChatEntry, { type: "thinking" | "tool" | "files" | "text" }>;
+
+export function isGroupableUpdateEntry(
+  entry: ChatEntry,
+): entry is Extract<ChatEntry, { type: "text" }> {
+  return (
+    entry.type === "text" &&
+    entry.update === true &&
+    !entry.hands &&
+    !entry.asks &&
+    !(typeof entry.pictures === "number" && entry.pictures > 0)
+  );
+}
 
 export type TimelineBlock =
   | { kind: "entry"; key: string; entry: ChatEntry }
@@ -54,6 +66,27 @@ export function formatTokens(tokens: number): string {
   return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`;
 }
 
+export function formatBytes(bytes: number): string {
+  const n = Math.max(0, Math.round(bytes));
+  if (n < 1_024) return `${n} B`;
+  const kb = n / 1_024;
+  if (Math.round(kb) < 1_024) {
+    if (kb < 10) {
+      const rounded = Math.round(kb * 10) / 10;
+      return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)} KB`;
+    }
+    return `${Math.round(kb)} KB`;
+  }
+  const mb = n / (1_024 * 1_024);
+  if (Math.round(mb * 10) / 10 < 1_024) {
+    const rounded = Math.round(mb * 10) / 10;
+    return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)} MB`;
+  }
+  const gb = n / (1_024 * 1_024 * 1_024);
+  const rounded = Math.round(gb * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)} GB`;
+}
+
 export function extractThoughtPreview(text: string, maxChars = 110): string {
   const lines = text.split(/\r?\n/);
   for (const raw of lines) {
@@ -76,14 +109,41 @@ export function groupTimelineEntries(
   const blocks: TimelineBlock[] = [];
   let pending: WorkItemEntry[] = [];
 
-  const flushPending = () => {
+  const flushPending = (nextEntry: ChatEntry | null) => {
     if (pending.length === 0) return;
-    blocks.push({
-      kind: "work",
-      key: `work-${pending[0]!.id}`,
-      entries: pending,
-      active: false,
-    });
+
+    const hasCoreWork = pending.some((e) => e.type !== "text");
+    if (!hasCoreWork) {
+      for (const item of pending) {
+        blocks.push({ kind: "entry", key: item.id, entry: item });
+      }
+      pending = [];
+      return;
+    }
+
+    const hasPendingTool = pending.some((e) => e.type === "tool" && e.ok === null);
+    const isTrailingActive =
+      nextEntry === null && (paneStatus === "working" || hasPendingTool);
+    const followedByAssistantText = nextEntry?.type === "text";
+
+    const trailingUpdates: Extract<ChatEntry, { type: "text" }>[] = [];
+    if (!isTrailingActive && !followedByAssistantText) {
+      while (pending.length > 0 && pending.at(-1)!.type === "text") {
+        trailingUpdates.unshift(pending.pop() as Extract<ChatEntry, { type: "text" }>);
+      }
+    }
+
+    if (pending.length > 0) {
+      blocks.push({
+        kind: "work",
+        key: `work-${pending[0]!.id}`,
+        entries: pending,
+        active: false,
+      });
+    }
+    for (const item of trailingUpdates) {
+      blocks.push({ kind: "entry", key: item.id, entry: item });
+    }
     pending = [];
   };
 
@@ -92,12 +152,14 @@ export function groupTimelineEntries(
       pending.push(entry);
     } else if (entry.type === "files" && pending.length > 0) {
       pending.push(entry);
+    } else if (isGroupableUpdateEntry(entry)) {
+      pending.push(entry);
     } else {
-      flushPending();
+      flushPending(entry);
       blocks.push({ kind: "entry", key: entry.id, entry });
     }
   }
-  flushPending();
+  flushPending(null);
 
   const last = blocks.at(-1);
   if (last && last.kind === "work") {
@@ -137,8 +199,11 @@ export function summarizeWorkGroup(
 ): WorkGroupSummary {
   const tools = entries.filter((e): e is Extract<WorkItemEntry, { type: "tool" }> => e.type === "tool");
   const thoughts = entries.filter((e): e is Extract<WorkItemEntry, { type: "thinking" }> => e.type === "thinking");
+  const updates = entries.filter((e): e is Extract<WorkItemEntry, { type: "text" }> => e.type === "text");
+  const filesEntries = entries.filter((e): e is Extract<WorkItemEntry, { type: "files" }> => e.type === "files");
   const hasError = tools.some((t) => t.ok === false);
   const isSingleThought = entries.length === 1 && thoughts.length === 1;
+  const updatePreview = extractThoughtPreview(updates.at(-1)?.text ?? "");
 
   // Duration calculation from entry timestamps
   let firstAt: number | null = null;
@@ -179,6 +244,7 @@ export function summarizeWorkGroup(
     return {
       isSingleThought: false,
       label,
+      ...(updatePreview ? { preview: updatePreview } : {}),
       durationSec,
       hasError,
       toolCount: tools.length,
@@ -200,10 +266,18 @@ export function summarizeWorkGroup(
   }
 
   if (tools.length === 0) {
-    const preview = extractThoughtPreview(thoughts[0]?.text ?? "");
+    const preview = extractThoughtPreview(thoughts[0]?.text ?? "") || updatePreview;
+    const label =
+      thoughts.length > 1
+        ? `Thought (${thoughts.length} steps)`
+        : thoughts.length === 1
+          ? "Thought"
+          : filesEntries.length > 0
+            ? "Edited files"
+            : "Worked";
     return {
       isSingleThought: false,
-      label: thoughts.length > 1 ? `Thought (${thoughts.length} steps)` : "Thought",
+      label,
       ...(preview ? { preview } : {}),
       durationSec,
       hasError: false,
@@ -245,6 +319,7 @@ export function summarizeWorkGroup(
   return {
     isSingleThought: false,
     label,
+    ...(updatePreview ? { preview: updatePreview } : {}),
     durationSec,
     hasError,
     toolCount: tools.length,

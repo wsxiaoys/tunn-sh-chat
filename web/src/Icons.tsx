@@ -420,6 +420,14 @@ export function SlashCircleIcon(props: IconProps) {
   );
 }
 
+export function MessageIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.75 4.25A1.75 1.75 0 0 1 4.5 2.5h7a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7l-3 2.25V11.5h-.25a1 1 0 0 1-1-1v-6.25Z" />
+    </Svg>
+  );
+}
+
 export function ToolCategoryIcon({ name, size = 14, className }: { name: string; size?: number; className?: string }) {
   const n = name.toLowerCase();
   if (/^(?:read|read_file|view|view_file|cat|open)$/.test(n)) {

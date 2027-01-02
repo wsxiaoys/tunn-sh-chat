@@ -210,6 +210,7 @@ export interface ChatResponse {
   goal?: ChatGoal;
   worked?: number;
   worked_whole?: boolean;
+  worked_bytes?: number;
   pages?: ChatPage[];
   queue?: string[];
   queued_count?: number;

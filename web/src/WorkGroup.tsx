@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { ChevronIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
+import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
+import { ChevronIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { ToolRow } from "./ToolRow.tsx";
 import {
-  formatDisplayPath,
   formatDuration,
   shouldClampThinkingText,
   summarizeWorkGroup,
@@ -63,9 +63,10 @@ function areWorkEntriesEqual(
         return false;
       }
     } else if (x.type === "files" && y.type === "files") {
-      if (x.changed.length !== y.changed.length) return false;
-      for (let j = 0; j < x.changed.length; j++) {
-        if (x.changed[j] !== y.changed[j]) return false;
+      if (!areFilesEntriesEqual(x, y)) return false;
+    } else if (x.type === "text" && y.type === "text") {
+      if (x.text !== y.text || x.update !== y.update || x.ends !== y.ends) {
+        return false;
       }
     }
   }
@@ -144,18 +145,15 @@ export const WorkGroup = React.memo(
                   />
                 );
               }
-              if (entry.type === "files" && entry.changed.length > 0) {
+              if (entry.type === "text") {
                 return (
-                  <div key={entry.id} className="files-row compact">
-                    <FileIcon size={13} className="files-row-icon" />
-                    <span className="files-row-label">Edited</span>
-                    {entry.changed.map((file, idx) => (
-                      <span key={idx} className="file-tag" title={file}>
-                        {formatDisplayPath(file, cwd)}
-                      </span>
-                    ))}
+                  <div key={entry.id} className="work-update">
+                    <Markdown text={entry.text} embed={embed} />
                   </div>
                 );
+              }
+              if (entry.type === "files") {
+                return <FilesRow key={entry.id} entry={entry} cwd={cwd} compact />;
               }
               return null;
             })}

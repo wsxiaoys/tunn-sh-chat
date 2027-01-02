@@ -320,6 +320,7 @@ export function Composer({
   pages = [],
   worked,
   workedWhole,
+  workedBytes,
   suggestion = null,
   queue = [],
   queuedCount = 0,
@@ -373,6 +374,7 @@ export function Composer({
   pages?: readonly ChatPage[];
   worked?: number;
   workedWhole?: boolean;
+  workedBytes?: number;
   suggestion?: string | null;
   queue?: readonly string[];
   queuedCount?: number;
@@ -1213,6 +1215,7 @@ export function Composer({
             tasks={tasks}
             worked={worked}
             workedWhole={workedWhole}
+            workedBytes={workedBytes}
             embed={embed}
             onClose={() => setGoingOpen(false)}
             onInspectHelper={(task) => {
