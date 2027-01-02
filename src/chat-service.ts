@@ -5,7 +5,7 @@ import { basename, extname, join, resolve, sep } from "node:path";
 import { behindAt, type Agent, type Asked, type Choice, type Claim, type Records, type Running } from "../vendor/ovis/packages/agents/agent.ts";
 import type { Work } from "../vendor/ovis/packages/agents/work.ts";
 import { agentOf, asWords, mayRun, whoIsIn } from "../vendor/ovis/packages/agents/index.ts";
-import { answersOf, UNREADABLE } from "../vendor/ovis/packages/agents/screen.ts";
+import { answersOf, cells, colorsUnder, joined, linesOf, UNREADABLE } from "../vendor/ovis/packages/agents/screen.ts";
 import { asksIn } from "../vendor/ovis/packages/wire/asks.ts";
 import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
 import { KEYS, type Detail, type Entry, type ModelChange, type Runs, type Task } from "../vendor/ovis/packages/wire/v1.ts";
@@ -454,9 +454,215 @@ export function normalizeAgyDialogHints(screen: string): string {
   return changed ? lines.join("\n") : screen;
 }
 
+const AGY_RULE_RE = /^─{8,}$/;
+const AGY_PROMPT_SIGN_RE = /^[>!](?: |$)/;
+const AGY_COMMAND_TAKES_RE = /^ *↑\/↓ Navigate · enter Select · tab C/;
+const AGY_DIALOG_KEYS_HINTS: readonly string[] = [
+  "← Back",
+  "→ Next",
+  "space Toggle",
+  "enter Select",
+  "enter Submit",
+  "enter Submit All",
+  "enter Write-in",
+  "enter Confirm",
+  "esc Skip",
+  "esc Back",
+  "tab Amend",
+  "ctrl+g edit/expand",
+  "ctrl+g edit/expand command",
+  "f full diff",
+  "ctrl+r Review",
+];
+const AGY_MODE_PREFIX_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode: /;
+const AGY_MODE_FULL_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode: .+ \(shift\+tab to cycle\)$/;
+const AGY_MODE_PLACEHOLDERS: readonly string[] = [
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "Plan mode: research & plan only (shift+tab to cycle)",
+  "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+];
+
+function isAgyDialogKeysLine(line: string, paneWidth: number): boolean {
+  const cut = Bun.stringWidth(line) >= paneWidth - 2;
+  const [first, ...hints] = line.trim().replace(/ ·$/, "").split(" · ");
+  return (
+    (first === "↑/↓ Navigate" || /^enter Submit(?: All)?$/.test(first ?? "")) &&
+    hints.length > 0 &&
+    hints.every((hint, at) =>
+      AGY_DIALOG_KEYS_HINTS.some(
+        (known) => known === hint || (cut && at === hints.length - 1 && known.startsWith(hint)),
+      ),
+    )
+  );
+}
+
+function findAgyPromptBox(lines: readonly string[]): {
+  from: number;
+  end: number;
+  ruleWidth: number;
+  away: boolean;
+  lists: boolean;
+} | null {
+  const last = lines.findLastIndex((line) => AGY_RULE_RE.test(line));
+  if (last < 0) return null;
+  const below = lines.slice(last + 1).filter(Boolean);
+  const takes = below.findIndex((line) => AGY_COMMAND_TAKES_RE.test(line));
+  const lists = takes >= 0;
+  const under = below.slice(takes + 1);
+  const ruleWidth = Bun.stringWidth(lines[last]!);
+  if (under.length === 0 || under.length > 3 || isAgyDialogKeysLine(under[0]!, ruleWidth)) {
+    return null;
+  }
+  const rules = lines.flatMap((line, at) => (line === lines[last] ? [at] : []));
+  const parts = rules.slice(1).map((end, at) => lines.slice(rules[at]! + 1, end));
+  const isMore = (rows: readonly string[]): boolean =>
+    rows.every((line) => /^(?: +|> )\S/.test(line));
+  let away = false;
+  for (let at = parts.length - 1; at >= 0; at--) {
+    const rows = parts[at]!;
+    const over = parts
+      .slice(0, at)
+      .findLast((r) => !isMore(r) || AGY_PROMPT_SIGN_RE.test(r[0] ?? ""));
+    if (
+      AGY_PROMPT_SIGN_RE.test(rows[0] ?? "") &&
+      (rows[0]!.length === 1 || lists || !AGY_PROMPT_SIGN_RE.test(over?.[0] ?? ""))
+    ) {
+      return { from: rules[at]! + 1, end: rules[at + 1]!, ruleWidth, away, lists };
+    }
+    if (!isMore(rows)) return null;
+    away ||= rows.some((line) => line.startsWith(">"));
+  }
+  return null;
+}
+
+const AGY_MODE_TRUNCATED_PREFIX_RE = /^(?:Auto|Accept-edits|Plan|Best-of-N) mode:(?: |$)/;
+
+function isAgyModePlaceholderText(
+  text: string,
+  opts: { lastLineWidth: number; ruleWidth: number },
+): boolean {
+  const trimmed = text.trim();
+  if (AGY_MODE_PLACEHOLDERS.includes(trimmed)) return true;
+  if (AGY_MODE_FULL_RE.test(trimmed)) return true;
+
+  const ellipsisMatch = /^(.*?)(?:…|\.{3})$/.exec(trimmed);
+  const candidate = ellipsisMatch ? ellipsisMatch[1]!.trimEnd() : trimmed;
+  const prefixRe = ellipsisMatch ? AGY_MODE_TRUNCATED_PREFIX_RE : AGY_MODE_PREFIX_RE;
+  if (!prefixRe.test(candidate)) return false;
+  const matched = AGY_MODE_PLACEHOLDERS.find((placeholder) =>
+    placeholder.startsWith(candidate),
+  );
+  if (!matched) return false;
+  if (ellipsisMatch) {
+    // Only treat ellipsis truncation as a mode placeholder when the pane is actually
+    // too narrow to display the full placeholder (plus the leading `> `).
+    return opts.ruleWidth < matched.length + 2;
+  }
+  return opts.lastLineWidth >= opts.ruleWidth - 2;
+}
+
+function joinAgyPromptLines(
+  trimmedParts: readonly string[],
+  rawPromptLines: readonly string[],
+  ruleWidth: number,
+): string[] {
+  const spaceJoined = trimmedParts.join(" ");
+  let hyphenJoined = trimmedParts[0] ?? "";
+  let hardWrapJoined = trimmedParts[0] ?? "";
+  for (let i = 1; i < trimmedParts.length; i++) {
+    const next = trimmedParts[i]!;
+    if (/\w-$/.test(hyphenJoined) && /^\w/.test(next)) {
+      hyphenJoined += next;
+    } else {
+      hyphenJoined += ` ${next}`;
+    }
+    const prevRawWidth = Bun.stringWidth(rawPromptLines[i - 1] ?? "");
+    if (prevRawWidth >= ruleWidth - 1 && /[^\s]$/.test(hardWrapJoined) && /^[^\s]/.test(next)) {
+      hardWrapJoined += next;
+    } else {
+      hardWrapJoined += ` ${next}`;
+    }
+  }
+  const wrappedJoined = joined(trimmedParts, Math.max(1, ruleWidth - 2));
+  return Array.from(new Set([spaceJoined, hyphenJoined, hardWrapJoined, wrappedJoined]));
+}
+
+/**
+ * Normalize empty `agy` prompts showing a built-in mode placeholder (e.g.
+ * `> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`)
+ * into a bare `>` line when the muxer screen has no ANSI colors under the
+ * status rule (such as `hc` / `herdr` / `tuios` / `zellij` or `plainScreen`)
+ * or when the placeholder is styled (`dim` / foreground color) differently
+ * from `colorsUnder(screen)`.
+ *
+ * Without ANSI colors, `vendor/ovis/packages/agents/agy/screen.ts`'s
+ * `colorsUnder(screen)` returns an empty set, causing `agy.typed()` /
+ * `agy.input()` to misclassify the empty-prompt mode placeholder as unsent
+ * user draft text and fail `Replace & send` because `Ctrl-U`/`Ctrl-K` cannot
+ * clear a placeholder.
+ */
+export function normalizeAgyEmptyModePrompt(screen: string): string {
+  if (!screen || !screen.includes("─")) return screen;
+  const plainLines = linesOf(screen);
+  const prompt = findAgyPromptBox(plainLines);
+  if (!prompt || prompt.away || prompt.lists || prompt.end <= prompt.from) {
+    return screen;
+  }
+
+  const promptPlainLines = plainLines.slice(prompt.from, prompt.end);
+  const firstLine = promptPlainLines[0];
+  if (!firstLine || !firstLine.startsWith("> ")) {
+    return screen;
+  }
+
+  let nonEmptyEnd = promptPlainLines.length;
+  while (nonEmptyEnd > 0 && !promptPlainLines[nonEmptyEnd - 1]!.trim()) {
+    nonEmptyEnd -= 1;
+  }
+  if (nonEmptyEnd === 0) return screen;
+
+  const trimmedParts: string[] = [];
+  for (let i = 0; i < nonEmptyEnd; i++) {
+    const part = i === 0 ? promptPlainLines[i]!.slice(1).trim() : promptPlainLines[i]!.trim();
+    if (!part) return screen;
+    trimmedParts.push(part);
+  }
+
+  const lastLineWidth = Bun.stringWidth(promptPlainLines[nonEmptyEnd - 1]!);
+  const candidates = joinAgyPromptLines(trimmedParts, promptPlainLines.slice(0, nonEmptyEnd), prompt.ruleWidth);
+  if (
+    !candidates.some((candidate) =>
+      isAgyModePlaceholderText(candidate, { lastLineWidth, ruleWidth: prompt.ruleWidth }),
+    )
+  ) {
+    return screen;
+  }
+
+  const eol = screen.includes("\r\n") ? "\r\n" : "\n";
+  const rawLines = screen.split(/\r?\n/);
+  const under = colorsUnder(screen);
+  if (under.size > 0) {
+    const promptCells = rawLines
+      .slice(prompt.from, prompt.end)
+      .flatMap(cells)
+      .filter(({ char }) => char.trim())
+      .slice(1);
+    if (promptCells.length === 0) return screen;
+    const allStyledAsPlaceholder = promptCells.every(
+      ({ dim, color, inverse, back }, index) =>
+        dim || color !== "" || (index === 0 && (inverse || back !== "")),
+    );
+    if (!allStyledAsPlaceholder) return screen;
+  }
+
+  rawLines.splice(prompt.from, prompt.end - prompt.from, ">");
+  return rawLines.join(eol);
+}
+
 function normalizeScreenForAgent(agent: Agent | undefined, screen: string): string {
   if (!screen || agent?.id !== "agy") return screen;
-  return normalizeAgyDialogHints(screen);
+  return normalizeAgyEmptyModePrompt(normalizeAgyDialogHints(screen));
 }
 
 function readScreenActivity(
