@@ -70,6 +70,8 @@ const MAX_TASKS = 20;
 const MAX_HELPER_META_CACHE = 100;
 const COMMANDS_CACHE_TTL_MS = 30_000;
 const MAX_COMMANDS_CACHE = 64;
+const NODE_STATUS_CACHE_TTL_MS = 30_000;
+const NODE_STATUS_MISS_TTL_MS = 5_000;
 const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
 const DEFAULT_POST_SUBMIT_SETTLE_STEP_MS = 40;
@@ -1979,6 +1981,7 @@ export class ChatService {
   readonly #modelsCache = new Map<string, ModelChoiceItem[]>();
   readonly #modelsWarmInFlight = new Map<string, Promise<ModelChoiceItem[] | null>>();
   readonly #modelsWarmFailedAt = new Map<string, number>();
+  #nodeStatusCache: { at: number; node: string | undefined } | null = null;
   readonly #confirmedModelByTab = new Map<
     string,
     {
@@ -2010,18 +2013,46 @@ export class ChatService {
     return this.#muxer.sockPath;
   }
 
-  async health(): Promise<HealthResponse> {
+  async #resolveNodeName(): Promise<string | undefined> {
+    if (typeof this.#muxer.getNodeStatus !== "function") {
+      return undefined;
+    }
+    const nowMs = this.#now().getTime();
+    if (this.#nodeStatusCache !== null) {
+      const ttl =
+        this.#nodeStatusCache.node !== undefined
+          ? NODE_STATUS_CACHE_TTL_MS
+          : NODE_STATUS_MISS_TTL_MS;
+      if (nowMs - this.#nodeStatusCache.at < ttl) {
+        return this.#nodeStatusCache.node;
+      }
+    }
     try {
-      const res = await this.#muxer.listTabs();
+      const status = await this.#muxer.getNodeStatus();
+      const node = status?.node?.trim() || undefined;
+      this.#nodeStatusCache = { at: nowMs, node };
+      return node;
+    } catch {
+      this.#nodeStatusCache = { at: nowMs, node: undefined };
+      return undefined;
+    }
+  }
+
+  async health(): Promise<HealthResponse> {
+    const nodePromise = this.#resolveNodeName();
+    try {
+      const [res, node] = await Promise.all([this.#muxer.listTabs(), nodePromise]);
       return {
         ok: true,
         service: CHAT_SERVICE_NAME,
         pid: process.pid,
         sock_connected: true,
         muxer: res.muxer,
+        ...(node ? { node } : {}),
         sock_path: this.#muxer.sockPath,
       };
     } catch (error) {
+      await nodePromise.catch(() => undefined);
       return {
         ok: true,
         service: CHAT_SERVICE_NAME,
@@ -2035,10 +2066,12 @@ export class ChatService {
   }
 
   async listPanes(): Promise<PanesResponse> {
+    const nodePromise = this.#resolveNodeName();
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
     } catch (error) {
+      await nodePromise.catch(() => undefined);
       return {
         sock_connected: false,
         muxer: "",
@@ -2049,23 +2082,27 @@ export class ChatService {
 
     this.#pruneCache(tabsRes.tabs);
     const nowMs = this.#now().getTime();
-    const panes = await Promise.all(
-      tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
-        const { info, agent } = this.#resolveAgent(tab);
-        const hasTranscript = await this.#hasAnyTranscript(tab, agent);
-        const workActivity = await this.#cachedWorkActivity(tab, agent);
-        const status = deriveStatus(tab, agent, {
-          workActivity,
-          sentAt: this.#sentAtByTab.get(tab.id),
-          nowMs,
-        });
-        return this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
-      }),
-    );
+    const [panes, node] = await Promise.all([
+      Promise.all(
+        tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
+          const { info, agent } = this.#resolveAgent(tab);
+          const hasTranscript = await this.#hasAnyTranscript(tab, agent);
+          const workActivity = await this.#cachedWorkActivity(tab, agent);
+          const status = deriveStatus(tab, agent, {
+            workActivity,
+            sentAt: this.#sentAtByTab.get(tab.id),
+            nowMs,
+          });
+          return this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
+        }),
+      ),
+      nodePromise,
+    ]);
 
     return {
       sock_connected: true,
       muxer: tabsRes.muxer,
+      ...(node ? { node } : {}),
       panes,
     };
   }

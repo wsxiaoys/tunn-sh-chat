@@ -81,9 +81,69 @@ export function buildOfflinePanesState(
   return {
     sock_connected: false,
     muxer: prev?.muxer ?? "",
+    ...(prev?.node ? { node: prev.node } : {}),
     panes: prev?.panes ?? [],
     error: errorMessage,
   };
+}
+
+export function formatDocumentTitle(params: {
+  activeTitle?: string | null;
+  node?: string | null;
+  hasBlockedPane?: boolean;
+}): string {
+  const title = params.activeTitle?.trim() || "";
+  const node = params.node?.trim() || "";
+  const base = title ? `${title} · ${node || "tunn-chat"}` : node || "tunn-chat";
+  return params.hasBlockedPane ? `● ${base}` : base;
+}
+
+export function formatPaneTooltip(
+  pane: Pick<PaneSummary, "cwd">,
+  display: { title: string; sidebarSubtitle: string | null },
+): string {
+  const lines: string[] = [];
+  const title = display.title.trim();
+  if (title) lines.push(title);
+  const subtitle = display.sidebarSubtitle?.trim() || "";
+  if (subtitle && subtitle.toLowerCase() !== title.toLowerCase()) {
+    lines.push(subtitle);
+  }
+  const cwd = pane.cwd?.trim() || "";
+  if (
+    cwd &&
+    cwd.toLowerCase() !== title.toLowerCase() &&
+    cwd.toLowerCase() !== subtitle.toLowerCase()
+  ) {
+    lines.push(cwd);
+  }
+  return lines.join("\n");
+}
+
+export function flattenGroupedPaneIds(
+  groupedPanes: ReadonlyArray<readonly [string, ReadonlyArray<{ pane: { id: string } }>]>,
+): string[] {
+  const ids: string[] = [];
+  for (const [, items] of groupedPanes) {
+    for (const item of items) {
+      ids.push(item.pane.id);
+    }
+  }
+  return ids;
+}
+
+export function cycleAdjacentPaneId(
+  orderedPaneIds: readonly string[],
+  currentPaneId: string | null,
+  direction: -1 | 1,
+): string | null {
+  if (orderedPaneIds.length <= 1) return null;
+  const idx = currentPaneId ? orderedPaneIds.indexOf(currentPaneId) : -1;
+  if (idx < 0) {
+    return direction > 0 ? orderedPaneIds[0]! : orderedPaneIds[orderedPaneIds.length - 1]!;
+  }
+  const nextIdx = (idx + direction + orderedPaneIds.length) % orderedPaneIds.length;
+  return orderedPaneIds[nextIdx] ?? null;
 }
 
 /**

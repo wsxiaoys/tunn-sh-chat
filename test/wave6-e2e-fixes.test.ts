@@ -593,12 +593,12 @@ describe("Defect 4: per-pane attachments persistence and pane-scoped UI keys", (
     const appSrc = readFileSync(join(import.meta.dir, "../web/src/App.tsx"), "utf8");
     const timelineSrc = readFileSync(join(import.meta.dir, "../web/src/Timeline.tsx"), "utf8");
 
-    expect(appSrc).toContain('<TimelineList\n                    key={route.paneId ?? "none"}');
-    expect(appSrc).toContain('<GoalStrip key={route.paneId ?? "none"}');
-    expect(appSrc).toContain('<PagesStrip key={route.paneId ?? "none"}');
-    expect(appSrc).toContain('<PlanStrip key={route.paneId ?? "none"}');
-    expect(appSrc).toContain('<TasksStrip\n                key={route.paneId ?? "none"}');
-    expect(appSrc).toContain('<QuestionBar\n                key={route.paneId ?? "none"}');
+    expect(appSrc).toMatch(/<TimelineList\s+key=\{route\.paneId \?\? "none"\}/);
+    expect(appSrc).toMatch(/<GoalStrip\s+key=\{`goal:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toMatch(/<PagesStrip\s+key=\{`pages:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toMatch(/<PlanStrip\s+key=\{`plan:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toMatch(/<TasksStrip\s+key=\{`tasks:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toMatch(/<QuestionBar\s+key=\{`question:\$\{route\.paneId \?\? "none"\}`\}/);
     expect(timelineSrc).toContain('const scopedKey = `${paneId ?? ""}:${conversation ?? ""}:${block.key}`;');
   });
 });

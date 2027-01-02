@@ -282,7 +282,7 @@ describe("SubagentView SSR rendering", () => {
     expect(failedHtml).not.toContain("subagent-back-btn");
   });
 
-  it("keeps full-pane layout with Back button in non-embed desktop mode", () => {
+  it("renders unified centered modal dialog in non-embed desktop mode too", () => {
     const html = renderToStaticMarkup(
       React.createElement(SubagentView, {
         paneId: "%1",
@@ -300,21 +300,23 @@ describe("SubagentView SSR rendering", () => {
       }),
     );
 
-    expect(html).toContain('class="subagent-view"');
-    expect(html).toContain('class="subagent-back-btn"');
-    expect(html).toContain("<span>Back</span>");
-    expect(html).toContain("Read-only");
-    expect(html).not.toContain("subagent-modal-backdrop");
-    expect(html).not.toContain('role="dialog"');
-    expect(html).not.toContain("subagent-close-btn");
+    expect(html).toContain('class="subagent-modal-backdrop"');
+    expect(html).toContain('class="subagent-modal"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain('class="subagent-close-btn"');
+    expect(html).toContain("Audit auth flow");
+    expect(html).toContain("claude-sonnet-4-6 · 14k tok");
+    expect(html).not.toContain("subagent-back-btn");
+    expect(html).not.toContain("subagent-readonly");
   });
 });
 
-describe("styles.css and App.tsx tasks strip & embed modal contract", () => {
+describe("styles.css and App.tsx tasks strip & modal contract", () => {
   const css = readFileSync(join(import.meta.dir, "..", "web", "src", "styles.css"), "utf8");
   const appSource = readFileSync(join(import.meta.dir, "..", "web", "src", "App.tsx"), "utf8");
 
-  it("removes obsolete non-running tasks strip styles and defines embed modal overlay styles", () => {
+  it("removes obsolete non-running tasks strip styles and defines unified modal overlay styles", () => {
     expect(css).not.toContain(".tasks-done-dot");
     expect(css).not.toContain(".tasks-strip-icon");
     expect(css).not.toContain(".tasks-strip-err");
@@ -325,10 +327,10 @@ describe("styles.css and App.tsx tasks strip & embed modal contract", () => {
     expect(css).toContain("env(safe-area-inset-bottom)");
   });
 
-  it("gates TasksStrip on filterVisibleStripTasks and mounts embed SubagentView as overlay", () => {
+  it("gates TasksStrip on filterVisibleStripTasks and mounts SubagentView as overlay in both modes", () => {
     expect(appSource).toContain("filterVisibleStripTasks");
     expect(appSource).toContain("visibleStripTasks.length > 0");
-    expect(appSource).toContain("currentHelperTask && route.paneId && !route.embed");
-    expect(appSource).toContain("currentHelperTask && route.paneId && route.embed");
+    expect(appSource).toContain("currentHelperTask && route.paneId && (");
+    expect(appSource).toContain("embed={route.embed}");
   });
 });

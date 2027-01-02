@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { prependOlderPage } from "../../src/chat-merge.ts";
 import type { ChatResponse, ChatTask, PaneStatus } from "../../src/types.ts";
-import { BackIcon, XIcon } from "./Icons.tsx";
+import { XIcon } from "./Icons.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatTokens } from "./work-groups.ts";
 
@@ -48,12 +48,10 @@ export function SubagentView({
   const isRunning = liveTask.state === "runs";
 
   useEffect(() => {
-    if (!embed) return;
     modalRef.current?.focus({ preventScroll: true });
-  }, [embed]);
+  }, []);
 
   useEffect(() => {
-    if (!embed) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       e.preventDefault();
@@ -61,7 +59,7 @@ export function SubagentView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [embed, onBack]);
+  }, [onBack]);
 
   useEffect(() => {
     let cancelled = false;
@@ -163,122 +161,89 @@ export function SubagentView({
   if (modelName) metaParts.push(modelName);
   if (tokensUsed !== undefined && tokensUsed > 0) metaParts.push(`${formatTokens(tokensUsed)} tok`);
 
-  const body = (
-    <div className={embed ? "timeline subagent-modal-body" : "timeline"} ref={scrollRef}>
-      {loading ? (
-        <div className="empty-state">
-          <p>Loading subagent conversation…</p>
-        </div>
-      ) : error ? (
-        <div className="empty-state">
-          <h2>Subagent transcript unavailable</h2>
-          <p>{error}</p>
-        </div>
-      ) : data && data.entries.length > 0 ? (
-        <TimelineList
-          entries={data.entries}
-          status={effectiveStatus}
-          paneId={paneId}
-          conversation={data.conversation}
-          helperId={task.id}
-          cwd={data.pane.cwd}
-          embed={embed}
-          scrollContainerRef={scrollRef}
-          hasMoreBefore={Boolean(data.before)}
-          loadingEarlier={loadingEarlier}
-          loadEarlierError={loadEarlierError}
-          onLoadEarlier={handleLoadEarlier}
-        />
-      ) : (
-        <div className="empty-state">
-          <h2>No messages yet</h2>
-          <p>This subagent has not recorded any entries yet.</p>
-        </div>
-      )}
-    </div>
-  );
-
-  if (embed) {
-    return (
-      <div
-        className="subagent-modal-backdrop"
-        onPointerDown={(e) => {
-          backdropBlockedRef.current = e.target !== e.currentTarget;
-        }}
-        onClick={(e) => {
-          const blocked = backdropBlockedRef.current;
-          backdropBlockedRef.current = false;
-          if (!blocked && e.target === e.currentTarget) {
-            onBack();
-          }
-        }}
-      >
-        <div
-          ref={modalRef}
-          className="subagent-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={titleId}
-          data-task-state={liveTask.state}
-          tabIndex={-1}
-        >
-          <div className="subagent-header subagent-modal-header">
-            <div className="subagent-modal-title-wrap">
-              <span
-                className={`dot dot-${effectiveStatus}`}
-                title={statusLabel}
-                aria-label={statusLabel}
-              />
-              <div className="subagent-modal-heading">
-                <span id={titleId} className="subagent-title" title={liveTask.title}>
-                  {liveTask.title}
-                </span>
-                {metaParts.length > 0 && (
-                  <span className="subagent-meta">{metaParts.join(" · ")}</span>
-                )}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="subagent-close-btn"
-              aria-label="Close subagent"
-              title="Close"
-              onClick={onBack}
-            >
-              <XIcon size={16} />
-            </button>
-          </div>
-
-          {body}
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="subagent-view" data-task-state={liveTask.state}>
-      <div className="subagent-header">
-        <button type="button" className="subagent-back-btn" onClick={onBack}>
-          <BackIcon size={14} />
-          <span>Back</span>
-        </button>
-        <div className="subagent-title-wrap">
-          <span
-            className={`dot dot-${effectiveStatus}`}
-            title={statusLabel}
-            aria-label={statusLabel}
-          />
-          <span className="subagent-title" title={liveTask.title}>
-            {liveTask.title}
-          </span>
-          {metaParts.length > 0 && (
-            <span className="subagent-meta">· {metaParts.join(" · ")}</span>
+    <div
+      className="subagent-modal-backdrop"
+      onPointerDown={(e) => {
+        backdropBlockedRef.current = e.target !== e.currentTarget;
+      }}
+      onClick={(e) => {
+        const blocked = backdropBlockedRef.current;
+        backdropBlockedRef.current = false;
+        if (!blocked && e.target === e.currentTarget) {
+          onBack();
+        }
+      }}
+    >
+      <div
+        ref={modalRef}
+        className="subagent-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        data-task-state={liveTask.state}
+        tabIndex={-1}
+      >
+        <div className="subagent-header subagent-modal-header">
+          <div className="subagent-modal-title-wrap">
+            <span
+              className={`dot dot-${effectiveStatus}`}
+              title={statusLabel}
+              aria-label={statusLabel}
+            />
+            <div className="subagent-modal-heading">
+              <span id={titleId} className="subagent-title" title={liveTask.title}>
+                {liveTask.title}
+              </span>
+              {metaParts.length > 0 && (
+                <span className="subagent-meta">{metaParts.join(" · ")}</span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="subagent-close-btn"
+            aria-label="Close subagent"
+            title="Close (Esc)"
+            onClick={onBack}
+          >
+            <XIcon size={16} />
+          </button>
+        </div>
+
+        <div className="timeline subagent-modal-body" ref={scrollRef}>
+          {loading ? (
+            <div className="empty-state">
+              <p>Loading subagent conversation…</p>
+            </div>
+          ) : error ? (
+            <div className="empty-state">
+              <h2>Subagent transcript unavailable</h2>
+              <p>{error}</p>
+            </div>
+          ) : data && data.entries.length > 0 ? (
+            <TimelineList
+              entries={data.entries}
+              status={effectiveStatus}
+              paneId={paneId}
+              conversation={data.conversation}
+              helperId={task.id}
+              cwd={data.pane.cwd}
+              embed={embed}
+              scrollContainerRef={scrollRef}
+              hasMoreBefore={Boolean(data.before)}
+              loadingEarlier={loadingEarlier}
+              loadEarlierError={loadEarlierError}
+              onLoadEarlier={handleLoadEarlier}
+            />
+          ) : (
+            <div className="empty-state">
+              <h2>No messages yet</h2>
+              <p>This subagent has not recorded any entries yet.</p>
+            </div>
           )}
         </div>
-        <span className="subagent-readonly">Read-only</span>
       </div>
-
-      {body}
     </div>
   );
 }

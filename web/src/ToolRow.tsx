@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatEntry, ToolDetail } from "../../src/types.ts";
+import { copyText } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
-import { CheckIcon, ChevronIcon, SpinnerIcon, ToolCategoryIcon, XIcon } from "./Icons.tsx";
+import {
+  CheckIcon,
+  ChevronIcon,
+  CopyIcon,
+  SpinnerIcon,
+  ToolCategoryIcon,
+  XIcon,
+} from "./Icons.tsx";
 import { formatToolSummary } from "./work-groups.ts";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
@@ -24,6 +32,20 @@ export function buildToolDetailUrl(
 function hasDisplayableDetail(detail: ToolDetail | undefined): boolean {
   if (!detail) return false;
   return Boolean(detail.diff || detail.output || detail.command || detail.args_preview);
+}
+
+export function getCopyableToolDetailText(detail: ToolDetail | undefined): string | null {
+  if (!detail) return null;
+  const parts: string[] = [];
+  if (detail.command) parts.push(detail.command);
+  if (detail.diff) {
+    parts.push(detail.diff);
+  } else if (detail.args_preview) {
+    parts.push(detail.args_preview);
+  }
+  if (detail.output) parts.push(detail.output);
+  if (parts.length === 0) return null;
+  return parts.join("\n\n");
 }
 
 function DiffBlock({ diff }: { diff: string }) {
@@ -102,7 +124,9 @@ export const ToolRow = React.memo(function ToolRow({
   const [fetchedDetail, setFetchedDetail] = useState<ToolDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const fetchedRef = useRef(false);
   const prevOkRef = useRef<boolean | null>(entry.ok);
 
@@ -110,10 +134,15 @@ export const ToolRow = React.memo(function ToolRow({
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     fetchedRef.current = false;
     setFetchedDetail(null);
     setLoading(false);
     setLoadError(null);
+    setCopied(false);
   }, [paneId, conversation, helperId, entry.id]);
 
   const detail = entry.tool_detail ?? fetchedDetail ?? undefined;
@@ -198,6 +227,10 @@ export const ToolRow = React.memo(function ToolRow({
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -207,6 +240,21 @@ export const ToolRow = React.memo(function ToolRow({
     : formatToolSummary(entry.summary, detail?.path, cwd) || detail?.command || "";
 
   const showDetailContent = hasDisplayableDetail(detail);
+  const copyableText = getCopyableToolDetailText(detail);
+
+  const handleCopyDetail = async () => {
+    if (!copyableText) return;
+    const ok = await copyText(copyableText);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1600);
+  };
 
   return (
     <div className="tool-row">
@@ -258,7 +306,39 @@ export const ToolRow = React.memo(function ToolRow({
               </button>
             </div>
           )}
-          {detail?.command && <div className="tool-cmd">$ {detail.command}</div>}
+          {detail?.command ? (
+            <div className="tool-body-top">
+              <div className="tool-cmd">$ {detail.command}</div>
+              {copyableText && (
+                <button
+                  type="button"
+                  className={`copy-btn tool-copy-btn${copied ? " copied" : ""}`}
+                  aria-label={copied ? "Copied tool details" : "Copy tool details"}
+                  onClick={() => void handleCopyDetail()}
+                >
+                  {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                  <span>{copied ? "Copied" : "Copy"}</span>
+                </button>
+              )}
+            </div>
+          ) : copyableText ? (
+            <div className="tool-body-top tool-body-top-end">
+              {detail?.path && (
+                <span className="tool-body-path" title={detail.path}>
+                  {formatToolSummary("", detail.path, cwd) || detail.path}
+                </span>
+              )}
+              <button
+                type="button"
+                className={`copy-btn tool-copy-btn${copied ? " copied" : ""}`}
+                aria-label={copied ? "Copied tool details" : "Copy tool details"}
+                onClick={() => void handleCopyDetail()}
+              >
+                {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+          ) : null}
           {detail?.diff && <DiffBlock diff={detail.diff} />}
           {!detail?.diff && detail?.args_preview && (
             <pre className="tool-output">{detail.args_preview}</pre>

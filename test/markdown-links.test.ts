@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatEntry } from "../src/types.ts";
-import { Markdown, resolveMarkdownHref } from "../web/src/Markdown.tsx";
+import { Markdown, parseFileUriForCopy, resolveMarkdownHref } from "../web/src/Markdown.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
 import { TimelineList } from "../web/src/Timeline.tsx";
 
@@ -125,15 +125,31 @@ describe("Markdown embed file:// rendering", () => {
     expect(html).not.toContain("data:text/html");
   });
 
-  it("renders file:// links as non-clickable spans when embed=false or omitted", () => {
+  it("decodes file:// URIs via parseFileUriForCopy for desktop copy chips", () => {
+    expect(parseFileUriForCopy("file:///home/dev/foo.ts#L10-L20")).toBe("/home/dev/foo.ts:10-20");
+    expect(parseFileUriForCopy("file:///home/dev/foo.ts#L12")).toBe("/home/dev/foo.ts:12");
+    expect(parseFileUriForCopy("file:///path/with%20spaces/file.ts#L5")).toBe(
+      "/path/with spaces/file.ts:5",
+    );
+    expect(parseFileUriForCopy("file://localhost/home/dev/app.dart")).toBe("/home/dev/app.dart");
+    expect(parseFileUriForCopy("file://~/notes.md:12:4")).toBe("~/notes.md:12:4");
+    expect(parseFileUriForCopy("file:///C:/foo/bar.ts:42")).toBe("C:/foo/bar.ts:42");
+    expect(parseFileUriForCopy("file:///")).toBeNull();
+    expect(parseFileUriForCopy("file:///#L10")).toBeNull();
+    expect(parseFileUriForCopy("javascript:alert(1)")).toBeNull();
+    expect(parseFileUriForCopy("https://example.com")).toBeNull();
+  });
+
+  it("renders valid file:// links as copyable desktop .md-file-link chips when embed=false or omitted", () => {
     for (const props of [{ text: md, embed: false }, { text: md }]) {
       const html = renderToStaticMarkup(React.createElement(Markdown, props));
       expect(html).not.toContain("/__tunn_file");
-      expect(html).toContain("<span>app.dart</span>");
-      expect(html).toContain("<span>notes</span>");
-      expect(html).toContain('<span><code class="inline-code">code.ts</code></span>');
-      expect(html).toContain("<span>alert.dart</span>");
-      expect(html).toContain("<span>table.dart</span>");
+      expect(html).toContain('class="md-file-link"');
+      expect(html).toContain('data-file-path="/home/dev/app.dart:10-20"');
+      expect(html).toContain('data-file-path="~/notes.md:12:4"');
+      expect(html).toContain('data-file-path="C:/foo/bar.ts:42"');
+      expect(html).toContain('<span class="md-file-link-label">app.dart</span>');
+      expect(html).toContain('<span class="md-file-link-label"><code class="inline-code">code.ts</code></span>');
       expect(html).toContain(
         `<a href="https://example.com" target="_blank" rel="noopener noreferrer">docs</a>`,
       );
@@ -172,8 +188,9 @@ describe("Markdown embed file:// rendering", () => {
       React.createElement(TimelineList, { entries, status: "idle", embed: false }),
     );
     expect(desktopHtml).not.toContain("/__tunn_file");
-    expect(desktopHtml).toContain("<span>app.dart</span>");
-    expect(desktopHtml).toContain("<span>notes.md</span>");
+    expect(desktopHtml).toContain('class="md-file-link"');
+    expect(desktopHtml).toContain('data-file-path="/home/dev/app.dart:10-20"');
+    expect(desktopHtml).toContain('data-file-path="~/notes.md:12:4"');
 
     const noteEmbedHtml = renderToStaticMarkup(
       React.createElement(NoteRow, {
