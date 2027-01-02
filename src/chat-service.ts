@@ -221,6 +221,7 @@ const KIMI_TRANSCRIPT_RE = /(?:^|\/)([^/]+)\/agents\/([^/]+)\/wire\.jsonl$/;
 const GROK_SESSION_RE = /(?:^|\/)sessions\/([^/]+)\/([^/]+)\/updates\.jsonl$/;
 const GROK_FALLBACK_RE = /(?:^|\/)([^/]+)\/updates\.jsonl$/;
 const MUSE_SUBAGENT_RE = /(?:^|\/)subagent\/([^/]+)\/session\.jsonl$/;
+const MUSE_SESSION_RE = /(?:^|\/)sessions\/([^/]+)\/([^/]+)\/session\.jsonl$/;
 
 export function conversationIdFromPath(recordPath: string): string {
   const norm = recordPath.replaceAll("\\", "/");
@@ -239,6 +240,8 @@ export function conversationIdFromPath(recordPath: string): string {
   if (grokFallback) return `${grokFallback[1]!}:updates.jsonl`;
   const museSubagent = MUSE_SUBAGENT_RE.exec(norm);
   if (museSubagent) return `subagent:${museSubagent[1]!}`;
+  const museSession = MUSE_SESSION_RE.exec(norm);
+  if (museSession) return `${museSession[1]!}:${museSession[2]!}`;
   return basename(norm);
 }
 

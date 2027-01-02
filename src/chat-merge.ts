@@ -139,6 +139,7 @@ export function shouldShowStreamingText(
       const normLast = normalizeForStreamMatch(last.text);
       const normStream = normalizeForStreamMatch(writing.text);
       if (
+        normLast.length > 0 &&
         normStream.length > 0 &&
         (normLast === normStream ||
           normLast.startsWith(normStream) ||
