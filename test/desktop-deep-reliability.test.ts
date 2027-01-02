@@ -334,7 +334,7 @@ describe("T-644 Fix 2: SSE PaneWatcher dispose on DELETE and cleanup on 404", ()
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({
             muxer: "hc",
             home: dir,
@@ -345,7 +345,7 @@ describe("T-644 Fix 2: SSE PaneWatcher dispose on DELETE and cleanup on 404", ()
         if (req.method === "GET" && url.pathname.endsWith("/screen")) {
           return Response.json({ id: "t-live", ansi: true, screen: "> " });
         }
-        if (req.method === "DELETE" && url.pathname === "/v1/muxer/tabs/t-live") {
+        if (req.method === "DELETE" && url.pathname === "/ext/app/v1/muxer/tabs/t-live") {
           tabs = [];
           return Response.json({ ok: true, fallback_id: "" });
         }
@@ -752,7 +752,7 @@ describe("T-644 Fix 6: uploadFile no_agent guard", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
         return Response.json({ error: "not found" }, { status: 404 });

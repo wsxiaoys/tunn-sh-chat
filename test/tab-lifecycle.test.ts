@@ -91,7 +91,7 @@ describe("MuxerClient tab lifecycle (T-626 daemon.sock contract)", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({
             muxer: "hc",
             home: "/home/dev",
@@ -104,7 +104,7 @@ describe("MuxerClient tab lifecycle (T-626 daemon.sock contract)", () => {
             tabs,
           });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs") {
           const body = (await req.json()) as MuxerCreateTabRequest;
           createdPayloads.push(body);
           if (body.workspace === "zellij-ws") {
@@ -112,9 +112,9 @@ describe("MuxerClient tab lifecycle (T-626 daemon.sock contract)", () => {
           }
           return Response.json({ id: "t-new-1" });
         }
-        if (req.method === "DELETE" && url.pathname.startsWith("/v1/muxer/tabs/")) {
+        if (req.method === "DELETE" && url.pathname.startsWith("/ext/app/v1/muxer/tabs/")) {
           deletedPaths.push(url.pathname);
-          if (url.pathname === "/v1/muxer/tabs/missing") {
+          if (url.pathname === "/ext/app/v1/muxer/tabs/missing") {
             return Response.json({ error: "tab not found" }, { status: 404 });
           }
           return Response.json({ ok: true, fallback_id: "t-fallback" });
@@ -156,7 +156,7 @@ describe("MuxerClient tab lifecycle (T-626 daemon.sock contract)", () => {
       // DELETE encodes special characters in tabId
       const closed = await client.closeTab("tab/1:alpha");
       expect(closed).toEqual({ ok: true, fallback_id: "t-fallback" });
-      expect(deletedPaths).toEqual(["/v1/muxer/tabs/tab%2F1%3Aalpha"]);
+      expect(deletedPaths).toEqual(["/ext/app/v1/muxer/tabs/tab%2F1%3Aalpha"]);
 
       await expect(client.closeTab("missing")).rejects.toMatchObject({
         kind: "not_found",
@@ -175,13 +175,13 @@ describe("MuxerClient tab lifecycle (T-626 daemon.sock contract)", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "tmux", tabs: [] });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ error: "method not allowed" }, { status: 405 });
         }
-        if (req.method === "DELETE" && url.pathname.startsWith("/v1/muxer/tabs/")) {
+        if (req.method === "DELETE" && url.pathname.startsWith("/ext/app/v1/muxer/tabs/")) {
           return Response.json({ error: "not implemented" }, { status: 501 });
         }
         return Response.json({ error: "not found" }, { status: 404 });
@@ -251,7 +251,7 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({
             muxer: "hc",
             home: "/home/dev",
@@ -263,7 +263,7 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
             tabs,
           });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs") {
           const body = (await req.json()) as MuxerCreateTabRequest;
           createdReqs.push(body);
           const id = body.cwd === "/home/dev/zellij" ? "" : `t-created-${createdReqs.length}`;
@@ -285,8 +285,8 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
           }
           return Response.json({ id });
         }
-        if (req.method === "DELETE" && url.pathname.startsWith("/v1/muxer/tabs/")) {
-          const targetId = decodeURIComponent(url.pathname.slice("/v1/muxer/tabs/".length));
+        if (req.method === "DELETE" && url.pathname.startsWith("/ext/app/v1/muxer/tabs/")) {
+          const targetId = decodeURIComponent(url.pathname.slice("/ext/app/v1/muxer/tabs/".length));
           const exists = tabs.some((t) => t.id === targetId);
           if (!exists) {
             return Response.json({ error: "tab not found" }, { status: 404 });
@@ -411,7 +411,7 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({
             muxer: "tmux",
             tabs: [
@@ -428,10 +428,10 @@ describe("ChatService & HTTP Server tab lifecycle endpoints", () => {
             ],
           });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ error: "method not allowed" }, { status: 405 });
         }
-        if (req.method === "DELETE" && url.pathname.startsWith("/v1/muxer/tabs/")) {
+        if (req.method === "DELETE" && url.pathname.startsWith("/ext/app/v1/muxer/tabs/")) {
           return Response.json({ error: "not implemented" }, { status: 501 });
         }
         return Response.json({ error: "not found" }, { status: 404 });

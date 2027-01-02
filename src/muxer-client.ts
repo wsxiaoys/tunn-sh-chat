@@ -165,7 +165,7 @@ export const SUPPORTED_MUXER_KEYS = new Map<string, string>([
   ["alt+q", "Alt-Q"],
 ]);
 
-/** Normalize a key name into the canonical key token accepted by POST /v1/muxer/tabs/{id}/input. */
+/** Normalize a key name into the canonical key token accepted by POST /ext/app/v1/muxer/tabs/{id}/input. */
 export function normalizeMuxerKey(key: string): string | null {
   return SUPPORTED_MUXER_KEYS.get(key.trim().toLowerCase()) ?? null;
 }
@@ -232,7 +232,7 @@ export interface MuxerClientLike {
 }
 
 /**
- * Minimal HTTP-over-Unix-socket client for tunn.sh daemon.sock `/v1/muxer/*`.
+ * Minimal HTTP-over-Unix-socket client for tunn.sh daemon.sock `/ext/app/v1/muxer/*`.
  * Keeps tunn-sh-chat completely decoupled from individual terminal multiplexers.
  */
 export class MuxerClient implements MuxerClientLike {
@@ -256,11 +256,11 @@ export class MuxerClient implements MuxerClientLike {
   }
 
   async listTabs(): Promise<MuxerTabsResponse> {
-    const data = await this.#request<unknown>("GET", "/v1/muxer/tabs");
+    const data = await this.#request<unknown>("GET", "/ext/app/v1/muxer/tabs");
     if (!data || typeof data !== "object" || !Array.isArray((data as Record<string, unknown>)["tabs"])) {
       throw new MuxerClientError(
         "invalid_response",
-        "Invalid /v1/muxer/tabs response payload",
+        "Invalid /ext/app/v1/muxer/tabs response payload",
         this.sockPath,
       );
     }
@@ -290,11 +290,11 @@ export class MuxerClient implements MuxerClientLike {
   }
 
   async createTab(req: MuxerCreateTabRequest = {}): Promise<MuxerCreateTabResponse> {
-    const data = await this.#request<unknown>("POST", "/v1/muxer/tabs", req, this.#inputTimeoutMs);
+    const data = await this.#request<unknown>("POST", "/ext/app/v1/muxer/tabs", req, this.#inputTimeoutMs);
     if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["id"] !== "string") {
       throw new MuxerClientError(
         "invalid_response",
-        "Invalid /v1/muxer/tabs create response payload",
+        "Invalid /ext/app/v1/muxer/tabs create response payload",
         this.sockPath,
       );
     }
@@ -302,7 +302,7 @@ export class MuxerClient implements MuxerClientLike {
   }
 
   async closeTab(tabId: string): Promise<MuxerCloseTabResponse> {
-    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}`;
+    const path = `/ext/app/v1/muxer/tabs/${encodeURIComponent(tabId)}`;
     const data = await this.#request<unknown>("DELETE", path);
     if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["ok"] !== "boolean") {
       throw new MuxerClientError(
@@ -320,7 +320,7 @@ export class MuxerClient implements MuxerClientLike {
 
   async getScreen(tabId: string, opts: { ansi?: boolean } = {}): Promise<MuxerScreenResponse> {
     const ansi = opts.ansi ?? true;
-    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}/screen${ansi ? "?ansi=1" : ""}`;
+    const path = `/ext/app/v1/muxer/tabs/${encodeURIComponent(tabId)}/screen${ansi ? "?ansi=1" : ""}`;
     const data = await this.#request<unknown>("GET", path);
     if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["screen"] !== "string") {
       throw new MuxerClientError(
@@ -338,7 +338,7 @@ export class MuxerClient implements MuxerClientLike {
   }
 
   async sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse> {
-    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}/input`;
+    const path = `/ext/app/v1/muxer/tabs/${encodeURIComponent(tabId)}/input`;
     const data = await this.#request<unknown>("POST", path, req, this.#inputTimeoutMs);
     if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["ok"] !== "boolean") {
       throw new MuxerClientError(
@@ -412,13 +412,15 @@ export class MuxerClient implements MuxerClientLike {
           : rawText.trim() || response.statusText || `HTTP ${response.status}`;
 
       const kind: MuxerErrorKind =
-        response.status === 404
-          ? "not_found"
-          : response.status === 501 || response.status === 405
-            ? "not_implemented"
-            : response.status === 400
-              ? "bad_request"
-              : "http_error";
+        response.status === 503
+          ? "offline"
+          : response.status === 404
+            ? "not_found"
+            : response.status === 501 || response.status === 405
+              ? "not_implemented"
+              : response.status === 400
+                ? "bad_request"
+                : "http_error";
       throw new MuxerClientError(kind, serverErr, this.sockPath, response.status);
     }
 

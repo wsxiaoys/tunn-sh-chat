@@ -98,7 +98,7 @@ describe("normalizeMuxerKey", () => {
 });
 
 describe("MuxerClient over Unix domain socket", () => {
-  it("speaks /v1/muxer/tabs, /screen?ansi=1, and /input against a fake Unix HTTP server", async () => {
+  it("speaks /ext/app/v1/muxer/tabs, /screen?ansi=1, and /input against a fake Unix HTTP server", async () => {
     const dir = makeTempDir("tunn-chat-muxer-");
     const sockPath = join(dir, "daemon.sock");
     const receivedInputs: Array<{ id: string; body: MuxerInputRequest }> = [];
@@ -121,10 +121,10 @@ describe("MuxerClient over Unix domain socket", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/t15g/screen") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs/t15g/screen") {
           const ansi = url.searchParams.get("ansi") === "1";
           return Response.json({
             id: "t15g",
@@ -132,10 +132,10 @@ describe("MuxerClient over Unix domain socket", () => {
             screen: ansi ? "\x1b[32mhello\x1b[0m" : "hello",
           });
         }
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/no-screen/screen") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs/no-screen/screen") {
           return Response.json({ error: "screen capture not supported" }, { status: 501 });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs/t15g/input") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs/t15g/input") {
           const body = (await req.json()) as MuxerInputRequest;
           receivedInputs.push({ id: "t15g", body });
           return Response.json({ ok: true });
@@ -189,6 +189,59 @@ describe("MuxerClient over Unix domain socket", () => {
     }
   });
 
+  it("maps HTTP 503 Service Unavailable (tunn-app unregistered/restarting) to offline across muxer endpoints", async () => {
+    const dir = makeTempDir("tunn-chat-503-");
+    const sockPath = join(dir, "daemon.sock");
+    const seenPaths: string[] = [];
+
+    const server = Bun.serve({
+      unix: sockPath,
+      fetch(req) {
+        const url = new URL(req.url);
+        seenPaths.push(`${req.method} ${url.pathname}`);
+        return Response.json(
+          { error: 'extension "app" unavailable', code: "ext_unavailable" },
+          { status: 503 },
+        );
+      },
+    });
+
+    try {
+      const client = new MuxerClient({ sockPath });
+      const calls: Array<Promise<unknown>> = [
+        client.listTabs(),
+        client.getScreen("t1"),
+        client.sendInput("t1", { text: "hi", submit: true }),
+        client.createTab({ harness: "claude" }),
+        client.closeTab("t1"),
+      ];
+
+      for (const promise of calls) {
+        let caught: unknown = null;
+        try {
+          await promise;
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(MuxerClientError);
+        const muxErr = caught as MuxerClientError;
+        expect(muxErr.kind).toBe("offline");
+        expect(muxErr.status).toBe(503);
+        expect(muxErr.message).toBe('extension "app" unavailable');
+      }
+
+      expect(seenPaths).toEqual([
+        "GET /ext/app/v1/muxer/tabs",
+        "GET /ext/app/v1/muxer/tabs/t1/screen",
+        "POST /ext/app/v1/muxer/tabs/t1/input",
+        "POST /ext/app/v1/muxer/tabs",
+        "DELETE /ext/app/v1/muxer/tabs/t1",
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   it("reports offline cleanly when daemon.sock does not exist", async () => {
     const dir = makeTempDir("tunn-chat-offline-");
     const client = new MuxerClient({ sockPath: join(dir, "missing.sock") });
@@ -212,7 +265,7 @@ describe("MuxerClient over Unix domain socket", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({
             muxer: "fake-mux",
             tabs: [
@@ -230,10 +283,10 @@ describe("MuxerClient over Unix domain socket", () => {
             ],
           });
         }
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/t1/screen") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs/t1/screen") {
           return Response.json({ id: "t1", ansi: true, screen: "ok" });
         }
-        if (req.method === "POST" && url.pathname === "/v1/muxer/tabs/t1/input") {
+        if (req.method === "POST" && url.pathname === "/ext/app/v1/muxer/tabs/t1/input") {
           if (delayInputMs > 0) await Bun.sleep(delayInputMs);
           return Response.json({ ok: true });
         }
@@ -319,7 +372,7 @@ describe("MuxerClient over Unix domain socket", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "GET" && url.pathname === "/v1/muxer/tabs/t-rex/screen") {
+        if (req.method === "GET" && url.pathname === "/ext/app/v1/muxer/tabs/t-rex/screen") {
           return Response.json({ id: "t-rex", ansi: true, screen: currentRaw });
         }
         return Response.json({ error: "not found" }, { status: 404 });

@@ -896,13 +896,13 @@ describe("no_agent send protection (server + Composer UI)", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs: [shellTab] });
         }
-        if (url.pathname === "/v1/muxer/tabs/t-bash/screen") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/t-bash/screen") {
           return Response.json({ id: "t-bash", ansi: true, screen: "user@host:~$ " });
         }
-        if (url.pathname === "/v1/muxer/tabs/t-bash/input" && req.method === "POST") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/t-bash/input" && req.method === "POST") {
           inputs.push((await req.json()) as MuxerInputRequest);
           return Response.json({ ok: true });
         }
