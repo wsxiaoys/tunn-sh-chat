@@ -121,6 +121,98 @@ export function resolveComposerModelLabel(
   return fallback || null;
 }
 
+export function isModelPickerBlockedStatus(status: PaneStatus | null): boolean {
+  return status === "working" || status === "blocked";
+}
+
+export function getModelTriggerTitle(status: PaneStatus | null): string {
+  if (status === "working") return "Wait for turn to finish to switch model";
+  if (status === "blocked") return "Respond to the prompt before switching model or effort";
+  return "Switch model or effort";
+}
+
+export function shouldAutoCloseModelPicker(
+  status: PaneStatus | null,
+  hasModels: boolean,
+  modelMenuOpen: boolean,
+): boolean {
+  return modelMenuOpen && (isModelPickerBlockedStatus(status) || !hasModels);
+}
+
+export interface EscapeKeyEventLike {
+  readonly key: string;
+  readonly isComposing?: boolean;
+  readonly defaultPrevented: boolean;
+  preventDefault(): void;
+}
+
+export interface WindowKeydownTargetLike<E extends EscapeKeyEventLike = KeyboardEvent> {
+  addEventListener(
+    type: "keydown",
+    listener: (e: E) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener(
+    type: "keydown",
+    listener: (e: E) => void,
+    options?: boolean | EventListenerOptions,
+  ): void;
+}
+
+export function attachCaptureEscapeDismiss<E extends EscapeKeyEventLike = KeyboardEvent>(
+  win: WindowKeydownTargetLike<E>,
+  onDismiss: () => void,
+  isComposing?: () => boolean,
+): () => void {
+  const onKeyDown = (e: E) => {
+    if (
+      e.key === "Escape" &&
+      !e.isComposing &&
+      !isComposing?.() &&
+      !e.defaultPrevented
+    ) {
+      e.preventDefault();
+      onDismiss();
+    }
+  };
+  win.addEventListener("keydown", onKeyDown, { capture: true });
+  return () => {
+    win.removeEventListener("keydown", onKeyDown, { capture: true });
+  };
+}
+
+export interface PageVisibilityDocumentLike {
+  readonly visibilityState: string;
+  addEventListener(type: "visibilitychange", listener: () => void): void;
+  removeEventListener(type: "visibilitychange", listener: () => void): void;
+}
+
+export interface PageHideWindowLike {
+  addEventListener(type: "pagehide", listener: () => void): void;
+  removeEventListener(type: "pagehide", listener: () => void): void;
+}
+
+export function attachPageHideDismiss(
+  doc: PageVisibilityDocumentLike,
+  win: PageHideWindowLike,
+  onDismiss: () => void,
+): () => void {
+  const onVisibilityChange = () => {
+    if (doc.visibilityState === "hidden") {
+      onDismiss();
+    }
+  };
+  const onPageHide = () => {
+    onDismiss();
+  };
+  doc.addEventListener("visibilitychange", onVisibilityChange);
+  win.addEventListener("pagehide", onPageHide);
+  return () => {
+    doc.removeEventListener("visibilitychange", onVisibilityChange);
+    win.removeEventListener("pagehide", onPageHide);
+  };
+}
+
 export interface TextareaHeightLike {
   readonly clientWidth: number;
   readonly scrollHeight: number;
@@ -279,6 +371,8 @@ export function Composer({
   };
 
   const isWorking = status === "working";
+  const isBlocked = status === "blocked";
+  const modelDisabled = isWorking || isBlocked || modelBusy;
   const hasDraft = draft.trim().length > 0;
   const readyReferences = useMemo(
     () =>
@@ -342,16 +436,23 @@ export function Composer({
     setDragging(false);
   }, [paneId]);
 
-  // Close ModelPicker if agent becomes busy or model list disappears
+  const modelPickerVisible = modelMenuOpen && hasModels && !isWorking && !isBlocked;
+
+  // Close ModelPicker if agent becomes busy, blocked on a prompt, or model list disappears
   useEffect(() => {
-    if ((isWorking || !hasModels) && modelMenuOpen) {
+    if (shouldAutoCloseModelPicker(status, hasModels, modelMenuOpen)) {
       setModelMenuOpen(false);
     }
-  }, [isWorking, hasModels, modelMenuOpen]);
+  }, [status, hasModels, modelMenuOpen]);
 
-  // Dismiss SlashMenu on outside pointerdown (e.g. tapping the timeline on mobile without an Escape key)
+  // Escape (capture phase so it deterministically wins over global Escape) and outside-click dismiss for SlashMenu
   useEffect(() => {
     if (!menuOpen) return;
+    const detachEscape = attachCaptureEscapeDismiss(
+      window,
+      () => setDismissedDraft(draftRef.current),
+      () => composingRef.current,
+    );
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -361,19 +462,19 @@ export function Composer({
     };
     document.addEventListener("pointerdown", onPointerDown);
     return () => {
+      detachEscape();
       document.removeEventListener("pointerdown", onPointerDown);
     };
   }, [menuOpen]);
 
   // Escape (capture phase so it deterministically wins over global Escape) and outside-click dismiss for ModelPicker
   useEffect(() => {
-    if (!modelMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing) {
-        e.preventDefault();
-        setModelMenuOpen(false);
-      }
-    };
+    if (!modelPickerVisible) return;
+    const detachEscape = attachCaptureEscapeDismiss(
+      window,
+      () => setModelMenuOpen(false),
+      () => composingRef.current,
+    );
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -381,15 +482,23 @@ export function Composer({
       if (modelTriggerRef.current?.contains(target)) return;
       setModelMenuOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown, { capture: true });
     document.addEventListener("pointerdown", onPointerDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      detachEscape();
       document.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [modelMenuOpen]);
+  }, [modelPickerVisible]);
 
-  const popoverOpen = menuOpen || (modelMenuOpen && hasModels);
+  // Dismiss open popovers when the page or pooled native WebView is hidden/parked
+  useEffect(() => {
+    if (!modelPickerVisible && !menuOpen) return;
+    return attachPageHideDismiss(document, window, () => {
+      if (modelPickerVisible) setModelMenuOpen(false);
+      if (menuOpen) setDismissedDraft(draftRef.current);
+    });
+  }, [modelPickerVisible, menuOpen]);
+
+  const popoverOpen = menuOpen || modelPickerVisible;
 
   // Measure available space above .composer-shell while SlashMenu or ModelPicker is open
   // so tall multi-line drafts or keyboard-open viewports never clip the popover above the top edge.
@@ -632,7 +741,7 @@ export function Composer({
   };
 
   const toggleModelMenu = () => {
-    if (isWorking || !hasModels) return;
+    if (modelDisabled || !hasModels) return;
     onClearModelError?.();
     const opening = !modelMenuOpen;
     if (
@@ -673,7 +782,7 @@ export function Composer({
       composingRef.current || native.isComposing || native.keyCode === 229 || e.key === "Process";
     if (isIme) return;
 
-    if (modelMenuOpen && e.key === "Escape") {
+    if (modelPickerVisible && e.key === "Escape") {
       e.preventDefault();
       setModelMenuOpen(false);
       return;
@@ -774,7 +883,7 @@ export function Composer({
           />
         )}
 
-        {modelMenuOpen && hasModels && (
+        {modelPickerVisible && (
           <ModelPicker
             menuRef={modelMenuRef}
             maxHeight={modelMenuMaxHeight}
@@ -1012,15 +1121,11 @@ export function Composer({
                   <button
                     ref={modelTriggerRef}
                     type="button"
-                    className={`model-trigger${modelMenuOpen ? " open" : ""}`}
-                    disabled={isWorking || modelBusy}
+                    className={`model-trigger${modelPickerVisible ? " open" : ""}`}
+                    disabled={modelDisabled}
                     aria-haspopup="dialog"
-                    aria-expanded={modelMenuOpen}
-                    title={
-                      isWorking
-                        ? "Wait for turn to finish to switch model"
-                        : "Switch model or effort"
-                    }
+                    aria-expanded={modelPickerVisible}
+                    title={getModelTriggerTitle(status)}
                     onClick={toggleModelMenu}
                   >
                     <span className="model-trigger-label">{metaLead || "Model"}</span>
@@ -1029,7 +1134,7 @@ export function Composer({
                     ) : (
                       <ChevronDownIcon
                         size={12}
-                        open={modelMenuOpen}
+                        open={modelPickerVisible}
                         className="model-trigger-chevron"
                       />
                     )}
