@@ -3773,7 +3773,17 @@ a.entry-picture-frame:hover {
     display: inline;
   }
 
+  .md table {
+    width: max-content;
+    min-width: 100%;
+  }
+
+  .md th {
+    white-space: nowrap;
+  }
+
   .md td {
+    min-width: 0;
     max-width: 220px;
   }
 }

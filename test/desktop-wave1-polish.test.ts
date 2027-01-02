@@ -130,6 +130,41 @@ describe("Wave 1 desktop CSS contracts", () => {
     expect(css).toContain(".md-table-wrap::-webkit-scrollbar-thumb,");
   });
 
+  it("restores horizontal scroll table sizing on <= 640px mobile while keeping desktop width: 100%", () => {
+    const baseTableBlock = css.match(/\.md table\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(baseTableBlock).toContain("width: 100%;");
+    expect(baseTableBlock).not.toContain("width: max-content;");
+
+    const mediaStart = css.indexOf("@media (max-width: 640px)");
+    expect(mediaStart).toBeGreaterThan(-1);
+    const openBrace = css.indexOf("{", mediaStart);
+    let depth = 0;
+    let mediaEnd = -1;
+    for (let i = openBrace; i < css.length; i++) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          mediaEnd = i;
+          break;
+        }
+      }
+    }
+    expect(mediaEnd).toBeGreaterThan(openBrace);
+    const mobile640Block = css.slice(openBrace + 1, mediaEnd);
+
+    const mobileTableBlock = mobile640Block.match(/\.md table\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(mobileTableBlock).toContain("width: max-content;");
+    expect(mobileTableBlock).toContain("min-width: 100%;");
+
+    const mobileThBlock = mobile640Block.match(/\.md th\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(mobileThBlock).toContain("white-space: nowrap;");
+
+    const mobileTdBlock = mobile640Block.match(/\.md td\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(mobileTdBlock).toContain("max-width: 220px;");
+    expect(mobileTdBlock).toContain("min-width: 0;");
+  });
+
   it("caps desktop non-embed popovers while preserving narrow/embed full-width defaults", () => {
     expect(css).toMatch(
       /@media\s*\(min-width:\s*769px\)\s*\{[\s\S]*?\.shell:not\(\.embed\)\s+\.slash-menu\s*\{[\s\S]*?right:\s*auto;[\s\S]*?width:\s*min\(100%,\s*640px\);/,
