@@ -23,11 +23,15 @@ import type {
 } from "../../src/types.ts";
 import { Composer, type DraftConflictState } from "./Composer.tsx";
 import {
+  cycleAdjacentPaneId,
   fetchPanesWithOfflineFallback,
+  flattenGroupedPaneIds,
+  formatDocumentTitle,
+  formatPaneTooltip,
   overlayLivePane,
   resolveDesktopPaneAfterList,
 } from "./desktop-panes.ts";
-import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
+import { MenuIcon, MoonIcon, PanelLeftIcon, PaperclipIcon, SunIcon } from "./Icons.tsx";
 import {
   advanceTouchGesture,
   blurFocusedComposerInput,
@@ -106,7 +110,11 @@ export {
 } from "./loading-placeholder.ts";
 export {
   buildOfflinePanesState,
+  cycleAdjacentPaneId,
   fetchPanesWithOfflineFallback,
+  flattenGroupedPaneIds,
+  formatDocumentTitle,
+  formatPaneTooltip,
   overlayLivePane,
   overlayLivePaneInList,
   resolveDesktopPaneAfterList,
@@ -124,8 +132,21 @@ export {
 } from "./routing.ts";
 
 const DRAFT_STORAGE_PREFIX = "tunn-chat-draft:";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "tunn-chat-sidebar-collapsed";
 const EMPTY_COMMANDS: SlashCommand[] = [];
 const EMPTY_MODELS: ModelsResponse = { supported: false, models: [] };
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function hasDraggedFiles(dt: DataTransfer | null): boolean {
+  return Boolean(dt && Array.from(dt.types).includes("Files"));
+}
 
 export function paneAgentCacheKey(
   paneId: string,
@@ -368,6 +389,8 @@ export function App() {
   const [trackedThemeParam, setTrackedThemeParam] = useState<Theme | null>(route.themeParam);
   const [trackedPaneId, setTrackedPaneId] = useState<string | null>(route.paneId);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+  const [mainDragging, setMainDragging] = useState(false);
 
   const [panesState, setPanesState] = useState<PanesResponse | null>(null);
   const [chat, setChat] = useState<ChatResponse | null>(null);
@@ -458,7 +481,10 @@ export function App() {
   const prevModelsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const loadEarlierAbortRef = useRef<AbortController | null>(null);
 
+  const mainRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const composerUploadRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const mainDragDepthRef = useRef(0);
   const timelineTouchRef = useRef<TouchGestureState | null>(null);
   const timelineMouseDownRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const suppressCompatClickRef = useRef<{ x: number; y: number; expiresAt: number } | null>(null);
@@ -526,26 +552,57 @@ export function App() {
     };
   }, []);
 
-  const showingSubagentPage = Boolean(activeHelper && route.paneId && !route.embed);
+  const syncTimelineScrollbarGutter = useCallback(() => {
+    const mainEl = mainRef.current;
+    const timelineEl = timelineRef.current;
+    if (!mainEl || !timelineEl) return;
+    const gutter = Math.max(0, Math.round(timelineEl.offsetWidth - timelineEl.clientWidth));
+    mainEl.style.setProperty("--scrollbar-gutter", `${gutter}px`);
+  }, []);
+
+  // Measure timeline scrollbar gutter synchronously before paint so desktop docks align pixel-for-pixel
+  useLayoutEffect(() => {
+    syncTimelineScrollbarGutter();
+  }, [syncTimelineScrollbarGutter, route.embed, sidebarCollapsed]);
+
+  // Persist desktop sidebar collapsed state
+  useEffect(() => {
+    if (route.embed) return;
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }, [sidebarCollapsed, route.embed]);
 
   // Anchor .timeline scroll position whenever clientHeight changes (keyboard open/close,
   // composer growth, PlanStrip/TasksStrip/QuestionBar mount/unmount, window resize).
   useEffect(() => {
-    if (showingSubagentPage) return;
     const el = timelineRef.current;
     if (!el) return;
     anchorTimelineResize(el);
-    if (typeof ResizeObserver === "undefined") return;
+    syncTimelineScrollbarGutter();
+    const onResize = () => syncTimelineScrollbarGutter();
+    window.addEventListener("resize", onResize);
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        window.removeEventListener("resize", onResize);
+        scrollAnchorRef.current.lastClientHeight = null;
+        scrollAnchorRef.current.lastScrollTop = null;
+      };
+    }
     const ro = new ResizeObserver(() => {
       anchorTimelineResize(el);
+      syncTimelineScrollbarGutter();
     });
     ro.observe(el);
     return () => {
+      window.removeEventListener("resize", onResize);
       ro.disconnect();
       scrollAnchorRef.current.lastClientHeight = null;
       scrollAnchorRef.current.lastScrollTop = null;
     };
-  }, [showingSubagentPage, anchorTimelineResize]);
+  }, [anchorTimelineResize, syncTimelineScrollbarGutter]);
 
   // Apply theme to document synchronously before paint
   useLayoutEffect(() => {
@@ -1770,9 +1827,142 @@ export function App() {
     [activePane],
   );
 
+  const orderedPaneIds = useMemo(
+    () => flattenGroupedPaneIds(groupedPanes),
+    [groupedPanes],
+  );
+
+  const hasBlockedPane = useMemo(() => {
+    if (activePane?.status === "blocked") return true;
+    return Boolean(
+      panesState?.panes.some((pane) => overlayLivePane(pane, liveChatPane).status === "blocked"),
+    );
+  }, [activePane?.status, panesState?.panes, liveChatPane]);
+
   const currentHelperTask = activeHelper
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
     : null;
+
+  const mainDropDisabled = !route.paneId || !paneHasAgent || Boolean(currentHelperTask);
+
+  // Dynamic desktop document.title: blocked indicator + active pane title + node name
+  useEffect(() => {
+    if (route.embed) return;
+    document.title = formatDocumentTitle({
+      activeTitle: activeDisplay?.title ?? null,
+      node: panesState?.node ?? null,
+      hasBlockedPane,
+    });
+  }, [route.embed, activeDisplay?.title, panesState?.node, hasBlockedPane]);
+
+  // Desktop keyboard shortcuts: Cmd/Ctrl+B (sidebar toggle) and Alt+ArrowUp/Down (pane switching)
+  useEffect(() => {
+    if (route.embed) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const keyCode = (e as KeyboardEvent & { keyCode?: number }).keyCode;
+      if (e.defaultPrevented || e.isComposing || keyCode === 229 || e.key === "Process") {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        if (window.innerWidth > 768) {
+          setSidebarCollapsed((prev) => !prev);
+        } else {
+          setDrawerOpen((prev) => !prev);
+        }
+        return;
+      }
+
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown")
+      ) {
+        if (activeHelper || drawerOpen || orderedPaneIds.length <= 1) return;
+        if (document.querySelector('[role="dialog"], [role="listbox"]') !== null) return;
+        const direction = e.key === "ArrowUp" ? -1 : 1;
+        const nextId = cycleAdjacentPaneId(orderedPaneIds, route.paneId, direction);
+        if (nextId && nextId !== route.paneId) {
+          e.preventDefault();
+          navigatePane(nextId);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [route.embed, route.paneId, activeHelper, drawerOpen, orderedPaneIds, navigatePane]);
+
+  // Reset desktop main drop state on pane change, disabled state, or canceled drag
+  useEffect(() => {
+    mainDragDepthRef.current = 0;
+    setMainDragging(false);
+  }, [route.paneId, mainDropDisabled, route.embed]);
+
+  useEffect(() => {
+    if (route.embed) return;
+    const resetDrag = () => {
+      mainDragDepthRef.current = 0;
+      setMainDragging(false);
+    };
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
+    return () => {
+      window.removeEventListener("dragend", resetDrag);
+      window.removeEventListener("blur", resetDrag);
+    };
+  }, [route.embed]);
+
+  const handleShellDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (route.embed || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+  };
+
+  const handleShellDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (route.embed || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    mainDragDepthRef.current = 0;
+    setMainDragging(false);
+  };
+
+  const handleMainDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (route.embed || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (mainDropDisabled) return;
+    mainDragDepthRef.current += 1;
+    setMainDragging(true);
+  };
+
+  const handleMainDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (route.embed || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = mainDropDisabled ? "none" : "copy";
+  };
+
+  const handleMainDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (route.embed || !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (mainDropDisabled) return;
+    mainDragDepthRef.current = Math.max(0, mainDragDepthRef.current - 1);
+    if (mainDragDepthRef.current === 0) {
+      setMainDragging(false);
+    }
+  };
+
+  const handleMainDrop = (e: React.DragEvent<HTMLElement>) => {
+    if (route.embed) return;
+    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length === 0 && !hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    mainDragDepthRef.current = 0;
+    setMainDragging(false);
+    if (!mainDropDisabled && files.length > 0) {
+      composerUploadRef.current?.(files);
+    }
+  };
 
   const visibleStripTasks = useMemo(
     () => (chat?.tasks ? filterVisibleStripTasks(chat.tasks) : []),
@@ -1876,19 +2066,31 @@ export function App() {
     }
   };
 
+  const brandLabel = panesState?.node || "tunn-chat";
+
   return (
-    <div className={`shell${route.embed ? " embed" : ""}`}>
+    <div
+      className={`shell${route.embed ? " embed" : ""}${!route.embed && sidebarCollapsed ? " sidebar-collapsed" : ""}`}
+      onDragOver={route.embed ? undefined : handleShellDragOver}
+      onDrop={route.embed ? undefined : handleShellDrop}
+    >
       {!route.embed && (
         <>
           <div
             className={`drawer-backdrop${drawerOpen ? " open" : ""}`}
             onClick={() => setDrawerOpen(false)}
           />
-          <aside className={`sidebar${drawerOpen ? " open" : ""}`} aria-label="Panes">
+          <aside
+            className={`sidebar${drawerOpen ? " open" : ""}${sidebarCollapsed ? " collapsed" : ""}`}
+            aria-label="Panes"
+          >
             <div className="sidebar-header">
-              <div className="brand">
+              <div
+                className="brand"
+                title={panesState?.node ? `${panesState.node} · tunn-chat` : "tunn-chat"}
+              >
                 <span className="brand-mark" />
-                <span>tunn-chat</span>
+                <span className="brand-name">{brandLabel}</span>
               </div>
               <span
                 className={`muxer-label${panesState && !panesState.sock_connected ? " offline" : ""}`}
@@ -1919,6 +2121,7 @@ export function App() {
                           key={pane.id}
                           type="button"
                           className={`pane-item${selected ? " selected" : ""}`}
+                          title={formatPaneTooltip(pane, display)}
                           onClick={() => navigatePane(pane.id)}
                         >
                           <span className={`dot dot-${pane.status}`} />
@@ -1939,7 +2142,14 @@ export function App() {
         </>
       )}
 
-      <main className="main">
+      <main
+        ref={mainRef}
+        className="main"
+        onDragEnter={route.embed ? undefined : handleMainDragEnter}
+        onDragOver={route.embed ? undefined : handleMainDragOver}
+        onDragLeave={route.embed ? undefined : handleMainDragLeave}
+        onDrop={route.embed ? undefined : handleMainDrop}
+      >
         {!route.embed && (
           <header className="topbar">
             <div className="topbar-left">
@@ -1950,6 +2160,16 @@ export function App() {
                 onClick={() => setDrawerOpen((v) => !v)}
               >
                 <MenuIcon size={16} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn sidebar-toggle-btn"
+                aria-label={sidebarCollapsed ? "Show sidebar" : "Hide sidebar"}
+                aria-expanded={!sidebarCollapsed}
+                title={sidebarCollapsed ? "Show sidebar (⌘B / Ctrl+B)" : "Hide sidebar (⌘B / Ctrl+B)"}
+                onClick={() => setSidebarCollapsed((v) => !v)}
+              >
+                <PanelLeftIcon size={16} />
               </button>
               <span className="topbar-title">{activeDisplay?.title ?? "tunn-chat"}</span>
               {(() => {
@@ -1993,156 +2213,157 @@ export function App() {
           </header>
         )}
 
-        {currentHelperTask && route.paneId && !route.embed ? (
-          <SubagentView
-            paneId={route.paneId}
-            task={currentHelperTask}
-            embed={false}
-            onBack={() => setActiveHelper(null)}
-          />
-        ) : (
-          <>
-            <div className="timeline-wrap">
-              <div
-                className={`timeline${refreshPill ? " has-refresh-pill" : ""}`}
-                ref={timelineRef}
-                onScroll={handleScroll}
-                onTouchStart={handleTimelineTouchStart}
-                onTouchMove={handleTimelineTouchMove}
-                onTouchEnd={handleTimelineTouchEnd}
-                onTouchCancel={handleTimelineTouchCancel}
-                onMouseDown={handleTimelineMouseDown}
-                onClick={handleTimelineClick}
-              >
-                {hasTimelineContent ? (
-                  <TimelineList
-                    key={route.paneId ?? "none"}
-                    entries={chat?.entries ?? []}
-                    status={activePane?.status ?? "idle"}
-                    statusMsg={activePane?.status_msg}
-                    paneId={route.paneId}
-                    conversation={chat?.conversation ?? null}
-                    cwd={activePane?.cwd}
-                    embed={route.embed}
-                    scrollContainerRef={timelineRef}
-                    pendingMessages={timelinePending}
-                    draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
-                    onRetryPending={handleRetryPending}
-                    onDismissPending={handleDismissPending}
-                    hasMoreBefore={Boolean(chat?.before)}
-                    loadingEarlier={loadingEarlier}
-                    loadEarlierError={loadEarlierError}
-                    onLoadEarlier={handleLoadEarlier}
-                    streamingText={streamingText}
-                    compacting={compacting}
-                    recap={chat?.runs?.recap ?? null}
-                  />
-                ) : (
-                  renderEmptyState()
-                )}
-              </div>
-              <TimelineFloatBar
-                refreshPill={refreshPill}
-                refreshing={refreshing}
-                onRefresh={handleRefresh}
-                showJump={showJump}
-                hasNewOutput={hasNewOutput}
-                onJumpToBottom={jumpToBottom}
-              />
-            </div>
-
-            {chat?.goal && <GoalStrip key={route.paneId ?? "none"} goal={chat.goal} />}
-
-            {chat?.pages && chat.pages.length > 0 && (
-              <PagesStrip key={route.paneId ?? "none"} pages={chat.pages} embed={route.embed} />
-            )}
-
-            {chat?.plan && chat.plan.steps.length > 0 && (
-              <PlanStrip key={route.paneId ?? "none"} plan={chat.plan} />
-            )}
-
-            {visibleStripTasks.length > 0 && (
-              <TasksStrip
+        <div className="timeline-wrap">
+          <div
+            className={`timeline${refreshPill ? " has-refresh-pill" : ""}`}
+            ref={timelineRef}
+            onScroll={handleScroll}
+            onTouchStart={handleTimelineTouchStart}
+            onTouchMove={handleTimelineTouchMove}
+            onTouchEnd={handleTimelineTouchEnd}
+            onTouchCancel={handleTimelineTouchCancel}
+            onMouseDown={handleTimelineMouseDown}
+            onClick={handleTimelineClick}
+          >
+            {hasTimelineContent ? (
+              <TimelineList
                 key={route.paneId ?? "none"}
-                tasks={visibleStripTasks}
-                onInspectHelper={(task) => {
-                  blurFocusedComposerInput(document.activeElement);
-                  setActiveHelper(task);
-                }}
-              />
-            )}
-
-            {chat?.question && (
-              <QuestionBar
-                key={route.paneId ?? "none"}
-                question={chat.question}
-                busy={actionBusy}
+                entries={chat?.entries ?? []}
+                status={activePane?.status ?? "idle"}
+                statusMsg={activePane?.status_msg}
+                paneId={route.paneId}
+                conversation={chat?.conversation ?? null}
+                cwd={activePane?.cwd}
                 embed={route.embed}
-                onSelect={(optionId) => void handleAction({ option_id: optionId })}
-                onSubmitMulti={(options, text) =>
-                  handleAction({
-                    options,
-                    ...(text ? { answer_text: text } : {}),
-                  })
-                }
-                onSubmitText={handleQuestionSubmitText}
-                onBack={() => void handleAction({ back: true })}
-                onSkip={() => void handleAction({ skip: true })}
-                onSendScreenKey={(key) => void handleAction({ screen_key: key })}
+                scrollContainerRef={timelineRef}
+                pendingMessages={timelinePending}
+                draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
+                onRetryPending={handleRetryPending}
+                onDismissPending={handleDismissPending}
+                hasMoreBefore={Boolean(chat?.before)}
+                loadingEarlier={loadingEarlier}
+                loadEarlierError={loadEarlierError}
+                onLoadEarlier={handleLoadEarlier}
+                streamingText={streamingText}
+                compacting={compacting}
+                recap={chat?.runs?.recap ?? null}
               />
+            ) : (
+              renderEmptyState()
             )}
+          </div>
+          <TimelineFloatBar
+            refreshPill={refreshPill}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            showJump={showJump}
+            hasNewOutput={hasNewOutput}
+            onJumpToBottom={jumpToBottom}
+          />
+        </div>
 
-            <Composer
-              paneId={route.paneId}
-              draft={draft}
-              status={activePane?.status ?? null}
-              runs={chat?.runs}
-              worked={chat?.worked}
-              workedWhole={chat?.worked_whole}
-              suggestion={chat?.suggestion ?? null}
-              queue={chat?.queue}
-              queuedCount={chat?.queued_count}
-              pendingQueued={queuedPending}
-              draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
-              canReadNow={Boolean(chat?.now)}
-              queueClears={Boolean(chat?.clears)}
-              readNowBusy={readNowBusy}
-              replyTo={chat?.reply_to ?? null}
-              asidesCount={chat?.asides ?? 0}
-              scrolledUp={Boolean(chat?.scrolled_up)}
-              beside={Boolean(chat?.beside)}
-              draftConflict={activeDraftConflict}
-              commands={slashCommands}
-              models={modelsInfo.models}
-              modelsKeeps={Boolean(modelsInfo.keeps)}
-              modelBusy={modelBusy}
-              modelError={modelError}
-              sending={false}
-              actionBusy={actionBusy}
-              sendError={actionError}
-              noAgent={!paneHasAgent}
-              embed={route.embed}
-              tabCount={route.tabCount}
-              onChangeDraft={handleDraftChange}
-              onSend={handleSend}
-              onInterrupt={() => void handleAction({ interrupt: true })}
-              onReadNow={() => void handleReadNow()}
-              onOverrideDraft={handleOverrideDraft}
-              onDismissDraftConflict={handleDismissDraftConflict}
-              onRetryPending={handleRetryPending}
-              onDismissPending={handleDismissPending}
-              onSelectModel={(model) => handleChangeModel({ model })}
-              onSelectEffort={(effort) => handleChangeModel({ effort })}
-              onClearModelError={() => setModelError(null)}
-            />
-          </>
+        {chat?.goal && <GoalStrip key={`goal:${route.paneId ?? "none"}`} goal={chat.goal} />}
+
+        {chat?.pages && chat.pages.length > 0 && (
+          <PagesStrip key={`pages:${route.paneId ?? "none"}`} pages={chat.pages} embed={route.embed} />
         )}
 
-        {currentHelperTask && route.paneId && route.embed && (
+        {chat?.plan && chat.plan.steps.length > 0 && (
+          <PlanStrip key={`plan:${route.paneId ?? "none"}`} plan={chat.plan} />
+        )}
+
+        {visibleStripTasks.length > 0 && (
+          <TasksStrip
+            key={`tasks:${route.paneId ?? "none"}`}
+            tasks={visibleStripTasks}
+            onInspectHelper={(task) => {
+              blurFocusedComposerInput(document.activeElement);
+              setActiveHelper(task);
+            }}
+          />
+        )}
+
+        {chat?.question && (
+          <QuestionBar
+            key={`question:${route.paneId ?? "none"}`}
+            question={chat.question}
+            busy={actionBusy}
+            embed={route.embed}
+            onSelect={(optionId) => void handleAction({ option_id: optionId })}
+            onSubmitMulti={(options, text) =>
+              handleAction({
+                options,
+                ...(text ? { answer_text: text } : {}),
+              })
+            }
+            onSubmitText={handleQuestionSubmitText}
+            onBack={() => void handleAction({ back: true })}
+            onSkip={() => void handleAction({ skip: true })}
+            onSendScreenKey={(key) => void handleAction({ screen_key: key })}
+          />
+        )}
+
+        <Composer
+          paneId={route.paneId}
+          draft={draft}
+          status={activePane?.status ?? null}
+          runs={chat?.runs}
+          worked={chat?.worked}
+          workedWhole={chat?.worked_whole}
+          suggestion={chat?.suggestion ?? null}
+          queue={chat?.queue}
+          queuedCount={chat?.queued_count}
+          pendingQueued={queuedPending}
+          draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
+          canReadNow={Boolean(chat?.now)}
+          queueClears={Boolean(chat?.clears)}
+          readNowBusy={readNowBusy}
+          replyTo={chat?.reply_to ?? null}
+          asidesCount={chat?.asides ?? 0}
+          scrolledUp={Boolean(chat?.scrolled_up)}
+          beside={Boolean(chat?.beside)}
+          draftConflict={activeDraftConflict}
+          commands={slashCommands}
+          models={modelsInfo.models}
+          modelsKeeps={Boolean(modelsInfo.keeps)}
+          modelBusy={modelBusy}
+          modelError={modelError}
+          sending={false}
+          actionBusy={actionBusy}
+          sendError={actionError}
+          noAgent={!paneHasAgent}
+          embed={route.embed}
+          tabCount={route.tabCount}
+          uploadRef={composerUploadRef}
+          externalDragging={!route.embed && mainDragging && !mainDropDisabled}
+          dropManagedExternally={!route.embed}
+          onChangeDraft={handleDraftChange}
+          onSend={handleSend}
+          onInterrupt={() => void handleAction({ interrupt: true })}
+          onReadNow={() => void handleReadNow()}
+          onOverrideDraft={handleOverrideDraft}
+          onDismissDraftConflict={handleDismissDraftConflict}
+          onRetryPending={handleRetryPending}
+          onDismissPending={handleDismissPending}
+          onSelectModel={(model) => handleChangeModel({ model })}
+          onSelectEffort={(effort) => handleChangeModel({ effort })}
+          onClearModelError={() => setModelError(null)}
+        />
+
+        {!route.embed && mainDragging && !mainDropDisabled && (
+          <div className="drop-overlay" aria-hidden="true">
+            <div className="drop-overlay-pill">
+              <PaperclipIcon size={15} />
+              <span>Drop files to attach</span>
+            </div>
+          </div>
+        )}
+
+        {currentHelperTask && route.paneId && (
           <SubagentView
             paneId={route.paneId}
             task={currentHelperTask}
-            embed={true}
+            embed={route.embed}
             onBack={() => setActiveHelper(null)}
           />
         )}

@@ -139,6 +139,34 @@ export function shouldAutoCloseModelPicker(
   return modelMenuOpen && (isModelPickerBlockedStatus(status) || !hasModels);
 }
 
+export function shouldAcceptSuggestionOnTab(params: {
+  key: string;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  isIme: boolean;
+  showSuggestion: boolean;
+  cleanSuggestion: string | null;
+  hasDraft: boolean;
+  menuOpen: boolean;
+  modelPickerVisible: boolean;
+}): boolean {
+  return (
+    params.key === "Tab" &&
+    !params.shiftKey &&
+    !params.ctrlKey &&
+    !params.metaKey &&
+    !params.altKey &&
+    !params.isIme &&
+    params.showSuggestion &&
+    Boolean(params.cleanSuggestion) &&
+    !params.hasDraft &&
+    !params.menuOpen &&
+    !params.modelPickerVisible
+  );
+}
+
 export interface EscapeKeyEventLike {
   readonly key: string;
   readonly isComposing?: boolean;
@@ -276,6 +304,9 @@ export function Composer({
   noAgent = false,
   embed = false,
   tabCount = null,
+  uploadRef,
+  externalDragging = false,
+  dropManagedExternally = false,
   onChangeDraft,
   onSend,
   onInterrupt,
@@ -318,6 +349,9 @@ export function Composer({
   noAgent?: boolean;
   embed?: boolean;
   tabCount?: number | null;
+  uploadRef?: React.MutableRefObject<((files: readonly File[]) => void) | null>;
+  externalDragging?: boolean;
+  dropManagedExternally?: boolean;
   onChangeDraft: (next: string) => void;
   onSend: (text?: string) => void;
   onInterrupt: () => void;
@@ -648,6 +682,16 @@ export function Composer({
     }
   };
 
+  useEffect(() => {
+    if (!uploadRef) return;
+    uploadRef.current = uploadFiles;
+    return () => {
+      if (uploadRef.current === uploadFiles) {
+        uploadRef.current = null;
+      }
+    };
+  });
+
   const removeAttachment = (id: string) => {
     const targetPaneId = paneIdRef.current;
     if (!targetPaneId) return;
@@ -845,6 +889,26 @@ export function Composer({
       }
     }
 
+    if (
+      shouldAcceptSuggestionOnTab({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        isIme,
+        showSuggestion,
+        cleanSuggestion,
+        hasDraft,
+        menuOpen,
+        modelPickerVisible,
+      })
+    ) {
+      e.preventDefault();
+      handleAcceptSuggestion();
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSubmit();
@@ -873,7 +937,7 @@ export function Composer({
 
   const metaLead = textParts.join(" · ");
   const workedText =
-    embed && typeof worked === "number" && worked >= 1_000
+    typeof worked === "number" && worked >= 1_000
       ? formatDuration(Math.round(worked / 1_000))
       : null;
 
@@ -1023,7 +1087,7 @@ export function Composer({
             <button
               type="button"
               className="suggestion-chip"
-              title={cleanSuggestion}
+              title={`${cleanSuggestion} (Tab to fill)`}
               onClick={handleAcceptSuggestion}
             >
               <CornerDownRightIcon size={13} className="suggestion-chip-icon" />
@@ -1033,11 +1097,11 @@ export function Composer({
         )}
 
         <div
-          className={`composer-card${dragging ? " dragging" : ""}`}
-          onDragEnter={handleDragEnter}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
+          className={`composer-card${dragging || externalDragging ? " dragging" : ""}`}
+          onDragEnter={dropManagedExternally ? undefined : handleDragEnter}
+          onDragOver={dropManagedExternally ? undefined : handleDragOver}
+          onDragLeave={dropManagedExternally ? undefined : handleDragLeave}
+          onDrop={dropManagedExternally ? undefined : handleDrop}
         >
           <input
             ref={fileInputRef}
@@ -1198,12 +1262,15 @@ export function Composer({
               {workedText && (
                 <>
                   {(hasModels || metaLead || contextFull) && (
-                    <span className="composer-meta-sep composer-meta-worked" aria-hidden="true">
+                    <span
+                      className={`composer-meta-sep composer-meta-worked${embed ? "" : " composer-meta-worked-narrow"}`}
+                      aria-hidden="true"
+                    >
                       ·
                     </span>
                   )}
                   <span
-                    className="composer-meta-worked"
+                    className={`composer-meta-worked${embed ? "" : " composer-meta-worked-narrow"}`}
                     title={workedWhole ? `Worked ${workedText} total` : `Worked ${workedText} in recent turns`}
                   >
                     {workedText}

@@ -195,6 +195,7 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const SAFE_EXTERNAL_HREF_RE = /^(?:https?:\/\/|mailto:)/i;
 const FILE_HREF_RE = /^file:\/\//i;
+const FILE_LINE_HASH_RE = /^L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
 
 export function resolveMarkdownHref(rawHref: string, embed: boolean): string | undefined {
   if (!rawHref || CONTROL_CHAR_RE.test(rawHref)) return undefined;
@@ -206,6 +207,94 @@ export function resolveMarkdownHref(rawHref: string, embed: boolean): string | u
     return `/__tunn_file?uri=${encodeURIComponent(rawHref)}`;
   }
   return undefined;
+}
+
+/**
+ * Decode a valid `file://...` URI into a clean copyable local path for desktop browsers,
+ * converting `#L12` / `#L12-L34` line anchors into `:12` / `:12-34`.
+ */
+export function parseFileUriForCopy(rawHref: string): string | null {
+  if (!rawHref || CONTROL_CHAR_RE.test(rawHref) || !FILE_HREF_RE.test(rawHref)) {
+    return null;
+  }
+  const rest = rawHref.slice("file://".length);
+  const hashIdx = rest.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+  const hash = hashIdx >= 0 ? rest.slice(hashIdx + 1) : "";
+  const rawPath = beforeHash.split("?", 1)[0] ?? "";
+  if (!/[^/\s]/.test(rawPath)) return null;
+
+  let pathText = rawPath;
+  if (pathText.toLowerCase().startsWith("localhost/")) {
+    pathText = pathText.slice("localhost".length);
+  }
+  try {
+    pathText = decodeURIComponent(pathText);
+  } catch {
+    // Keep raw path if percent-encoding is malformed
+  }
+  if (CONTROL_CHAR_RE.test(pathText)) return null;
+  if (/^\/[A-Za-z]:\//.test(pathText)) {
+    pathText = pathText.slice(1);
+  }
+
+  const lineMatch = FILE_LINE_HASH_RE.exec(hash);
+  if (lineMatch) {
+    const startLine = lineMatch[1]!;
+    const endLine = lineMatch[2];
+    return endLine ? `${pathText}:${startLine}-${endLine}` : `${pathText}:${startLine}`;
+  }
+  return pathText;
+}
+
+function FileLinkChip({
+  copyPath,
+  children,
+}: {
+  copyPath: string;
+  children: React.ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleClick = async () => {
+    const ok = await copyText(copyPath);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1600);
+  };
+
+  return (
+    <button
+      type="button"
+      className={`md-file-link${copied ? " copied" : ""}`}
+      title={copied ? `Copied ${copyPath}` : `Copy path: ${copyPath}`}
+      data-file-path={copyPath}
+      onClick={() => void handleClick()}
+    >
+      <span className="md-file-link-label">{children}</span>
+      {copied && (
+        <span className="md-file-link-copied" aria-live="polite">
+          <CheckIcon size={11} />
+          <span>Copied</span>
+        </span>
+      )}
+    </button>
+  );
 }
 
 function renderInline(
@@ -246,13 +335,24 @@ function renderInline(
       case "link": {
         const link = token as Tokens.Link;
         const safeHref = resolveMarkdownHref(link.href, embed);
-        return safeHref ? (
-          <a key={key} href={safeHref} target="_blank" rel="noopener noreferrer">
-            {renderInline(link.tokens, key, embed)}
-          </a>
-        ) : (
-          <span key={key}>{renderInline(link.tokens, key, embed)}</span>
-        );
+        if (safeHref) {
+          return (
+            <a key={key} href={safeHref} target="_blank" rel="noopener noreferrer">
+              {renderInline(link.tokens, key, embed)}
+            </a>
+          );
+        }
+        if (!embed) {
+          const copyPath = parseFileUriForCopy(link.href);
+          if (copyPath) {
+            return (
+              <FileLinkChip key={key} copyPath={copyPath}>
+                {renderInline(link.tokens, key, embed)}
+              </FileLinkChip>
+            );
+          }
+        }
+        return <span key={key}>{renderInline(link.tokens, key, embed)}</span>;
       }
       case "escape":
         return <React.Fragment key={key}>{(token as Tokens.Escape).text}</React.Fragment>;

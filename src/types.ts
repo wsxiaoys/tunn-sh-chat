@@ -245,12 +245,14 @@ export interface QuickHealthResponse {
 export interface HealthResponse extends QuickHealthResponse {
   sock_connected: boolean;
   muxer: string;
+  node?: string;
   error?: string;
 }
 
 export interface PanesResponse {
   sock_connected: boolean;
   muxer: string;
+  node?: string;
   panes: PaneSummary[];
   error?: string;
 }

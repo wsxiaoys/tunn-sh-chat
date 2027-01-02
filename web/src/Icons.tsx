@@ -265,6 +265,15 @@ export function MenuIcon(props: IconProps) {
   );
 }
 
+export function PanelLeftIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
+      <path d="M6.25 2.75v10.5" />
+    </Svg>
+  );
+}
+
 export function ChecklistIcon(props: IconProps) {
   return (
     <Svg {...props}>

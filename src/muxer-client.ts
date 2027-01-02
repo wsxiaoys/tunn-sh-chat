@@ -51,6 +51,11 @@ export interface MuxerInputResponse {
   ok: boolean;
 }
 
+export interface MuxerNodeStatus {
+  node?: string;
+  room?: string;
+}
+
 export type MuxerErrorKind =
   | "offline"
   | "not_found"
@@ -198,6 +203,7 @@ export interface MuxerClientLike {
   listTabs(): Promise<MuxerTabsResponse>;
   getScreen(tabId: string, opts?: { ansi?: boolean }): Promise<MuxerScreenResponse>;
   sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse>;
+  getNodeStatus?(): Promise<MuxerNodeStatus | null>;
 }
 
 /**
@@ -270,6 +276,27 @@ export class MuxerClient implements MuxerClientLike {
       );
     }
     return { ok: Boolean((data as Record<string, unknown>)["ok"]) };
+  }
+
+  async getNodeStatus(): Promise<MuxerNodeStatus | null> {
+    try {
+      const data = await this.#request<unknown>("GET", "/v1/status");
+      if (!data || typeof data !== "object") {
+        return null;
+      }
+      const obj = data as Record<string, unknown>;
+      const node = typeof obj["node"] === "string" ? obj["node"].trim() : "";
+      const room = typeof obj["room"] === "string" ? obj["room"].trim() : "";
+      if (!node && !room) {
+        return null;
+      }
+      return {
+        ...(node ? { node } : {}),
+        ...(room ? { room } : {}),
+      };
+    } catch {
+      return null;
+    }
   }
 
   async #request<T>(
