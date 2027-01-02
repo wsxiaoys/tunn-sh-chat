@@ -79,14 +79,17 @@ export function EntryPictures({
   const indices = Array.from({ length: count }, (_, idx) => idx);
   return (
     <div className={`entry-pictures${compact ? " compact" : ""}`}>
-      {indices.map((idx) => (
-        <EntryPictureItem
-          key={idx}
-          src={buildPictureUrl(paneId, entryId, idx, conversation, helperId)}
-          alt={`Attachment ${idx + 1}`}
-          embed={embed}
-        />
-      ))}
+      {indices.map((idx) => {
+        const src = buildPictureUrl(paneId, entryId, idx, conversation, helperId);
+        return (
+          <EntryPictureItem
+            key={`${idx}:${src}`}
+            src={src}
+            alt={`Attachment ${idx + 1}`}
+            embed={embed}
+          />
+        );
+      })}
     </div>
   );
 }

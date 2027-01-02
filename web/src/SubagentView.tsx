@@ -46,6 +46,8 @@ export function SubagentView({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const backdropBlockedRef = useRef(false);
+  const loadEarlierAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const titleId = useId();
 
   const liveTask = resolveLiveSubagentTask(task, data?.task);
@@ -66,9 +68,20 @@ export function SubagentView({
   }, [onBack]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadEarlierAbortRef.current?.abort();
+      loadEarlierAbortRef.current = null;
+      setLoadingEarlier(false);
+    };
+  }, [paneId, task.id]);
+
+  useEffect(() => {
     let cancelled = false;
     let terminalNotFound = false;
     let timer: number | null = null;
+    let activeController: AbortController | null = null;
 
     const stopPolling = () => {
       if (timer !== null) {
@@ -78,44 +91,49 @@ export function SubagentView({
     };
 
     const load = async () => {
-      if (cancelled || terminalNotFound) return;
+      if (cancelled || terminalNotFound || activeController) return;
+      const controller = new AbortController();
+      activeController = controller;
       try {
         const res = await fetch(
           `/api/panes/${encodeURIComponent(paneId)}/chat?helper=${encodeURIComponent(task.id)}`,
+          { signal: controller.signal },
         );
+        if (cancelled || controller.signal.aborted) return;
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };
-          if (!cancelled) {
-            if (shouldStopSubagentPolling(res.status)) {
-              terminalNotFound = true;
-              stopPolling();
-            }
-            setError(body.error ?? `Unable to load subagent (${res.status})`);
-            setLoading(false);
+          if (cancelled || controller.signal.aborted) return;
+          if (shouldStopSubagentPolling(res.status)) {
+            terminalNotFound = true;
+            stopPolling();
           }
+          setError(body.error ?? `Unable to load subagent (${res.status})`);
+          setLoading(false);
           return;
         }
         const json = (await res.json()) as ChatResponse;
-        if (!cancelled) {
-          setData((prev) => {
-            if (!prev || prev.conversation !== json.conversation) return json;
-            // Preserve any older entries already paginated above the newest page
-            const freshIds = new Set(json.entries.map((e) => e.id));
-            const olderKept = prev.entries.filter((e) => !freshIds.has(e.id));
-            if (olderKept.length === 0) return json;
-            return {
-              ...json,
-              before: prev.before,
-              entries: [...olderKept, ...json.entries],
-            };
-          });
-          setError(null);
-          setLoading(false);
-        }
+        if (cancelled || controller.signal.aborted) return;
+        setData((prev) => {
+          if (!prev || prev.conversation !== json.conversation) return json;
+          // Preserve any older entries already paginated above the newest page
+          const freshIds = new Set(json.entries.map((e) => e.id));
+          const olderKept = prev.entries.filter((e) => !freshIds.has(e.id));
+          if (olderKept.length === 0) return json;
+          return {
+            ...json,
+            before: prev.before,
+            entries: [...olderKept, ...json.entries],
+          };
+        });
+        setError(null);
+        setLoading(false);
       } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Failed to load subagent");
-          setLoading(false);
+        if (cancelled || controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "Failed to load subagent");
+        setLoading(false);
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
         }
       }
     };
@@ -128,32 +146,45 @@ export function SubagentView({
     return () => {
       cancelled = true;
       stopPolling();
+      activeController?.abort();
+      activeController = null;
     };
   }, [paneId, task.id, isRunning]);
 
   const handleLoadEarlier = useCallback(() => {
     if (!data?.before || loadingEarlier) return;
     const beforeCursor = data.before;
+    loadEarlierAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadEarlierAbortRef.current = controller;
     setLoadingEarlier(true);
     setLoadEarlierError(null);
     void (async () => {
       try {
         const res = await fetch(
           `/api/panes/${encodeURIComponent(paneId)}/chat?helper=${encodeURIComponent(task.id)}&before=${encodeURIComponent(beforeCursor)}`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
         );
+        if (!mountedRef.current || controller.signal.aborted) return;
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!mountedRef.current || controller.signal.aborted) return;
           setLoadEarlierError(body.error ?? `Failed to load earlier (${res.status})`);
-          setLoadingEarlier(false);
           return;
         }
         const older = (await res.json()) as ChatResponse;
+        if (!mountedRef.current || controller.signal.aborted) return;
         setData((prev) => (prev ? prependOlderPage(prev, older) : prev));
-        setLoadingEarlier(false);
       } catch (err) {
+        if (!mountedRef.current || controller.signal.aborted) return;
         setLoadEarlierError(err instanceof Error ? err.message : "Failed to load earlier");
-        setLoadingEarlier(false);
+      } finally {
+        if (loadEarlierAbortRef.current === controller) {
+          loadEarlierAbortRef.current = null;
+          if (mountedRef.current) {
+            setLoadingEarlier(false);
+          }
+        }
       }
     })();
   }, [data?.before, loadingEarlier, paneId, task.id]);

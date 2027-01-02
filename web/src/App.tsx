@@ -1066,9 +1066,20 @@ export function App() {
       const existing = chatCache.peek(currentPaneId) ?? null;
       const merged = mergeChatDelta(existing, incoming);
 
+      const conversationChanged =
+        existing !== null && existing.conversation !== merged.conversation;
+      const freshEmpty = Boolean(incoming.fresh) && merged.entries.length === 0;
+
       const nextSig = entriesSignature(merged.entries);
       const prev = lastSigRef.current;
-      if (hasConversationAdvanced(prev, currentPaneId, nextSig) && !scrollAnchorRef.current.stuck) {
+      if (conversationChanged || freshEmpty) {
+        scrollAnchorRef.current.stuck = true;
+        setShowJump(false);
+        setHasNewOutput(false);
+      } else if (
+        hasConversationAdvanced(prev, currentPaneId, nextSig) &&
+        !scrollAnchorRef.current.stuck
+      ) {
         setHasNewOutput(true);
       }
       setActionError((prevErr) =>
@@ -1076,10 +1087,10 @@ export function App() {
       );
       lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
 
-      const conversationChanged =
-        existing !== null && existing.conversation !== merged.conversation;
-      const freshEmpty = Boolean(incoming.fresh) && merged.entries.length === 0;
       if (conversationChanged) {
+        loadEarlierAbortRef.current?.abort();
+        loadEarlierAbortRef.current = null;
+        setLoadingEarlier(false);
         setWriting(null);
         setLoadEarlierError(null);
         setActiveHelper(null);
@@ -1235,6 +1246,7 @@ export function App() {
       fetchController.abort();
       loadEarlierAbortRef.current?.abort();
       loadEarlierAbortRef.current = null;
+      setLoadingEarlier(false);
       sseController.dispose();
     };
   }, [route.paneId, chatCache, refreshReq]);
@@ -1263,8 +1275,8 @@ export function App() {
         if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as { error?: string };
+          if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
           setLoadEarlierError(err.error ?? `Failed to load earlier messages (${res.status})`);
-          setLoadingEarlier(false);
           return;
         }
         const older = (await res.json()) as ChatResponse;
@@ -1275,13 +1287,16 @@ export function App() {
           chatCache.set(currentPaneId, combined);
           setChat(combined);
         }
-        setLoadingEarlier(false);
       } catch (error) {
         if (controller.signal.aborted || activePaneIdRef.current !== currentPaneId) return;
         setLoadEarlierError(
           error instanceof Error ? error.message : "Failed to load earlier messages",
         );
-        setLoadingEarlier(false);
+      } finally {
+        if (loadEarlierAbortRef.current === controller) {
+          loadEarlierAbortRef.current = null;
+          setLoadingEarlier(false);
+        }
       }
     })();
   }, [route.paneId, chat, loadingEarlier, chatCache]);
@@ -2721,6 +2736,7 @@ export function App() {
 
         {currentHelperTask && route.paneId && (
           <SubagentView
+            key={`${route.paneId}:${currentHelperTask.id}`}
             paneId={route.paneId}
             task={currentHelperTask}
             embed={route.embed}

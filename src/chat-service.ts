@@ -203,9 +203,35 @@ type ResolvedRecord =
   | { kind: "fresh"; begun: string | null }
   | { kind: "none" };
 
+const AGY_TRANSCRIPT_RE = /(?:^|\/)([^/]+)\/\.system_generated\/logs\/transcript_full\.jsonl$/;
+const KIMI_TRANSCRIPT_RE = /(?:^|\/)([^/]+)\/agents\/([^/]+)\/wire\.jsonl$/;
+const GROK_SESSION_RE = /(?:^|\/)sessions\/([^/]+)\/([^/]+)\/updates\.jsonl$/;
+const GROK_FALLBACK_RE = /(?:^|\/)([^/]+)\/updates\.jsonl$/;
+const MUSE_SUBAGENT_RE = /(?:^|\/)subagent\/([^/]+)\/session\.jsonl$/;
+
+export function conversationIdFromPath(recordPath: string): string {
+  const norm = recordPath.replaceAll("\\", "/");
+  const hashIdx = norm.indexOf("#");
+  if (hashIdx !== -1) {
+    const slashBeforeHash = norm.lastIndexOf("/", hashIdx);
+    return norm.slice(slashBeforeHash + 1);
+  }
+  const agy = AGY_TRANSCRIPT_RE.exec(norm);
+  if (agy) return agy[1]!;
+  const kimi = KIMI_TRANSCRIPT_RE.exec(norm);
+  if (kimi) return `${kimi[1]!}:${kimi[2]!}`;
+  const grok = GROK_SESSION_RE.exec(norm);
+  if (grok) return `${grok[1]!}:${grok[2]!}`;
+  const grokFallback = GROK_FALLBACK_RE.exec(norm);
+  if (grokFallback) return `${grokFallback[1]!}:updates.jsonl`;
+  const museSubagent = MUSE_SUBAGENT_RE.exec(norm);
+  if (museSubagent) return `subagent:${museSubagent[1]!}`;
+  return basename(norm);
+}
+
 function resolvedConversation(resolved: ResolvedRecord): string | null {
-  if (resolved.kind === "record") return basename(resolved.path);
-  if (resolved.kind === "fresh" && resolved.begun) return basename(resolved.begun);
+  if (resolved.kind === "record") return conversationIdFromPath(resolved.path);
+  if (resolved.kind === "fresh" && resolved.begun) return conversationIdFromPath(resolved.begun);
   return null;
 }
 
@@ -2451,7 +2477,7 @@ export class ChatService {
     }
 
     const recordPath = resolved.path;
-    const conversation = basename(recordPath);
+    const conversation = conversationIdFromPath(recordPath);
     const sameRequestedConv = !requestedConv || requestedConv === conversation;
     let wantDelta = Boolean(afterCursor && sameRequestedConv);
     if (wantDelta && agent.id === "agy") {
@@ -2690,7 +2716,7 @@ export class ChatService {
     }
 
     const recordPath = resolved.path;
-    const conversation = basename(recordPath);
+    const conversation = conversationIdFromPath(recordPath);
     const mark = await agent.records.mark(recordPath).catch(() => null);
     let sameRecord = state.recordPath === recordPath && state.after !== null;
 
@@ -2917,7 +2943,7 @@ export class ChatService {
       tabId,
       requestedConv,
     );
-    const conversation = basename(recordPath);
+    const conversation = conversationIdFromPath(recordPath);
     if (requestedConv && requestedConv !== conversation) {
       throw new ChatServiceError(409, "Conversation has changed");
     }
@@ -3093,7 +3119,7 @@ export class ChatService {
     return {
       pane,
       from: "record",
-      conversation: basename(helperPath),
+      conversation: conversationIdFromPath(helperPath),
       fresh: !beforeCursor,
       before: parsed.before,
       after: beforeCursor ? null : parsed.after,
@@ -4876,7 +4902,7 @@ export class ChatService {
     if (
       preferredConversation &&
       matchesCachedTab(cached, agent.id, tab) &&
-      basename(cached.recordPath) === preferredConversation
+      conversationIdFromPath(cached.recordPath) === preferredConversation
     ) {
       return { tab, info, agent, recordPath: cached.recordPath };
     }
@@ -4920,7 +4946,7 @@ export class ChatService {
       targetPath = helperPath;
     }
 
-    if (requestedConv && basename(targetPath) !== requestedConv) {
+    if (requestedConv && conversationIdFromPath(targetPath) !== requestedConv) {
       throw new ChatServiceError(409, "Conversation has changed");
     }
     return { tab, info, agent, targetPath };
@@ -5074,6 +5100,11 @@ export class ChatService {
         this.#confirmedModelByTab.delete(tabId);
       }
     }
+    for (const tabId of this.#sentAtByTab.keys()) {
+      if (!liveById.has(tabId)) {
+        this.#sentAtByTab.delete(tabId);
+      }
+    }
     for (const tabId of this.#lastInterruptAtByTab.keys()) {
       if (!liveById.has(tabId)) {
         this.#lastInterruptAtByTab.delete(tabId);
@@ -5087,6 +5118,13 @@ export class ChatService {
     for (const tabId of this.#confirmedModelByTab.keys()) {
       if (!liveById.has(tabId)) {
         this.#confirmedModelByTab.delete(tabId);
+      }
+    }
+    for (const key of this.#commandsCache.keys()) {
+      const sepIdx = key.indexOf("\0");
+      const tabId = sepIdx === -1 ? key : key.slice(0, sepIdx);
+      if (!liveById.has(tabId)) {
+        this.#commandsCache.delete(key);
       }
     }
     return new Set(liveById.keys());
