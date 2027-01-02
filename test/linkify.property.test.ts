@@ -2,9 +2,11 @@ import { describe, expect, it } from "bun:test";
 import * as fc from "fast-check";
 import {
   addressesIn,
+  hasExplicitFileUriPath,
   parseFileUriForCopy,
   parseLocalPathForCopy,
   resolveMarkdownHref,
+  toFileUri,
   tokenizeLinkedText,
 } from "../web/src/linkify.ts";
 import { addressIn } from "../web/src/ovis/address.ts";
@@ -22,6 +24,26 @@ const linkSoupTokenArb = fc.constantFrom(
   "www.example.org/docs",
   "mailto:dev@example.com",
   "file:///home/dev/app.ts#L10-L20",
+  "@/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+  "~/notes.md:12:4",
+  "./src/foo.ts",
+  "../bar.ts:9",
+  "web/src/App.tsx:42",
+  "docs/guide.md#L10-L20",
+  "C:\\Users\\dev\\app.ts:10",
+  "@base-ui/react",
+  "/help",
+  "y/n",
+  "CI/CD",
+  "2027/01/02",
+  "//server/share/a.txt",
+  "/",
+  "@",
+  "~/",
+  "./",
+  "../",
+  "#L10-L20",
+  ":42:5",
   "javascript:alert(1)",
   "data:text/html,hi",
   "(", ")", "[", "]", "{", "}", "<", ">", ".", ",", ":", ";", "!", "?", "...", "…",
@@ -80,8 +102,17 @@ describe("linkify fast-check property invariants", () => {
           expect(text.slice(m.start, m.end)).toBe(m.raw);
           if (m.kind === "file") {
             expect(m.copyPath).toBeTruthy();
-            expect(resolveMarkdownHref(m.href, true)).toBe(`/__tunn_file?uri=${encodeURIComponent(m.href)}`);
             expect(resolveMarkdownHref(m.href, false)).toBeUndefined();
+            const resolvedWithCwd = toFileUri(m.href, "/home/dev/repo");
+            if (resolvedWithCwd !== null) {
+              expect(hasExplicitFileUriPath(resolvedWithCwd)).toBe(true);
+            }
+            const embedHref = resolveMarkdownHref(m.href, true, "/home/dev/repo");
+            if (embedHref !== undefined) {
+              expect(embedHref.startsWith("/__tunn_file?uri=")).toBe(true);
+              const decodedUri = decodeURIComponent(embedHref.slice("/__tunn_file?uri=".length));
+              expect(hasExplicitFileUriPath(decodedUri)).toBe(true);
+            }
           } else {
             expect(resolveMarkdownHref(m.href, false)).toBe(m.href);
             expect(resolveMarkdownHref(m.href, true)).toBe(m.href);
@@ -213,5 +244,46 @@ describe("linkify fast-check property invariants", () => {
       addressesIn(`https://a.kr/${odd.repeat(60_000)}x`);
     }
     expect(performance.now() - began).toBeLessThan(2_000);
+
+    // Linear-time regression guard for colon-delimited runs (no O(N^2) prefix rescan)
+    const colonBegan = performance.now();
+    expect(addressesIn(`${"a:".repeat(30_000)}/`)).toEqual([]);
+    expect(addressesIn(":/".repeat(30_000))).toEqual([]);
+    const pathListMatches = addressesIn("/usr/local/bin:".repeat(5_000));
+    expect(pathListMatches).toHaveLength(5_000);
+    expect(performance.now() - colonBegan).toBeLessThan(200);
+  });
+
+  it("every emitted embed /__tunn_file?uri=... decodes to a valid file:// URI with explicit authority + path across arbitrary path soup and cwd values", () => {
+    const cwdArb = fc.constantFrom<string | null>(
+      null,
+      "",
+      "/home/dev/repo",
+      "/",
+      "~/work/project",
+      "~",
+      "C:\\Users\\dev\\repo",
+      "/C:/Users/dev/repo",
+    );
+
+    fc.assert(
+      fc.property(fc.oneof(fc.string({ maxLength: 160 }), linkSoupArb), cwdArb, fc.boolean(), (text, cwd, cut) => {
+        const segments = tokenizeLinkedText(text, cut, cwd);
+        expect(segments.map((s) => s.raw).join("")).toBe(text);
+
+        for (const seg of segments) {
+          if (seg.kind !== "file") continue;
+          const fileUri = toFileUri(seg.href, cwd);
+          if (fileUri !== null) {
+            expect(hasExplicitFileUriPath(fileUri)).toBe(true);
+            const encoded = `/__tunn_file?uri=${encodeURIComponent(fileUri)}`;
+            const decoded = decodeURIComponent(encoded.slice("/__tunn_file?uri=".length));
+            expect(decoded).toBe(fileUri);
+            expect(hasExplicitFileUriPath(decoded)).toBe(true);
+          }
+        }
+      }),
+      { seed: SEED + 10, numRuns: 350 },
+    );
   });
 });

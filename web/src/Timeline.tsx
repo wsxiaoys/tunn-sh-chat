@@ -4,7 +4,7 @@ import { copyText as copyToClipboard } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
 import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
-import { LinkedText } from "./LinkedText.tsx";
+import { LinkCwdProvider, LinkedText, useLinkCwd } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { Grows } from "./ovis/left-open.ts";
 import { NoteRow } from "./NoteRow.tsx";
@@ -685,9 +685,12 @@ export function TimelineList({
     Boolean(cleanRecap) &&
     !(lastEntry?.type === "note" && lastEntry.of === "recap" && lastEntry.text.trim() === cleanRecap);
 
+  const parentCwd = useLinkCwd();
+  const effectiveCwd = cwd?.trim() || parentCwd;
   const nowTick = Math.floor(nowMs / 30_000);
 
   return (
+    <LinkCwdProvider cwd={effectiveCwd}>
     <div className="timeline-inner" ref={innerRef}>
       {hiddenCount > 0 ? (
         <div className="show-earlier-wrap">
@@ -728,7 +731,7 @@ export function TimelineList({
             key={scopedKey}
             entries={block.entries}
             active={block.active}
-            cwd={cwd}
+            cwd={effectiveCwd}
             paneId={paneId}
             conversation={conversation}
             helperId={helperId}
@@ -738,7 +741,7 @@ export function TimelineList({
           <StandaloneEntry
             key={scopedKey}
             entry={block.entry}
-            cwd={cwd}
+            cwd={effectiveCwd}
             paneId={paneId}
             conversation={conversation}
             helperId={helperId}
@@ -793,5 +796,6 @@ export function TimelineList({
         />
       )}
     </div>
+    </LinkCwdProvider>
   );
 }

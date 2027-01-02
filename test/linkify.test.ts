@@ -2,8 +2,14 @@ import { describe, expect, it } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatEntry, ChatGoal, PendingQuestion } from "../src/types.ts";
-import { LinkedText } from "../web/src/LinkedText.tsx";
-import { addressesIn } from "../web/src/linkify.ts";
+import { LinkCwdProvider, LinkedText } from "../web/src/LinkedText.tsx";
+import {
+  addressesIn,
+  hasExplicitFileUriPath,
+  parseLocalPathForCopy,
+  toFileUri,
+} from "../web/src/linkify.ts";
+import { SubagentViewContent } from "../web/src/SubagentView.tsx";
 import { Markdown } from "../web/src/Markdown.tsx";
 import { GoingPopoverContent } from "../web/src/Going.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
@@ -465,5 +471,385 @@ describe("LinkedText and Chat View surface rendering", () => {
     expect(screenHtml).toContain(
       '<a href="https://auth.example.com/device?code=ABCD" target="_blank" rel="noopener noreferrer" class="auto-link">https://auth.example.com/device?code=ABCD</a>',
     );
+  });
+});
+
+
+describe("TUI-aligned plain-text file path detection & toFileUri", () => {
+  it("detects POSIX absolute, @-prefixed upload, ~/..., Windows, ./..., ../..., and bare multi-segment file paths", () => {
+    const samples: Array<[string, string, string, string]> = [
+      [
+        "Uploaded /home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png here",
+        "/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+        "/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+        "file:///home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+      ],
+      [
+        "Inspect @/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png please",
+        "@/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+        "/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+        "file:///home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png",
+      ],
+      [
+        "Check ~/notes.md and @~/docs/spec.md:12:4.",
+        "~/notes.md",
+        "~/notes.md",
+        "file://~/notes.md",
+      ],
+      [
+        "Open C:\\Users\\dev\\repo\\app.ts:10 now",
+        "C:\\Users\\dev\\repo\\app.ts:10",
+        "C:\\Users\\dev\\repo\\app.ts:10",
+        "file:///C:/Users/dev/repo/app.ts#L10",
+      ],
+      [
+        "Edit ./src/foo.ts or @./src/bar.ts",
+        "./src/foo.ts",
+        "./src/foo.ts",
+        "file:///home/dev/repo/src/foo.ts",
+      ],
+      [
+        "See ../shared/types.ts:9",
+        "../shared/types.ts:9",
+        "../shared/types.ts:9",
+        "file:///home/dev/shared/types.ts#L9",
+      ],
+      [
+        "Check web/src/App.tsx:42:5 for details",
+        "web/src/App.tsx:42:5",
+        "web/src/App.tsx:42:5",
+        "file:///home/dev/repo/web/src/App.tsx#L42:5",
+      ],
+      [
+        "Read docs/guide.md#L10-L20 and packages/wire/v1.ts:12:5.",
+        "docs/guide.md#L10-L20",
+        "docs/guide.md:10-20",
+        "file:///home/dev/repo/docs/guide.md#L10-L20",
+      ],
+      [
+        "Mention @src/App.tsx:10 in chat",
+        "@src/App.tsx:10",
+        "src/App.tsx:10",
+        "file:///home/dev/repo/src/App.tsx#L10",
+      ],
+      [
+        "Build src/Makefile or docker/Dockerfile",
+        "src/Makefile",
+        "src/Makefile",
+        "file:///home/dev/repo/src/Makefile",
+      ],
+      [
+        "Route src/pages/[id].tsx and src/app/(auth)/login.tsx",
+        "src/pages/[id].tsx",
+        "src/pages/[id].tsx",
+        "file:///home/dev/repo/src/pages/%5Bid%5D.tsx",
+      ],
+    ];
+
+    for (const [input, expectedRaw, expectedCopy, expectedUri] of samples) {
+      const matches = addressesIn(input, false, "/home/dev/repo");
+      expect(matches.length).toBeGreaterThanOrEqual(1);
+      const first = matches[0]!;
+      expect(first.kind).toBe("file");
+      expect(first.raw).toBe(expectedRaw);
+      expect(first.copyPath).toBe(expectedCopy);
+      expect(first.href).toBe(expectedUri);
+      expect(hasExplicitFileUriPath(first.href)).toBe(true);
+    }
+
+    // Check second matches in multi-path samples
+    const multiAt = addressesIn("Check ~/notes.md and @~/docs/spec.md:12:4.");
+    expect(multiAt.map((m) => [m.raw, m.copyPath, m.href])).toEqual([
+      ["~/notes.md", "~/notes.md", "file://~/notes.md"],
+      ["@~/docs/spec.md:12:4", "~/docs/spec.md:12:4", "file://~/docs/spec.md#L12:4"],
+    ]);
+
+    const multiRel = addressesIn("Read docs/guide.md#L10-20 and packages/wire/v1.ts:12:5.", false, "/repo");
+    expect(multiRel.map((m) => [m.raw, m.copyPath, m.href])).toEqual([
+      ["docs/guide.md#L10-20", "docs/guide.md:10-20", "file:///repo/docs/guide.md#L10-L20"],
+      ["packages/wire/v1.ts:12:5", "packages/wire/v1.ts:12:5", "file:///repo/packages/wire/v1.ts#L12:5"],
+    ]);
+  });
+
+  it("handles CJK boundaries, surrounding brackets, colons, and function-call wrappers around file paths", () => {
+    expect(
+      addressesIn("查看@/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png吧").map((m) => m.raw),
+    ).toEqual(["@/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png"]);
+    expect(addressesIn("打开web/src/App.tsx:42测试").map((m) => m.raw)).toEqual([
+      "web/src/App.tsx:42",
+    ]);
+    expect(addressesIn("See (web/src/App.tsx:42) and [docs/guide.md#L10-L20].").map((m) => m.raw)).toEqual([
+      "web/src/App.tsx:42",
+      "docs/guide.md#L10-L20",
+    ]);
+    expect(addressesIn("error:/home/dev/app.go:10: failed").map((m) => m.raw)).toEqual([
+      "/home/dev/app.go:10",
+    ]);
+    expect(addressesIn("open(/home/dev/app.ts) and readFile(web/src/App.tsx:42)").map((m) => m.raw)).toEqual([
+      "/home/dev/app.ts",
+      "web/src/App.tsx:42",
+    ]);
+  });
+
+  it("rejects slash commands, ordinary slash prose, dates, emails, scoped npm packages, UNC/device paths, templates, and URL inner paths", () => {
+    const rejected = [
+      "/help",
+      "/model",
+      "/clear",
+      "/compact",
+      "y/n",
+      "CI/CD",
+      "dark/light",
+      "and/or",
+      "read/write",
+      "input/output",
+      "foo/bar",
+      "2027/01/02",
+      "1/2",
+      "100/200",
+      "2027/01/02:10:30",
+      "HTTP/1.1",
+      "TLS/1.3",
+      "v1.0/v2.0",
+      "user@example.com",
+      "user@example.com/foo.ts",
+      "foo@/home/dev/a.ts",
+      "@base-ui/react",
+      "@types/node",
+      "@base-ui/react/dialog",
+      "//server/share/a.txt",
+      "\\\\server\\share\\a.txt",
+      "\\\\?\\C:\\foo\\bar.ts",
+      "\\\\.\\pipe\\foo.txt",
+      "\\??\\C:\\foo\\bar.ts",
+      "/home/dev/$USER/foo.ts",
+      "/home/dev/${DIR}/foo.ts",
+      "/home/dev/{id}/foo.ts",
+      "/home/dev/<name>/foo.ts",
+      "/home/dev/%s/foo.ts",
+      "/home/dev/foo.ts...",
+      "/home/dev/foo.ts…",
+      "web/src/App.tsx:42...",
+      "git@github.com:org/repo.ts",
+      "ftp://host:21/dir/file.ts",
+      "https://example.com/{id}/src/app.ts",
+      "./",
+      "../",
+      "~/",
+      "C:\\",
+    ];
+
+    for (const sample of rejected) {
+      expect(addressesIn(sample, false, "/home/dev/repo")).toEqual([]);
+    }
+
+    // URL always takes precedence over file-path matching
+    const urlOnly = addressesIn("Visit https://example.com/src/app.ts today", false, "/home/dev/repo");
+    expect(urlOnly).toHaveLength(1);
+    expect(urlOnly[0]!.kind).toBe("url");
+    expect(urlOnly[0]!.raw).toBe("https://example.com/src/app.ts");
+  });
+
+  it("resolves toFileUri across POSIX, ~/, Windows drive, and relative cwd modes and returns null when cwd is missing", () => {
+    expect(toFileUri("/a/b.ts:12:4")).toBe("file:///a/b.ts#L12:4");
+    expect(toFileUri("~/a/b.png")).toBe("file://~/a/b.png");
+    expect(toFileUri("C:\\dir\\file.ts:10")).toBe("file:///C:/dir/file.ts#L10");
+    expect(toFileUri("@/home/dev/.cache/tunn.sh/uploads/shot.png")).toBe(
+      "file:///home/dev/.cache/tunn.sh/uploads/shot.png",
+    );
+    expect(toFileUri("./foo.ts", "/home/dev/repo")).toBe("file:///home/dev/repo/foo.ts");
+    expect(toFileUri("../bar.ts:42", "/home/dev/repo")).toBe("file:///home/dev/bar.ts#L42");
+    expect(toFileUri("src/App.tsx:42:5", "~/my-repo")).toBe("file://~/my-repo/src/App.tsx#L42:5");
+    expect(toFileUri("src\\App.tsx:42", "C:\\Users\\dev\\repo")).toBe(
+      "file:///C:/Users/dev/repo/src/App.tsx#L42",
+    );
+    expect(toFileUri("src/pages/[id].tsx#L10-L20", "/repo")).toBe(
+      "file:///repo/src/pages/%5Bid%5D.tsx#L10-L20",
+    );
+
+    // Missing cwd or escaping above ~ must return null (never emit broken relative URI)
+    expect(toFileUri("src/App.tsx:42")).toBeNull();
+    expect(toFileUri("src/App.tsx:42", "")).toBeNull();
+    expect(toFileUri("src/App.tsx:42", null)).toBeNull();
+    expect(toFileUri("../../escape.ts", "~/repo")).toBeNull();
+    expect(toFileUri("//server/share/a.txt")).toBeNull();
+    expect(toFileUri("\\\\?\\C:\\foo\\bar.ts")).toBeNull();
+  });
+
+  it("renders LinkCwdProvider-resolved /__tunn_file links in embed mode and FileLinkChip in desktop mode across surfaces", () => {
+    const sampleText =
+      "Check @/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png, ~/notes.md, and src/App.tsx:42";
+
+    // Embed WITH cwd resolves all three to valid /__tunn_file?uri=file://... links
+    const embedWithCwd = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/repo" },
+        React.createElement(LinkedText, { text: sampleText, embed: true }),
+      ),
+    );
+    expect(embedWithCwd).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png")}"`,
+    );
+    expect(embedWithCwd).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file://~/notes.md")}"`,
+    );
+    expect(embedWithCwd).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/repo/src/App.tsx#L42")}"`,
+    );
+
+    // Embed WITHOUT cwd keeps absolute + ~/ links working while leaving relative path plain text
+    const embedNoCwd = renderToStaticMarkup(
+      React.createElement(LinkedText, { text: sampleText, embed: true }),
+    );
+    expect(embedNoCwd).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png")}"`,
+    );
+    expect(embedNoCwd).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file://~/notes.md")}"`,
+    );
+    expect(embedNoCwd).not.toContain(encodeURIComponent("src/App.tsx"));
+    expect(embedNoCwd).toContain("and src/App.tsx:42");
+
+    // Desktop renders clean FileLinkChip with stripped @ and preserved line anchor even without cwd
+    const desktopHtml = renderToStaticMarkup(
+      React.createElement(LinkedText, { text: sampleText, embed: false }),
+    );
+    expect(desktopHtml).not.toContain("/__tunn_file");
+    expect(desktopHtml).toContain(
+      'data-file-path="/home/dev/.cache/tunn.sh/uploads/2027-01-02/shot.png"',
+    );
+    expect(desktopHtml).toContain('data-file-path="~/notes.md"');
+    expect(desktopHtml).toContain('data-file-path="src/App.tsx:42"');
+
+    // SubagentViewContent uses helper pane cwd (and falls back to parent LinkCwdProvider cwd)
+    const subagentHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/parent-repo" },
+        React.createElement(SubagentViewContent, {
+          paneId: "p1",
+          task: { id: "h1", title: "Helper", state: "done", began: 1_798_790_399_000, ended: 1_798_790_400_000 },
+          loading: false,
+          embed: true,
+          onBack: () => {},
+          data: {
+            pane: {
+              id: "p1",
+              app: "tmux",
+              title: "Helper",
+              cwd: "/home/dev/helper-worktree",
+              cwd_label: "helper-worktree",
+              workspace: "ws",
+              workspace_label: "ws",
+              active: true,
+              status: "done",
+              has_transcript: true,
+              agent: null,
+            },
+            from: "record",
+            entries: [
+              {
+                id: "e1",
+                type: "text",
+                at: 1_798_790_400_000,
+                text: "Edited src/helper.ts:15",
+              },
+            ],
+            conversation: "c1",
+            fresh: true,
+            before: null,
+            after: null,
+            question: null,
+            updated_at: 1_798_790_400_000,
+          },
+        }),
+      ),
+    );
+    expect(subagentHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/helper-worktree/src/helper.ts#L15")}"`,
+    );
+  });
+
+  it("falls back to parent LinkCwdProvider cwd when SubagentViewContent or TimelineList receives empty cwd", () => {
+    const emptySubagentHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/parent-repo" },
+        React.createElement(SubagentViewContent, {
+          paneId: "p1",
+          task: { id: "h2", title: "Helper Empty Cwd", state: "done", began: 1_798_790_399_000, ended: 1_798_790_400_000 },
+          loading: false,
+          embed: true,
+          onBack: () => {},
+          data: {
+            pane: {
+              id: "p1",
+              app: "tmux",
+              title: "Helper",
+              cwd: "",
+              cwd_label: "",
+              workspace: "ws",
+              workspace_label: "ws",
+              active: true,
+              status: "done",
+              has_transcript: true,
+              agent: null,
+            },
+            from: "record",
+            entries: [
+              {
+                id: "e1",
+                type: "text",
+                at: 1_798_790_400_000,
+                text: "Updated src/fallback.ts:21",
+              },
+            ],
+            conversation: "c1",
+            fresh: true,
+            before: null,
+            after: null,
+            question: null,
+            updated_at: 1_798_790_400_000,
+          },
+        }),
+      ),
+    );
+    expect(emptySubagentHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/parent-repo/src/fallback.ts#L21")}"`,
+    );
+
+    const emptyTimelineHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/parent-repo" },
+        React.createElement(TimelineList, {
+          entries: [
+            {
+              id: "e2",
+              type: "text",
+              at: 1_798_790_400_000,
+              text: "Check web/src/Timeline.tsx:689",
+            },
+          ],
+          status: "idle",
+          paneId: "p1",
+          conversation: "c1",
+          cwd: "",
+          embed: true,
+        }),
+      ),
+    );
+    expect(emptyTimelineHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/parent-repo/web/src/Timeline.tsx#L689")}"`,
+    );
+  });
+
+  it("strips leading @ in parseLocalPathForCopy consistently with toFileUri while rejecting unsafe targets", () => {
+    expect(parseLocalPathForCopy("@/home/dev/shot.png")).toBe("/home/dev/shot.png");
+    expect(parseLocalPathForCopy("@/home/dev/app.ts#L10-L20")).toBe("/home/dev/app.ts:10-20");
+    expect(parseLocalPathForCopy("@//server/share/a.png")).toBeNull();
+    expect(parseLocalPathForCopy("@javascript:alert(1)/a.png")).toBeNull();
+    expect(parseLocalPathForCopy("@base-ui/react")).toBeNull();
   });
 });
