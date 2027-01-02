@@ -33,7 +33,7 @@ const HARNESS_ALIASES: Readonly<Record<string, readonly string[]>> = {
 };
 
 function stripTrailingSlashes(path: string): string {
-  if (path === "/") return "/";
+  if (/^\/+$/.test(path)) return "/";
   return path.replace(/\/+$/, "");
 }
 
@@ -102,6 +102,7 @@ export function collectRecentDirectories(
     if (pane.id !== activePaneId) ordered.push(pane);
   }
 
+  if (limit <= 0) return [];
   const seen = new Set<string>();
   const result: RecentDirectoryOption[] = [];
   for (const pane of ordered) {
