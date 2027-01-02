@@ -63,6 +63,8 @@ const COMMANDS_CACHE_TTL_MS = 30_000;
 const MAX_COMMANDS_CACHE = 64;
 const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
+const DEFAULT_POST_SUBMIT_SETTLE_STEP_MS = 40;
+const DEFAULT_POST_SUBMIT_SETTLE_MAX_MS = 600;
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_UPLOAD_BASENAME = 120;
 const MAX_UPLOAD_COLLISION_ATTEMPTS = 100;
@@ -81,6 +83,8 @@ export interface ChatServiceOptions {
   resolveAgent?: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   modelPollMs?: number;
   modelPollMax?: number;
+  postSubmitSettleStepMs?: number;
+  postSubmitSettleMaxMs?: number;
   uploadRootDir?: string;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
@@ -1543,6 +1547,56 @@ function extractAgyFooterRight(screen: string): string | null {
   return right && right.length > 0 ? right : null;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchAgyOrchestratorSubModel(
+  subModel: string,
+  orchestratorModels: readonly ModelChoiceItem[],
+): { model: { id: string; name: string }; effort: null } | null {
+  const trimmedSub = subModel.trim();
+  if (!trimmedSub) return null;
+
+  const qualified: Array<{ candidate: ModelChoiceItem; qualifier: string }> = [];
+  for (const candidate of orchestratorModels) {
+    const qMatch = /^orchestrator\s*\(([^)]+)\)$/i.exec(candidate.name.trim());
+    const qualifier = qMatch?.[1]?.trim();
+    if (qualifier) {
+      qualified.push({ candidate, qualifier });
+    }
+  }
+  qualified.sort((a, b) => b.qualifier.length - a.qualifier.length);
+
+  for (const { candidate, qualifier } of qualified) {
+    const wordRe = new RegExp(`(?:^|[^\\w])${escapeRegExp(qualifier)}(?=$|[^\\w])`, "i");
+    if (wordRe.test(trimmedSub)) {
+      return { model: { id: candidate.id, name: candidate.name }, effort: null };
+    }
+  }
+
+  for (const candidate of orchestratorModels) {
+    if (candidate.name.trim().toLowerCase() === trimmedSub.toLowerCase()) {
+      return { model: { id: candidate.id, name: candidate.name }, effort: null };
+    }
+  }
+
+  const firstToken = trimmedSub.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+  if (!AGY_EFFORT_LEVELS.has(firstToken)) {
+    const literalOrchestrator = orchestratorModels.find((candidate) =>
+      /^orchestrator$/i.test(candidate.name.trim()),
+    );
+    if (literalOrchestrator) {
+      return {
+        model: { id: literalOrchestrator.id, name: literalOrchestrator.name },
+        effort: null,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function readAgyNoEffortFooterModel(
   screen: string,
   models: readonly ModelChoiceItem[],
@@ -1552,6 +1606,17 @@ export function readAgyNoEffortFooterModel(
   if (!right) return null;
   const stripped = right.replace(/^[a-z][a-z-]* · /, "").trim();
   if (!stripped) return null;
+
+  const orchestratorModels = models.filter((candidate) =>
+    /^orchestrator(?:\b|\s*\()/i.test(candidate.name.trim()),
+  );
+  const segments = stripped
+    .split(/\s*·\s*/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (segments.length >= 2 && /^orchestrator$/i.test(segments[0]!)) {
+    return matchAgyOrchestratorSubModel(segments[1]!, orchestratorModels);
+  }
 
   const sorted = [...models].sort((a, b) => b.name.length - a.name.length);
   for (const candidate of sorted) {
@@ -1571,6 +1636,18 @@ export function readAgyNoEffortFooterModel(
     if (stripped.startsWith(`${name} `)) {
       return { model: { id: candidate.id, name: candidate.name }, effort: null };
     }
+  }
+
+  if (
+    segments.length === 1 &&
+    /^orchestrator(?:\s|$)/i.test(stripped) &&
+    orchestratorModels.length === 1
+  ) {
+    const onlyOrchestrator = orchestratorModels[0]!;
+    return {
+      model: { id: onlyOrchestrator.id, name: onlyOrchestrator.name },
+      effort: null,
+    };
   }
   return null;
 }
@@ -1827,6 +1904,8 @@ export class ChatService {
   readonly #resolveAgent: (tab: MuxerTab) => { info: AgentInfo | null; agent: Agent | undefined };
   readonly #modelPollMs: number;
   readonly #modelPollMax: number;
+  readonly #postSubmitSettleStepMs: number;
+  readonly #postSubmitSettleMaxMs: number;
   readonly #uploadRootDir: string;
   readonly #now: () => Date;
   readonly #sleep: (ms: number) => Promise<void>;
@@ -1855,6 +1934,10 @@ export class ChatService {
     this.#resolveAgent = options.resolveAgent ?? identifyAgent;
     this.#modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
     this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
+    this.#postSubmitSettleStepMs =
+      options.postSubmitSettleStepMs ?? DEFAULT_POST_SUBMIT_SETTLE_STEP_MS;
+    this.#postSubmitSettleMaxMs =
+      options.postSubmitSettleMaxMs ?? DEFAULT_POST_SUBMIT_SETTLE_MAX_MS;
     this.#uploadRootDir = resolveUploadRootDir(options.uploadRootDir);
     this.#now = options.now ?? (() => new Date());
     this.#sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
@@ -3343,10 +3426,18 @@ export class ChatService {
       try {
         await this.#muxer.sendInput(tabId, { text: preparedText, submit: true });
         this.#recordSentAt(tabId);
-        return { ok: true };
       } catch (error) {
         throw this.#mapMuxerError(error);
       }
+      if (
+        !muxerAutoSubmitsText &&
+        agent &&
+        screen.trim().length > 0 &&
+        (agent.input || agent.typed)
+      ) {
+        await this.#waitForPostSubmitClear(tabId, agent, preparedText);
+      }
+      return { ok: true };
     }
 
     // Two-phase send: paste text -> wait/verify/handle completion list -> send submit or queue key
@@ -3590,19 +3681,29 @@ export class ChatService {
     }
 
     // 8. Final submit or queue key
+    const canWaitForPostSubmitClear =
+      !muxerAutoSubmitsText &&
+      Boolean(agent && (agent.input || agent.typed)) &&
+      (beforeScreen.trim().length > 0 || currentScreen.trim().length > 0);
     if (queueKeySpec) {
       await this.#sendKeySpec(tabId, queueKeySpec);
       this.#recordSentAt(tabId);
+      if (canWaitForPostSubmitClear && agent) {
+        await this.#waitForPostSubmitClear(tabId, agent, preparedText);
+      }
       return { ok: true, queued: true };
     }
 
     try {
       await this.#muxer.sendInput(tabId, { keys: ["Enter"] });
       this.#recordSentAt(tabId);
-      return { ok: true };
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    if (canWaitForPostSubmitClear && agent) {
+      await this.#waitForPostSubmitClear(tabId, agent, preparedText);
+    }
+    return { ok: true };
     });
   }
 
@@ -3829,6 +3930,63 @@ export class ChatService {
     return [];
   }
 
+  async #waitForPostSubmitClear(
+    tabId: string,
+    agent: Agent,
+    preparedText: string,
+  ): Promise<void> {
+    const maxMs = Math.max(0, this.#postSubmitSettleMaxMs);
+    if (maxMs === 0) return;
+    const stepMs = Math.max(1, this.#postSubmitSettleStepMs);
+    const maxPolls = Math.ceil(maxMs / stepMs);
+
+    for (let poll = 0; ; poll++) {
+      let pollScreen: string;
+      try {
+        pollScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
+      } catch (error) {
+        if (
+          error instanceof MuxerClientError &&
+          (error.kind === "offline" || error.kind === "not_found")
+        ) {
+          return;
+        }
+        if (poll >= maxPolls) return;
+        await this.#sleep(stepMs);
+        continue;
+      }
+
+      if (pollScreen.trim().length > 0) {
+        const normScreen = normalizeScreenForAgent(agent, pollScreen);
+        if (agent.input) {
+          try {
+            if (agent.input(normScreen) !== "draft") {
+              return;
+            }
+          } catch {
+            // ignore transient parse error
+          }
+        }
+        if (agent.typed) {
+          try {
+            const shown = agent.typed(normScreen);
+            if (shown !== null && !matchesPastedText(shown, preparedText)) {
+              return;
+            }
+            if (shown === null && !agent.input) {
+              return;
+            }
+          } catch {
+            // ignore transient parse error
+          }
+        }
+      }
+
+      if (poll >= maxPolls) return;
+      await this.#sleep(stepMs);
+    }
+  }
+
   async #resolveRuns(
     tabId: string,
     conversation: string | null,
@@ -3841,7 +3999,8 @@ export class ChatService {
     const saved = this.#confirmedModelByTab.get(tabId);
     if (!saved) return merged;
 
-    if (saved.conversation !== conversation) {
+    const freshTransition = saved.conversation === null && conversation !== null;
+    if (saved.conversation !== conversation && !freshTransition) {
       this.#confirmedModelByTab.delete(tabId);
       return merged;
     }
@@ -3860,6 +4019,8 @@ export class ChatService {
     if (hasLiveScreenModel) {
       if (!sameModelChoice(merged, saved, models)) {
         this.#confirmedModelByTab.delete(tabId);
+      } else if (freshTransition) {
+        saved.conversation = conversation;
       }
       return merged;
     }
@@ -3872,6 +4033,10 @@ export class ChatService {
     ) {
       this.#confirmedModelByTab.delete(tabId);
       return merged;
+    }
+
+    if (freshTransition) {
+      saved.conversation = conversation;
     }
 
     return extractRuns({

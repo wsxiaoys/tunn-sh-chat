@@ -114,6 +114,52 @@ export function paneAgentCacheKey(
   return `${paneId}:${agentId ?? ""}`;
 }
 
+export type DraftConflictsByPane = Record<string, DraftConflictState>;
+
+export function getPaneDraftConflict(
+  map: DraftConflictsByPane,
+  paneId: string | null | undefined,
+): DraftConflictState | null {
+  if (!paneId) return null;
+  return map[paneId] ?? null;
+}
+
+export function setPaneDraftConflict(
+  map: DraftConflictsByPane,
+  paneId: string,
+  conflict: DraftConflictState | null,
+): DraftConflictsByPane {
+  if (!conflict) {
+    if (!(paneId in map)) return map;
+    const next = { ...map };
+    delete next[paneId];
+    return next;
+  }
+  return { ...map, [paneId]: conflict };
+}
+
+export function clearPaneDraftConflictByPendingId(
+  map: DraftConflictsByPane,
+  pendingId: string,
+  paneId?: string | null,
+): DraftConflictsByPane {
+  if (paneId) {
+    const existing = map[paneId];
+    if (!existing || existing.pendingId !== pendingId) return map;
+    const next = { ...map };
+    delete next[paneId];
+    return next;
+  }
+  let next: DraftConflictsByPane | null = null;
+  for (const [id, conflict] of Object.entries(map)) {
+    if (conflict.pendingId === pendingId) {
+      if (!next) next = { ...map };
+      delete next[id];
+    }
+  }
+  return next ?? map;
+}
+
 export function resolveDismissDraftConflict(params: {
   conflict: DraftConflictState | null;
   pendingMessages: readonly PendingMessage[];
@@ -322,7 +368,8 @@ export function App() {
   const [actionBusyPaneId, setActionBusyPaneId] = useState<string | null>(null);
   const [readNowBusyPaneId, setReadNowBusyPaneId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [draftConflict, setDraftConflict] = useState<DraftConflictState | null>(null);
+  const [draftConflictsByPane, setDraftConflictsByPane] = useState<DraftConflictsByPane>({});
+  const activeDraftConflict = getPaneDraftConflict(draftConflictsByPane, route.paneId);
   const [showJump, setShowJump] = useState(false);
   const [hasNewOutput, setHasNewOutput] = useState(false);
 
@@ -356,7 +403,6 @@ export function App() {
     );
     setActiveHelper(null);
     setActionError(null);
-    setDraftConflict(null);
     setModelError(null);
     setShowJump(false);
     setHasNewOutput(false);
@@ -1252,17 +1298,21 @@ export function App() {
         if (!res.ok) {
           const err = (await res.json().catch(() => ({}))) as Partial<ApiErrorResponse>;
           const errMsg = err.error ?? `Failed to send (${res.status})`;
-          if (err.code === "draft" && activePaneIdRef.current === paneId) {
-            setDraftConflict({
-              pendingId,
-              text,
-              terminalDraft: err.draft ?? "",
-            });
+          if (err.code === "draft") {
+            setDraftConflictsByPane((prev) =>
+              setPaneDraftConflict(prev, paneId, {
+                pendingId,
+                text,
+                terminalDraft: err.draft ?? "",
+              }),
+            );
           }
           setPendingMessages((prev) => markPendingFailed(prev, pendingId, errMsg));
           return;
         }
-        setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
+        setDraftConflictsByPane((prev) =>
+          clearPaneDraftConflictByPendingId(prev, pendingId, paneId),
+        );
         setPendingMessages((prev) => markPendingQueued(prev, pendingId, Date.now()));
       } catch (error) {
         const message = error instanceof Error ? error.message : "Failed to send";
@@ -1294,7 +1344,7 @@ export function App() {
     setDraft("");
     writeStoredDraft(paneId, "", draftsRef.current);
     setActionError(null);
-    setDraftConflict(null);
+    setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
     setPendingMessages((prev) => [...prev, pending]);
 
     scrollAnchorRef.current.stuck = true;
@@ -1318,7 +1368,9 @@ export function App() {
       const entries = chat?.pane.id === target.paneId ? chat.entries : [];
       const conversation = chat?.pane.id === target.paneId ? chat.conversation : null;
       setActionError(null);
-      setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
+      setDraftConflictsByPane((prev) =>
+        clearPaneDraftConflictByPendingId(prev, pendingId, target.paneId),
+      );
       setPendingMessages((prev) => markPendingRetrying(prev, pendingId, entries));
       void transmitPending(target.paneId, target.id, target.text, { conversation });
     },
@@ -1326,13 +1378,13 @@ export function App() {
   );
 
   const handleOverrideDraft = useCallback(() => {
-    const conflict = draftConflict;
+    const conflict = activeDraftConflict;
     const paneId = route.paneId;
     if (!conflict || !paneId) return;
     const entries = chat?.pane.id === paneId ? chat.entries : [];
     const conversation = chat?.pane.id === paneId ? chat.conversation : null;
     const overValue = conflict.terminalDraft || true;
-    setDraftConflict(null);
+    setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
     setActionError(null);
     if (conflict.pendingId && pendingMessages.some((m) => m.id === conflict.pendingId)) {
       setPendingMessages((prev) => markPendingRetrying(prev, conflict.pendingId!, entries));
@@ -1348,28 +1400,28 @@ export function App() {
         over: overValue,
       });
     }
-  }, [draftConflict, route.paneId, chat, pendingMessages, transmitPending]);
+  }, [activeDraftConflict, route.paneId, chat, pendingMessages, transmitPending]);
 
   const handleDismissPending = useCallback((pendingId: string) => {
-    setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
+    setDraftConflictsByPane((prev) => clearPaneDraftConflictByPendingId(prev, pendingId));
     setPendingMessages((prev) => dismissPendingMessage(prev, pendingId));
   }, []);
 
   const handleDismissDraftConflict = useCallback(() => {
-    const conflict = draftConflict;
-    if (!conflict) return;
-    setDraftConflict(null);
+    const conflict = activeDraftConflict;
+    const paneId = route.paneId;
+    if (!conflict || !paneId) return;
+    setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
     if (conflict.pendingId) {
       setPendingMessages((prev) => dismissPendingMessage(prev, conflict.pendingId!));
     }
-    const paneId = route.paneId;
-    if (paneId && draftRef.current.trim().length === 0 && conflict.text.length > 0) {
+    if (draftRef.current.trim().length === 0 && conflict.text.length > 0) {
       draftRef.current = conflict.text;
       sendTickGuardRef.current = null;
       setDraft(conflict.text);
       writeStoredDraft(paneId, conflict.text, draftsRef.current);
     }
-  }, [draftConflict, route.paneId]);
+  }, [activeDraftConflict, route.paneId]);
 
   const handleReadNow = useCallback(async () => {
     const targetPaneId = route.paneId;
@@ -1778,7 +1830,7 @@ export function App() {
                     embed={route.embed}
                     scrollContainerRef={timelineRef}
                     pendingMessages={activePending}
-                    draftConflictPendingId={draftConflict?.pendingId ?? null}
+                    draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
                     onRetryPending={handleRetryPending}
                     onDismissPending={handleDismissPending}
                     hasMoreBefore={Boolean(chat?.before)}
@@ -1861,7 +1913,7 @@ export function App() {
               asidesCount={chat?.asides ?? 0}
               scrolledUp={Boolean(chat?.scrolled_up)}
               beside={Boolean(chat?.beside)}
-              draftConflict={draftConflict}
+              draftConflict={activeDraftConflict}
               commands={slashCommands}
               models={modelsInfo.models}
               modelsKeeps={Boolean(modelsInfo.keeps)}

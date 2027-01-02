@@ -352,11 +352,16 @@ describe("sendMessage safety guards & terminal input verification", () => {
     let readsAfterPaste = 0;
     const origGetScreen = muxer.getScreen.bind(muxer);
     let pasted = false;
-    muxer.onSendInput = (_id, req) => {
+    let entered = false;
+    muxer.onSendInput = (id, req) => {
       if (req.text) pasted = true;
+      if (req.keys?.includes("Enter")) {
+        entered = true;
+        muxer.screens[id] = beforeWorking;
+      }
     };
     muxer.getScreen = async (id: string) => {
-      if (pasted) {
+      if (pasted && !entered) {
         readsAfterPaste++;
         if (readsAfterPaste >= 3) {
           muxer.screens[id] = afterWorking;
