@@ -443,7 +443,7 @@ describe("Wave 7 Fix 2: post-submit prompt-clear settle inside #withTabInputLock
     expect(postSubmitCalls).toBe(4);
   });
 
-  it("stops post-submit settle early when agent.typed changes to different text even if input stays draft", async () => {
+  it("stops post-submit settle early when agent.typed changes to different text on typed-only agents without agent.input", async () => {
     const realAgy = agentOf("agy")!;
     const tab = makeTab("p-new-draft");
     let currentScreen = makeAgyScreen(
@@ -484,7 +484,7 @@ describe("Wave 7 Fix 2: post-submit prompt-clear settle inside #withTabInputLock
       },
     };
 
-    const stubAgy: Agent = { ...realAgy, records: undefined };
+    const stubAgy = { ...realAgy, input: undefined, records: undefined } as unknown as Agent;
     const service = new ChatService(muxer, {
       postSubmitSettleStepMs: 10,
       postSubmitSettleMaxMs: 200,

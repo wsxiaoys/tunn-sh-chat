@@ -213,6 +213,10 @@ export function reconcilePendingMessages(
     let matchedIndex = -1;
 
     if (msg.state === "failed") {
+      // On conversation reset or fresh empty session, drop stale failures from the previous session.
+      if (conversationChanged || freshEmpty) {
+        continue;
+      }
       // Reconcile a failed pending message only if an exact normalized text match
       // lands as a new user entry at/after baseline with a compatible timestamp.
       for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
