@@ -251,7 +251,8 @@ export function resolveFolderNewTabTarget(params: {
 
 /**
  * Builds the `POST /api/panes` request payload for `NewPaneModal`, honoring an
- * explicit `targetWorkspace` when launched from a workspace or folder group header.
+ * optional explicit `workspaceInput` override first, then `targetWorkspace`
+ * when launched from a workspace or folder group header, then `referencePane.workspace`.
  */
 export function buildCreatePaneRequest(params: {
   cwdInput: string;
@@ -260,6 +261,7 @@ export function buildCreatePaneRequest(params: {
   prompt: string;
   activePane: PaneSummary | null;
   targetWorkspace?: WorkspaceNewTabTarget | null;
+  workspaceInput?: string;
 }): CreatePaneRequest {
   const referencePane = params.targetWorkspace?.referencePane ?? params.activePane;
   const cleanCwd =
@@ -267,7 +269,9 @@ export function buildCreatePaneRequest(params: {
     expandTildePath(params.targetWorkspace?.cwd ?? "", params.home);
   const cleanHarness = params.harness.trim();
   const cleanPrompt = cleanHarness ? params.prompt.trim() : "";
+  const explicitWorkspace = params.workspaceInput?.trim() ?? "";
   const workspace =
+    explicitWorkspace ||
     params.targetWorkspace?.workspace?.trim() ||
     referencePane?.workspace?.trim() ||
     "";

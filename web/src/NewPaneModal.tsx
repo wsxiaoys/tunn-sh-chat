@@ -1,5 +1,5 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { type ReactNode, type RefObject, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   CreatePaneResponse,
   HarnessInfo,
@@ -39,6 +39,7 @@ export interface NewPaneModalContentProps {
   targetWorkspace?: WorkspaceNewTabTarget | null;
   harness: string;
   cwdInput: string;
+  workspaceInput: string;
   prompt: string;
   submitting: boolean;
   error: string | null;
@@ -46,6 +47,7 @@ export interface NewPaneModalContentProps {
   promptInputRef?: RefObject<HTMLTextAreaElement | null>;
   onChangeHarness: (next: string) => void;
   onChangeCwd: (next: string) => void;
+  onChangeWorkspace: (next: string) => void;
   onChangePrompt: (next: string) => void;
   onClose: () => void;
   titleSlot?: ReactNode;
@@ -61,6 +63,7 @@ export function NewPaneModalContent({
   targetWorkspace,
   harness,
   cwdInput,
+  workspaceInput,
   prompt,
   submitting,
   error,
@@ -68,6 +71,7 @@ export function NewPaneModalContent({
   promptInputRef,
   onChangeHarness,
   onChangeCwd,
+  onChangeWorkspace,
   onChangePrompt,
   onClose,
   titleSlot,
@@ -75,10 +79,14 @@ export function NewPaneModalContent({
   cancelButtonSlot,
 }: NewPaneModalContentProps) {
   const cwdInputId = useId();
+  const workspaceInputId = useId();
   const promptInputId = useId();
 
   const referencePane = targetWorkspace?.referencePane ?? activePane;
-  const workspaceLabel = targetWorkspace?.workspaceLabel?.trim() || "";
+  const trimmedWorkspaceInput = workspaceInput.trim();
+  const workspaceOverrideActive = trimmedWorkspaceInput.length > 0;
+  const targetWorkspaceLabel = targetWorkspace?.workspaceLabel?.trim() || "";
+  const headerWorkspaceLabel = trimmedWorkspaceInput || targetWorkspaceLabel;
 
   const recentDirs = useMemo(
     () => collectRecentDirectories(panes, home, referencePane?.id ?? null),
@@ -94,13 +102,16 @@ export function NewPaneModalContent({
       <div className="new-pane-header">
         <div className="new-pane-heading">
           {titleSlot ?? <h2 className="new-pane-title">New tab</h2>}
-          {workspaceLabel && (
+          {headerWorkspaceLabel && (
             <>
               <span className="new-pane-header-sep" aria-hidden="true">
                 ·
               </span>
-              <span className="new-pane-workspace" title={workspaceLabel}>
-                {workspaceLabel}
+              <span
+                className={`new-pane-workspace${workspaceOverrideActive ? " new-pane-workspace-override" : ""}`}
+                title={headerWorkspaceLabel}
+              >
+                {headerWorkspaceLabel}
               </span>
             </>
           )}
@@ -187,6 +198,30 @@ export function NewPaneModalContent({
 
         <div className="new-pane-field">
           <div className="new-pane-label-row">
+            <label htmlFor={workspaceInputId} className="new-pane-label">
+              Workspace
+            </label>
+            <span className="new-pane-hint">
+              {workspaceOverrideActive
+                ? "New or existing workspace"
+                : "Optional · current workspace"}
+            </span>
+          </div>
+          <input
+            id={workspaceInputId}
+            type="text"
+            className="new-pane-input new-pane-input-text"
+            value={workspaceInput}
+            placeholder="New workspace name"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={submitting}
+            onChange={(e) => onChangeWorkspace(e.target.value)}
+          />
+        </div>
+
+        <div className="new-pane-field">
+          <div className="new-pane-label-row">
             <label htmlFor={promptInputId} className="new-pane-label">
               Initial prompt
             </label>
@@ -241,7 +276,9 @@ export function NewPaneModalContent({
   );
 }
 
-export function NewPaneModalPreview(props: Omit<NewPaneModalProps, "open">) {
+export function NewPaneModalPreview(
+  props: Omit<NewPaneModalProps, "open"> & { workspaceInput?: string },
+) {
   const referencePane = props.targetWorkspace?.referencePane ?? props.activePane;
   const defaultHarness = resolveDefaultHarnessId(props.harnesses, referencePane);
   const preferredCwd = props.targetWorkspace?.cwd?.trim() || referencePane?.cwd?.trim() || "";
@@ -260,11 +297,13 @@ export function NewPaneModalPreview(props: Omit<NewPaneModalProps, "open">) {
         targetWorkspace={props.targetWorkspace}
         harness={defaultHarness}
         cwdInput={initialCwd}
+        workspaceInput={props.workspaceInput ?? ""}
         prompt=""
         submitting={false}
         error={null}
         onChangeHarness={() => {}}
         onChangeCwd={() => {}}
+        onChangeWorkspace={() => {}}
         onChangePrompt={() => {}}
         onClose={props.onClose}
       />
@@ -306,9 +345,16 @@ export function NewPaneModal({
     [selectedHarness, harnesses, referencePane],
   );
   const [cwdInput, setCwdInput] = useState<string>(initialCwd);
+  const [workspaceInput, setWorkspaceInput] = useState<string>("");
   const [prompt, setPrompt] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setWorkspaceInput("");
+    }
+  }, [open]);
 
   const cwdInputRef = useRef<HTMLInputElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -324,6 +370,7 @@ export function NewPaneModal({
       prompt,
       activePane,
       targetWorkspace,
+      workspaceInput,
     });
 
     const previousPaneIds = new Set(panes.map((p) => p.id));
@@ -399,6 +446,7 @@ export function NewPaneModal({
               targetWorkspace={targetWorkspace}
               harness={harness}
               cwdInput={cwdInput}
+              workspaceInput={workspaceInput}
               prompt={prompt}
               submitting={submitting}
               error={error}
@@ -410,6 +458,10 @@ export function NewPaneModal({
               }}
               onChangeCwd={(next) => {
                 setCwdInput(next);
+                setError(null);
+              }}
+              onChangeWorkspace={(next) => {
+                setWorkspaceInput(next);
                 setError(null);
               }}
               onChangePrompt={(next) => {
