@@ -722,11 +722,11 @@ export function App() {
     };
   }, [syncRoute]);
 
-  // Global Escape ergonomics: close confirm row, drawer, or SubagentView without clobbering SlashMenu/modals
+  // Global Escape ergonomics: close confirm row or drawer without clobbering SlashMenu/modals
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
-      if (newPaneOpen) return;
+      if (newPaneOpen || activeHelper) return;
       if (confirmClosePaneId && closingPaneId !== confirmClosePaneId) {
         e.preventDefault();
         setConfirmClosePaneId(null);
@@ -735,16 +735,11 @@ export function App() {
       if (drawerOpen) {
         e.preventDefault();
         setDrawerOpen(false);
-        return;
-      }
-      if (activeHelper) {
-        e.preventDefault();
-        setActiveHelper(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newPaneOpen, confirmClosePaneId, closingPaneId, drawerOpen, activeHelper]);
+  }, [newPaneOpen, activeHelper, confirmClosePaneId, closingPaneId, drawerOpen]);
 
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {
@@ -2707,7 +2702,7 @@ export function App() {
 
         {chat?.question && (
           <QuestionBar
-            key={`question:${route.paneId ?? "none"}`}
+            key={`question:${route.paneId ?? "none"}:${chat?.conversation ?? ""}`}
             question={chat.question}
             busy={actionBusy}
             embed={route.embed}
@@ -2780,6 +2775,8 @@ export function App() {
           onClearModelError={() => setModelError(null)}
           onInspectHelper={(task) => {
             blurFocusedComposerInput(document.activeElement);
+            setConfirmClosePaneId(null);
+            setDrawerOpen(false);
             setActiveHelper(task);
           }}
         />

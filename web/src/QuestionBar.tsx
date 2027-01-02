@@ -70,8 +70,10 @@ export function QuestionBar({
   onSkip?: () => void;
   onSendScreenKey?: (key: string) => void;
 }) {
-  const [customText, setCustomText] = useState("");
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [customText, setCustomText] = useState(() => question.given?.text ?? "");
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    question.given?.options ? [...question.given.options] : [],
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const snippetRef = useRef<HTMLPreElement | null>(null);
 
