@@ -1,4 +1,5 @@
 import type {
+  CreatePaneRequest,
   HarnessInfo,
   PanesResponse,
   PaneStatus,
@@ -10,6 +11,12 @@ import type { PendingMessage } from "./pending-messages.ts";
 export interface RecentDirectoryOption {
   cwd: string;
   label: string;
+}
+
+export interface WorkspaceNewTabTarget {
+  workspace: string;
+  workspaceLabel: string;
+  referencePane: PaneSummary | null;
 }
 
 export type PostCloseNavigationDecision =
@@ -141,6 +148,65 @@ export function resolveDefaultHarnessId(
   }
 
   return harnesses[0]!.id;
+}
+
+/**
+ * Resolves the target workspace and representative reference pane when opening the
+ * New Tab modal from a specific sidebar workspace group header.
+ */
+export function resolveWorkspaceNewTabTarget(
+  groupName: string,
+  groupPanes: readonly PaneSummary[],
+  activePaneId: string | null,
+): WorkspaceNewTabTarget {
+  const activeInGroup = activePaneId
+    ? groupPanes.find((p) => p.id === activePaneId) ?? null
+    : null;
+  const referencePane =
+    activeInGroup ??
+    groupPanes.find((p) => p.workspace.trim() && p.cwd.trim()) ??
+    groupPanes.find((p) => p.workspace.trim() || p.cwd.trim()) ??
+    groupPanes[0] ??
+    null;
+  const workspace =
+    referencePane?.workspace?.trim() ||
+    groupPanes.find((p) => p.workspace.trim())?.workspace.trim() ||
+    "";
+  const workspaceLabel =
+    groupName.trim() || referencePane?.workspace_label?.trim() || "";
+  return {
+    workspace,
+    workspaceLabel,
+    referencePane,
+  };
+}
+
+/**
+ * Builds the `POST /api/panes` request payload for `NewPaneModal`, honoring an
+ * explicit `targetWorkspace` when launched from a workspace group header.
+ */
+export function buildCreatePaneRequest(params: {
+  cwdInput: string;
+  home?: string;
+  harness: string;
+  prompt: string;
+  activePane: PaneSummary | null;
+  targetWorkspace?: WorkspaceNewTabTarget | null;
+}): CreatePaneRequest {
+  const referencePane = params.targetWorkspace?.referencePane ?? params.activePane;
+  const cleanCwd = expandTildePath(params.cwdInput, params.home);
+  const cleanPrompt = params.harness ? params.prompt.trim() : "";
+  const workspace =
+    params.targetWorkspace?.workspace?.trim() ||
+    referencePane?.workspace?.trim() ||
+    "";
+
+  return {
+    ...(cleanCwd ? { cwd: cleanCwd } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(params.harness ? { harness: params.harness } : {}),
+    ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
+  };
 }
 
 /**
