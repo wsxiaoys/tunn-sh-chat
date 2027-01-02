@@ -3255,6 +3255,10 @@ a.entry-picture-frame:hover {
   color: var(--faint);
 }
 
+.composer-card textarea:disabled {
+  cursor: not-allowed;
+}
+
 .composer-bar {
   min-width: 0;
   max-width: 100%;
