@@ -240,6 +240,14 @@ function parseRoute(): ParsedRoute {
   });
 }
 
+export function shouldFetchPaneMetadata(params: {
+  paneId: string | null;
+  chatError: string | null;
+  paneHasAgent: boolean;
+}): boolean {
+  return Boolean(params.paneId) && params.chatError === null && params.paneHasAgent;
+}
+
 export function reconcileRouteUpdate(prev: ParsedRoute, next: ParsedRoute): ParsedRoute {
   const samePalette = palettesEqual(prev.palette, next.palette);
   if (
@@ -468,8 +476,23 @@ export function App() {
   const actionBusy = Boolean(route.paneId) && actionBusyPaneId === route.paneId;
   const readNowBusy = Boolean(route.paneId) && readNowBusyPaneId === route.paneId;
 
-  const activeAgentId =
-    chat && chat.pane.id === route.paneId ? (chat.pane.agent?.id ?? null) : null;
+  const liveChat = chat && chat.pane.id === route.paneId ? chat : null;
+  const liveChatPane = liveChat?.pane ?? null;
+  const activePane =
+    liveChatPane ??
+    panesState?.panes.find((p) => p.id === route.paneId) ??
+    null;
+  const paneHasAgent = !(
+    (liveChat?.from === "none" && liveChat.reason === "no_agent") ||
+    (activePane !== null && activePane.agent === null)
+  );
+  const canFetchPaneMetadata = shouldFetchPaneMetadata({
+    paneId: route.paneId,
+    chatError,
+    paneHasAgent,
+  });
+
+  const activeAgentId = liveChatPane?.agent?.id ?? null;
   const activePaneIdRef = useRef<string | null>(route.paneId);
   activePaneIdRef.current = route.paneId;
   const activeAgentIdRef = useRef<string | null>(activeAgentId);
@@ -807,9 +830,9 @@ export function App() {
 
   // Lazily fetch slash commands per active pane + agent (SWR over bounded cache)
   useEffect(() => {
-    if (!route.paneId) {
+    if (!canFetchPaneMetadata || !route.paneId) {
       prevCommandsPaneAgentRef.current = null;
-      setSlashCommands(EMPTY_COMMANDS);
+      setSlashCommands((prev) => (prev === EMPTY_COMMANDS ? prev : EMPTY_COMMANDS));
       return;
     }
     const currentPaneId = route.paneId;
@@ -858,13 +881,13 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, activeAgentId, commandsCache, commandsRefreshSeq]);
+  }, [route.paneId, activeAgentId, canFetchPaneMetadata, commandsCache, commandsRefreshSeq]);
 
   // Lazily fetch available models per active pane + agent (SWR over bounded cache)
   useEffect(() => {
-    if (!route.paneId) {
+    if (!canFetchPaneMetadata || !route.paneId) {
       prevModelsPaneAgentRef.current = null;
-      setModelsInfo(EMPTY_MODELS);
+      setModelsInfo((prev) => (prev === EMPTY_MODELS ? prev : EMPTY_MODELS));
       setModelError(null);
       return;
     }
@@ -923,7 +946,7 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, activeAgentId, modelsCache, modelsRefreshSeq]);
+  }, [route.paneId, activeAgentId, canFetchPaneMetadata, modelsCache, modelsRefreshSeq]);
 
   // Subscribe to SSE for the active pane (SWR over bounded per-pane cache)
   useEffect(() => {
@@ -1793,9 +1816,6 @@ export function App() {
     return handleAction({ answer_text: text });
   };
 
-  const liveChat = chat && chat.pane.id === route.paneId ? chat : null;
-  const liveChatPane = liveChat?.pane ?? null;
-
   // Group panes by sanitized workspace label, overlaying live SSE fields on the active pane
   const groupedPanes = useMemo(() => {
     const groups = new Map<
@@ -1811,16 +1831,6 @@ export function App() {
     }
     return [...groups.entries()];
   }, [panesState?.panes, liveChatPane]);
-
-  const activePane =
-    liveChatPane ??
-    panesState?.panes.find((p) => p.id === route.paneId) ??
-    null;
-
-  const paneHasAgent = !(
-    (liveChat?.from === "none" && liveChat.reason === "no_agent") ||
-    (activePane !== null && activePane.agent === null)
-  );
 
   const activeDisplay = useMemo(
     () => (activePane ? formatPaneDisplay(activePane) : null),

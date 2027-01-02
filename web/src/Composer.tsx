@@ -96,6 +96,26 @@ export const MODEL_MENU_MAX_HEIGHT_PX = 360;
 export const SLASH_MENU_MAX_HEIGHT_PX = 240;
 export const POPOVER_MIN_HEIGHT_PX = 120;
 export const POPOVER_TOP_CLEARANCE_PX = 12;
+export const DESKTOP_TOPBAR_FALLBACK_HEIGHT_PX = 48;
+
+export function computePopoverSpaceAbove(params: {
+  composerTop: number;
+  visualTop: number;
+  embed: boolean;
+  topbarBottom?: number | null;
+}): number {
+  const baseTop = Math.max(0, params.visualTop);
+  if (params.embed) {
+    return Math.max(0, params.composerTop - baseTop);
+  }
+  const topBoundary =
+    typeof params.topbarBottom === "number" &&
+    Number.isFinite(params.topbarBottom) &&
+    params.topbarBottom > 0
+      ? Math.max(baseTop, params.topbarBottom)
+      : baseTop + DESKTOP_TOPBAR_FALLBACK_HEIGHT_PX;
+  return Math.max(0, params.composerTop - topBoundary);
+}
 
 export function computePopoverMaxHeight(
   spaceAbove: number,
@@ -552,7 +572,8 @@ export function Composer({
   const popoverOpen = menuOpen || modelPickerVisible;
 
   // Measure available space above .composer-shell while SlashMenu or ModelPicker is open
-  // so tall multi-line drafts or keyboard-open viewports never clip the popover above the top edge.
+  // so tall multi-line drafts, short desktop windows, or keyboard-open viewports never overlap
+  // the desktop topbar or clip above the viewport top edge.
   useLayoutEffect(() => {
     if (!popoverOpen) {
       setPopoverSpaceAbove(null);
@@ -563,7 +584,16 @@ export function Composer({
       if (!shell) return;
       const rect = shell.getBoundingClientRect();
       const visualTop = Math.max(0, window.visualViewport?.offsetTop ?? 0);
-      const next = Math.max(0, rect.top - visualTop);
+      const topbarEl = embed
+        ? null
+        : (shell.closest(".main")?.querySelector(".topbar") ?? document.querySelector(".topbar"));
+      const topbarBottom = topbarEl ? topbarEl.getBoundingClientRect().bottom : null;
+      const next = computePopoverSpaceAbove({
+        composerTop: rect.top,
+        visualTop,
+        embed,
+        topbarBottom,
+      });
       setPopoverSpaceAbove((prev) => (prev === next ? prev : next));
     };
     measure();
@@ -573,6 +603,8 @@ export function Composer({
     vv?.addEventListener("scroll", measure);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
     if (composerShellRef.current) ro?.observe(composerShellRef.current);
+    const timelineWrapEl = composerShellRef.current?.closest(".main")?.querySelector(".timeline-wrap");
+    if (timelineWrapEl) ro?.observe(timelineWrapEl);
     if (document.documentElement) ro?.observe(document.documentElement);
     return () => {
       window.removeEventListener("resize", measure);
@@ -580,7 +612,7 @@ export function Composer({
       vv?.removeEventListener("scroll", measure);
       ro?.disconnect();
     };
-  }, [popoverOpen, draft]);
+  }, [popoverOpen, draft, embed]);
 
   // Auto-resize composer textarea comfortably between 1 and ~8 lines
   useEffect(() => {
