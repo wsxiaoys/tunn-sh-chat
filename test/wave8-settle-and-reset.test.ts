@@ -438,9 +438,10 @@ describe("Wave 8 Fix 2: clear stale failed pending messages and draftConflicts o
     expect(noOp).toBe(afterFreshEmpty);
   });
 
-  it("App.tsx wires reconcileDraftConflictsOnSnapshot inside applyChatSnapshot for conversationChanged || freshEmpty", () => {
+  it("App.tsx wires reconcileDraftConflictsOnSnapshot inside onReaderSnapshotApplied for conversationChanged || freshEmpty", () => {
     const appSrc = readFileSync(join(import.meta.dir, "../web/src/App.tsx"), "utf8");
-    expect(appSrc).toContain(
+    const readerSrc = readFileSync(join(import.meta.dir, "../web/src/chat-reader.ts"), "utf8");
+    expect(readerSrc).toContain(
       "const freshEmpty = Boolean(incoming.fresh) && merged.entries.length === 0;",
     );
     expect(appSrc).toContain("if (conversationChanged || freshEmpty) {");
