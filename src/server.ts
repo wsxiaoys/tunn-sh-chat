@@ -3,28 +3,29 @@ import type { FilePrefixStamp } from "./agy-dedup.ts";
 import { type AssetResolver, createAssetResolver } from "./assets.ts";
 import { entriesHaveTextAfter, mergeChatDelta } from "./chat-merge.ts";
 import { ChatService, ChatServiceError, MAX_UPLOAD_BYTES } from "./chat-service.ts";
+import {
+  type ExtRegistrationHandle,
+  type ExtRegistrationOptions,
+  startExtRegistration,
+} from "./ext-register.ts";
 import { MuxerClient, type MuxerClientLike } from "./muxer-client.ts";
 import {
+  type ActionRequest,
   CHAT_SERVICE_NAME,
-  removeChatStateFileIfOwned,
-  writeChatStateFile,
-} from "./state-file.ts";
-import type {
-  ActionRequest,
-  ChatResponse,
-  CreatePaneRequest,
-  ModelChangeRequest,
-  QuickHealthResponse,
-  ReadNowRequest,
-  SendMessageOptions,
-  WritingEvent,
+  type ChatResponse,
+  type CreatePaneRequest,
+  type ModelChangeRequest,
+  type QuickHealthResponse,
+  type ReadNowRequest,
+  type SendMessageOptions,
+  type WritingEvent,
 } from "./types.ts";
 
 export interface ServerOptions {
   host?: string;
   port?: number;
   sockPath?: string;
-  stateFile?: string | null;
+  registerExt?: boolean | Omit<ExtRegistrationOptions, "sockPath" | "port">;
   muxer?: MuxerClientLike;
   service?: ChatService;
   assets?: AssetResolver;
@@ -669,7 +670,6 @@ export function createPaneWatcherHub(
 export function startServer(options: ServerOptions = {}): RunningServer {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 7318;
-  const stateFile = options.stateFile?.trim() || null;
   const service =
     options.service ?? new ChatService(options.muxer ?? new MuxerClient({ sockPath: options.sockPath }));
   const assets = options.assets ?? createAssetResolver(options.distDir);
@@ -979,29 +979,14 @@ export function startServer(options: ServerOptions = {}): RunningServer {
   const actualPort = bunServer.port ?? port;
   const resolvedHost = bunServer.hostname ?? host;
 
-  let stateWritten = false;
-  let stateCleaned = false;
-  const cleanupStateFile = () => {
-    if (stateCleaned || !stateWritten || !stateFile) return;
-    stateCleaned = true;
-    removeChatStateFileIfOwned(stateFile, { pid: process.pid, port: actualPort });
-  };
-
-  if (stateFile) {
-    try {
-      writeChatStateFile(stateFile, {
-        service: CHAT_SERVICE_NAME,
-        pid: process.pid,
-        port: actualPort,
-        host: resolvedHost,
-        started_at: new Date().toISOString(),
-      });
-      stateWritten = true;
-      process.once("exit", cleanupStateFile);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      console.error(`Warning: failed to write state file ${stateFile}: ${msg}`);
-    }
+  let extReg: ExtRegistrationHandle | null = null;
+  if (options.registerExt) {
+    const extOpts = typeof options.registerExt === "object" ? options.registerExt : {};
+    extReg = startExtRegistration({
+      ...extOpts,
+      sockPath: service.sockPath,
+      port: actualPort,
+    });
   }
 
   let stopped = false;
@@ -1014,8 +999,7 @@ export function startServer(options: ServerOptions = {}): RunningServer {
     stop() {
       if (stopped) return;
       stopped = true;
-      process.off("exit", cleanupStateFile);
-      cleanupStateFile();
+      extReg?.stop();
       hub.stopAll();
       bunServer.stop(true);
     },

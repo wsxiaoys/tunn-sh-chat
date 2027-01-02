@@ -2,7 +2,7 @@
 
 Minimal, Chat-only Web UI and local Bun server for coding agents running inside a [`tunn.sh`](https://tunn.sh)-managed terminal multiplexer.
 
-`tunn-sh-chat` contains **zero multiplexer-specific glue code**. It talks exclusively to `tunn.sh`'s local Unix control socket (`$TUNN_STATE/daemon.sock`) over `/v1/muxer/*` and reuses [`ovis-sh/ovis`](https://github.com/ovis-sh/ovis)'s MIT-licensed `packages/agents/` and `packages/wire/` parser layer to read local session transcripts directly from disk.
+`tunn-sh-chat` contains **zero multiplexer-specific glue code**. It talks exclusively to `tunn.sh`'s local Unix control socket (`$TUNN_STATE/daemon.sock`) over `/ext/app/v1/muxer/*` (registering liveness and port via `POST /v1/ext`) and reuses [`ovis-sh/ovis`](https://github.com/ovis-sh/ovis)'s MIT-licensed `packages/agents/` and `packages/wire/` parser layer to read local session transcripts directly from disk.
 
 ## Quick Start
 

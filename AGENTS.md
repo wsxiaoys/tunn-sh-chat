@@ -5,7 +5,7 @@ Guidelines for AI agents and contributors working on `tunn-sh-chat`.
 ## Scope & Architecture Boundaries
 
 - **Chat-only Web UI**: `tunn-sh-chat` is a minimal, fast Chat-only interface for coding agents running in `tunn.sh`-managed multiplexers. Do not add terminal emulators, multi-pane tiling, file trees, theme pickers, LaTeX/Mermaid renderers, IndexedDB caches, or accounts/relays.
-- **Zero multiplexer glue**: communicate with the host multiplexer exclusively through `tunn.sh`'s local Unix control socket (`$TUNN_STATE/daemon.sock`) over `/v1/muxer/*` in `src/muxer-client.ts`.
+- **Zero multiplexer glue**: communicate with the host multiplexer exclusively through `tunn.sh`'s local Unix control socket (`$TUNN_STATE/daemon.sock`) over `/ext/app/v1/muxer/*` in `src/muxer-client.ts`.
 - **Never hand-edit `vendor/ovis/`**: runtime agent/wire parsers live unmodified under `vendor/ovis/packages/{agents,wire}/` and are updated only via `bun run sync:ovis` (`scripts/sync-ovis.sh`).
 
 ## Visual Craft Standard

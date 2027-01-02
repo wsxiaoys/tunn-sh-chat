@@ -107,10 +107,10 @@ describe("HTTP & SSE Server", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
-        if (url.pathname === "/v1/muxer/tabs/t15g/screen") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/t15g/screen") {
           screenRequests++;
           return Response.json({
             id: "t15g",
@@ -119,8 +119,8 @@ describe("HTTP & SSE Server", () => {
           });
         }
         if (
-          (url.pathname === "/v1/muxer/tabs/t15g/input" ||
-            url.pathname === "/v1/muxer/tabs/t-shell/input") &&
+          (url.pathname === "/ext/app/v1/muxer/tabs/t15g/input" ||
+            url.pathname === "/ext/app/v1/muxer/tabs/t-shell/input") &&
           req.method === "POST"
         ) {
           inputs.push((await req.json()) as MuxerInputRequest);
@@ -580,16 +580,16 @@ describe("HTTP & SSE Server", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
-        if (url.pathname === "/v1/muxer/tabs/m1/screen") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/m1/screen") {
           return Response.json({ id: "m1", ansi: true, screen });
         }
-        if (url.pathname === "/v1/muxer/tabs/m-busy/screen") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/m-busy/screen") {
           return Response.json({ id: "m-busy", ansi: true, screen: "" });
         }
-        if (url.pathname === "/v1/muxer/tabs/m1/input" && req.method === "POST") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs/m1/input" && req.method === "POST") {
           const body = (await req.json()) as MuxerInputRequest;
           if (body.text?.includes("/effort xhigh")) {
             screen = "⎿ Effort set to xhigh\nGemini Neon · xhigh";
@@ -726,7 +726,7 @@ describe("HTTP & SSE Server", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
         return Response.json({ error: "not found" }, { status: 404 });
@@ -887,7 +887,7 @@ describe("HTTP & SSE Server", () => {
       unix: sockPath,
       async fetch(req) {
         const url = new URL(req.url);
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "fake-mux", tabs });
         }
         return Response.json({ error: "not found" }, { status: 404 });

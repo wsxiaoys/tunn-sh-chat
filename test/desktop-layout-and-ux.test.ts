@@ -62,7 +62,7 @@ describe("MuxerClient.getNodeStatus and node identity on /api/panes & /api/healt
             room: "hazy-gecko-59",
           });
         }
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "rex", tabs });
         }
         return Response.json({ error: "not found" }, { status: 404 });
@@ -107,7 +107,7 @@ describe("MuxerClient.getNodeStatus and node identity on /api/panes & /api/healt
         if (url.pathname === "/v1/status") {
           return Response.json({ error: "not found" }, { status: 404 });
         }
-        if (url.pathname === "/v1/muxer/tabs") {
+        if (url.pathname === "/ext/app/v1/muxer/tabs") {
           return Response.json({ muxer: "tmux", tabs: [] });
         }
         return Response.json({ error: "not found" }, { status: 404 });

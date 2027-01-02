@@ -25,7 +25,7 @@ import {
   type MuxerTab,
   normalizeMuxerKey,
 } from "./muxer-client.ts";
-import { CHAT_SERVICE_NAME } from "./state-file.ts";
+import { CHAT_SERVICE_NAME } from "./types.ts";
 import type {
   ActionRequest,
   ActionResponse,

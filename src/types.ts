@@ -228,13 +228,7 @@ export interface ChatResponse {
   updated_at: number;
 }
 
-export interface ChatStateRecord {
-  service: "tunn-sh-chat";
-  pid: number;
-  port: number;
-  host: string;
-  started_at: string;
-}
+export const CHAT_SERVICE_NAME = "tunn-sh-chat" as const;
 
 export interface QuickHealthResponse {
   ok: true;

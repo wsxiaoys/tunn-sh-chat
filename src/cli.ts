@@ -1,6 +1,5 @@
 import { resolveDaemonSock } from "./muxer-client.ts";
 import { startServer } from "./server.ts";
-import { resolveChatStateFile } from "./state-file.ts";
 
 export interface CliConfig {
   host: string;
@@ -72,12 +71,11 @@ export function main(argv: readonly string[] = process.argv.slice(2)): void {
   }
 
   const sockPath = resolveDaemonSock(cfg.sock);
-  const stateFile = resolveChatStateFile(sockPath);
   const running = startServer({
     host: cfg.host,
     port: cfg.port,
     sockPath,
-    stateFile,
+    registerExt: true,
   });
 
   console.log(`tunn-sh-chat listening on ${running.url} (daemon.sock: ${sockPath})`);
