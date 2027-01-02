@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 
 export interface StaticAsset {
   contentType: string;
@@ -69,7 +69,8 @@ export function createAssetResolver(distDir?: string): AssetResolver {
       const normalized = normalize(clean).replace(/^(\.\.[/\\])+/, "").replace(/^[/\\]+/, "");
       if (!normalized) return null;
       const fullPath = resolve(rootDir, normalized);
-      if (!fullPath.startsWith(rootDir + "/") && fullPath !== rootDir) return null;
+      const rootPrefix = rootDir.endsWith(sep) ? rootDir : `${rootDir}${sep}`;
+      if (!fullPath.startsWith(rootPrefix) && fullPath !== rootDir) return null;
       if (!existsSync(fullPath)) return null;
       try {
         const rawBuf = readFileSync(fullPath);

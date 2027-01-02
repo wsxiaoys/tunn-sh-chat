@@ -1,0 +1,201 @@
+name: Release
+
+# Rolling extension release off main, gated on CI passing on main (or triggered
+# manually via workflow_dispatch). Publishes the single-file `tunn-chat` Bun
+# script bundle and unsigned v2 `manifest.json` (`extensions.chat.any`) to the
+# rolling `latest` GitHub Release.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: guard (prevent rollback)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" != "workflow_run" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main; then
+            echo "::notice::Skipping release: $TARGET_SHA is not an ancestor of origin/main"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rev-parse --verify --quiet "refs/tags/latest^{commit}" >/dev/null; then
+            tag_sha=$(git rev-parse "refs/tags/latest^{commit}")
+            if git merge-base --is-ancestor "$TARGET_SHA" "$tag_sha"; then
+              echo "::notice::Skipping release: $TARGET_SHA is already at or behind tag latest ($tag_sha)"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          release_body=$(gh release view latest --json body --jq .body 2>/dev/null || true)
+          published_sha=$(printf '%s\n' "$release_body" | sed -nE 's/.*main @ ([0-9a-f]{40}).*/\1/p' | head -n1)
+          if [ -n "$published_sha" ] && git cat-file -e "${published_sha}^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor "$TARGET_SHA" "$published_sha"; then
+              echo "::notice::Skipping release: $TARGET_SHA is already at or behind published release latest ($published_sha)"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: release (tunn-chat bundle & manifest)
+    needs: guard
+    if: needs.guard.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+
+      - name: Compute release timestamp
+        id: release_ts
+        run: |
+          ts=$(date -u +%s)
+          echo "ts=$ts" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_TS=$ts"
+
+      - name: Build single-file bundle & manifest.json
+        run: |
+          set -euo pipefail
+          bun run bundle
+          bun run scripts/write-manifest.ts \
+            --bundle dist/tunn-chat \
+            --out dist/manifest.json \
+            --release-ts "${{ steps.release_ts.outputs.ts }}"
+          bun run scripts/write-manifest.ts --verify dist/manifest.json --bundle dist/tunn-chat
+          cat dist/manifest.json
+
+      - name: Smoke test bundle in isolated temp dir
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          server_pid=""
+          cleanup() {
+            if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then
+              kill -TERM "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+
+          cp dist/tunn-chat "$tmp/tunn-chat"
+          chmod 755 "$tmp/tunn-chat"
+
+          first_line=$(head -n 1 "$tmp/tunn-chat")
+          if [ "$first_line" != "#!/usr/bin/env bun" ]; then
+            echo "::error::Unexpected shebang: $first_line"
+            exit 1
+          fi
+
+          ver=$(cd "$tmp" && ./tunn-chat version)
+          echo "Isolated version: $ver"
+          [[ "$ver" == tunn-chat\ * ]]
+
+          (cd "$tmp" && exec ./tunn-chat --port 0 --sock "$tmp/missing.sock" >"$tmp/server.log" 2>&1) &
+          server_pid=$!
+
+          url=""
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              cat "$tmp/server.log" >&2
+              echo "::error::tunn-chat exited prematurely"
+              exit 1
+            fi
+            url=$(sed -nE 's/.*listening on (http:\/\/[^ ]+).*/\1/p' "$tmp/server.log" | head -n 1)
+            if [ -n "$url" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          if [ -z "$url" ]; then
+            cat "$tmp/server.log" >&2
+            echo "::error::Timed out waiting for tunn-chat to bind"
+            exit 1
+          fi
+
+          html=$(curl -fsS "$url/")
+          echo "$html" | grep -q '<div id="root">'
+          echo "$html" | grep -Eq '/app\.[0-9a-f]{10}\.js'
+
+          kill -TERM "$server_pid"
+          wait "$server_pid"
+          server_pid=""
+          echo "Isolated smoke test passed ($url)"
+
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          git tag -f latest "$TARGET_SHA"
+          if gh release view latest >/dev/null 2>&1; then
+            push_err=$(mktemp)
+            trap 'rm -f "$push_err"' EXIT
+            if git push -f origin refs/tags/latest 2>"$push_err"; then
+              cat "$push_err" >&2
+            else
+              cat "$push_err" >&2
+              if grep -Eq "without ['\`\"]?workflows['\`\"]? permission" "$push_err"; then
+                echo "::notice::Could not advance git tag latest to $TARGET_SHA (workflow-file diff via GITHUB_TOKEN); updating release assets and notes anyway."
+              else
+                exit 1
+              fi
+            fi
+            gh release upload latest dist/tunn-chat dist/manifest.json --clobber
+            gh release edit latest \
+              --title "latest" \
+              --notes "Rolling tunn-chat extension build from main @ ${TARGET_SHA}"
+          else
+            git push -f origin refs/tags/latest
+            gh release create latest \
+              --title "latest" \
+              --notes "Rolling tunn-chat extension build from main @ ${TARGET_SHA}" \
+              --latest dist/tunn-chat dist/manifest.json
+          fi

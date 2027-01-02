@@ -1,49 +1,47 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { collectEmbeddedAssets, resolveBuildVersion } from "./build-bundle.ts";
 
 const rootDir = resolve(import.meta.dir, "..");
 const distWebDir = join(rootDir, "web", "dist");
-const outDir = join(rootDir, "dist");
-const outFile = join(outDir, "tunn-sh-chat");
 
-if (!existsSync(join(distWebDir, "index.html"))) {
-  console.error("web/dist/index.html missing — run `bun run build` first");
-  process.exit(1);
-}
-
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".ico": "image/x-icon",
-};
-
-const embedded: Record<string, { contentType: string; base64: string }> = {};
-
-function collect(dir: string, prefix = ""): void {
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    const rel = `${prefix}/${name}`;
-    if (statSync(full).isDirectory()) {
-      collect(full, rel);
-    } else {
-      const contentType = MIME_TYPES[extname(name).toLowerCase()] ?? "application/octet-stream";
-      embedded[rel] = {
-        contentType,
-        base64: readFileSync(full).toString("base64"),
-      };
+let outFile = join(rootDir, "dist", "tunn-sh-chat");
+const cliArgs = process.argv.slice(2);
+for (let i = 0; i < cliArgs.length; i++) {
+  if (cliArgs[i] === "--outfile") {
+    const next = cliArgs[++i];
+    if (!next) {
+      console.error("Missing value for --outfile");
+      process.exit(1);
     }
+    outFile = resolve(next);
+  } else {
+    console.error(`Unknown argument: ${cliArgs[i]}`);
+    process.exit(1);
   }
 }
 
-collect(distWebDir);
+const embedded = collectEmbeddedAssets(distWebDir);
+const version = resolveBuildVersion(rootDir);
+const outDir = dirname(outFile);
 mkdirSync(outDir, { recursive: true });
 
-const tmpEntry = join(outDir, ".compile-entry.ts");
-const entrySource = `import { main } from "../src/cli.ts";
-(globalThis as unknown as { __TUNN_CHAT_ASSETS__: Record<string, { contentType: string; base64: string }> }).__TUNN_CHAT_ASSETS__ = ${JSON.stringify(embedded)};
+const cliPath = join(rootDir, "src", "cli.ts");
+const relCli = relative(outDir, cliPath).replaceAll("\\", "/");
+const cliSpecifier = isAbsolute(relCli)
+  ? cliPath.replaceAll("\\", "/")
+  : relCli.startsWith(".")
+    ? relCli
+    : `./${relCli}`;
+
+const tmpEntry = join(outDir, `.compile-entry.${process.pid}.ts`);
+const entrySource = `import { main } from ${JSON.stringify(cliSpecifier)};
+const g = globalThis as unknown as {
+  __TUNN_CHAT_ASSETS__: Record<string, { contentType: string; base64: string }>;
+  __TUNN_CHAT_VERSION__: string;
+};
+g.__TUNN_CHAT_ASSETS__ = ${JSON.stringify(embedded)};
+g.__TUNN_CHAT_VERSION__ = ${JSON.stringify(version)};
 try {
   main();
 } catch (error) {

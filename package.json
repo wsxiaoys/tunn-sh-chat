@@ -16,6 +16,7 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "sync:ovis": "bash scripts/sync-ovis.sh",
+    "bundle": "bun run build && bun run scripts/build-bundle.ts",
     "compile": "bun run build && bun run scripts/compile-binary.ts"
   },
   "dependencies": {

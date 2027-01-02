@@ -81,6 +81,30 @@ describe("resolveDaemonSock", () => {
       "/home/alice/.local/state/tunn.sh/daemon.sock",
     );
   });
+
+  it("handles Windows paths and case-insensitive env variables cleanly", () => {
+    expect(
+      resolveDaemonSock(undefined, {
+        tunn_daemon_sock: "C:\\Users\\alice\\.local\\state\\tunn.sh\\daemon.sock",
+      }),
+    ).toBe("C:\\Users\\alice\\.local\\state\\tunn.sh\\daemon.sock");
+
+    expect(
+      resolveDaemonSock(undefined, {
+        TUNN_STATE: "C:\\Users\\alice\\.local\\state\\tunn.sh",
+      }),
+    ).toBe("C:\\Users\\alice\\.local\\state\\tunn.sh\\daemon.sock");
+
+    expect(
+      resolveDaemonSock(undefined, {
+        Tunn_State: "C:\\Users\\alice\\AppData\\Local\\tunn.sh\\",
+      }),
+    ).toBe("C:\\Users\\alice\\AppData\\Local\\tunn.sh\\daemon.sock");
+
+    expect(
+      resolveDaemonSock(undefined, {}, "C:\\Users\\alice"),
+    ).toBe("C:\\Users\\alice\\.local\\state\\tunn.sh\\daemon.sock");
+  });
 });
 
 describe("normalizeMuxerKey", () => {
