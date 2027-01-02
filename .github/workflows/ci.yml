@@ -18,3 +18,11 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run build
+      - run: bun run bundle
+      - name: Verify bundle version & manifest
+        run: |
+          set -euo pipefail
+          ver=$(./dist/tunn-chat version)
+          echo "Bundle version: $ver"
+          [[ "$ver" == tunn-chat\ * ]]
+          bun run scripts/write-manifest.ts --verify dist/manifest.json --bundle dist/tunn-chat

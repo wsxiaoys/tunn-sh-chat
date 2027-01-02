@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 export interface MuxerTabStatus {
   state: string;
@@ -176,24 +176,44 @@ export function normalizeMuxerKey(key: string): string | null {
  * 2. `$TUNN_STATE/daemon.sock`
  * 3. `$XDG_STATE_HOME/tunn.sh/daemon.sock` (fallback `~/.local/state/tunn.sh/daemon.sock`)
  */
+function readEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+): string | undefined {
+  if (env[key] !== undefined) return env[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+function joinSockPath(base: string, ...segments: string[]): string {
+  if (process.platform === "win32" || /^[a-zA-Z]:\\|^\\\\/.test(base)) {
+    return win32.join(base, ...segments);
+  }
+  return join(base, ...segments);
+}
+
 export function resolveDaemonSock(
   explicitSock?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
+  home?: string,
 ): string {
   const explicit = explicitSock?.trim();
   if (explicit) return explicit;
 
-  const envSock = env["TUNN_DAEMON_SOCK"]?.trim();
+  const envSock = readEnvCaseInsensitive(env, "TUNN_DAEMON_SOCK")?.trim();
   if (envSock) return envSock;
 
-  const tunnState = env["TUNN_STATE"]?.trim();
-  if (tunnState) return join(tunnState, "daemon.sock");
+  const tunnState = readEnvCaseInsensitive(env, "TUNN_STATE")?.trim();
+  if (tunnState) return joinSockPath(tunnState, "daemon.sock");
 
-  const xdgState = env["XDG_STATE_HOME"]?.trim();
-  if (xdgState) return join(xdgState, "tunn.sh", "daemon.sock");
+  const xdgState = readEnvCaseInsensitive(env, "XDG_STATE_HOME")?.trim();
+  if (xdgState) return joinSockPath(xdgState, "tunn.sh", "daemon.sock");
 
-  return join(home, ".local", "state", "tunn.sh", "daemon.sock");
+  const resolvedHome = home ?? homedir();
+  return joinSockPath(resolvedHome, ".local", "state", "tunn.sh", "daemon.sock");
 }
 
 const MAX_CSI_FORWARD_SPACES = 512;
