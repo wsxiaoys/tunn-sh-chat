@@ -42,11 +42,13 @@ import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import {
   createPendingMessage,
   dismissPendingMessage,
+  getNextPendingExpiryDelay,
   getPendingForPane,
   markPendingFailed,
   markPendingQueued,
   markPendingRetrying,
   type PendingMessage,
+  pruneExpiredPendingMessages,
   reconcilePendingMessages,
 } from "./pending-messages.ts";
 import { GoalStrip, PagesStrip } from "./MetadataStrips.tsx";
@@ -104,6 +106,13 @@ export {
 const DRAFT_STORAGE_PREFIX = "tunn-chat-draft:";
 const EMPTY_COMMANDS: SlashCommand[] = [];
 const EMPTY_MODELS: ModelsResponse = { supported: false, models: [] };
+
+export function paneAgentCacheKey(
+  paneId: string,
+  agentId: string | null | undefined,
+): string {
+  return `${paneId}:${agentId ?? ""}`;
+}
 
 function parseRoute(): ParsedRoute {
   return parseRouteFromLocation({
@@ -304,15 +313,22 @@ export function App() {
   if (trackedPaneId !== route.paneId) {
     setTrackedPaneId(route.paneId);
     const nextId = route.paneId;
-    setChat(nextId ? (chatCache.peek(nextId) ?? null) : null);
+    const nextCachedChat = nextId ? (chatCache.peek(nextId) ?? null) : null;
+    const nextAgentId = nextCachedChat?.pane?.agent?.id ?? null;
+    const nextMetaKey = nextId ? paneAgentCacheKey(nextId, nextAgentId) : null;
+    setChat(nextCachedChat);
     setChatError(null);
     setWriting(null);
     setLoadingEarlier(false);
     setLoadEarlierError(null);
     setRefreshing(false);
     setRefreshReq(null);
-    setSlashCommands(nextId ? (commandsCache.peek(nextId) ?? EMPTY_COMMANDS) : EMPTY_COMMANDS);
-    setModelsInfo(nextId ? (modelsCache.peek(nextId) ?? EMPTY_MODELS) : EMPTY_MODELS);
+    setSlashCommands(
+      nextMetaKey ? (commandsCache.peek(nextMetaKey) ?? EMPTY_COMMANDS) : EMPTY_COMMANDS,
+    );
+    setModelsInfo(
+      nextMetaKey ? (modelsCache.peek(nextMetaKey) ?? EMPTY_MODELS) : EMPTY_MODELS,
+    );
     setActiveHelper(null);
     setActionError(null);
     setDraftConflict(null);
@@ -326,8 +342,14 @@ export function App() {
   const actionBusy = Boolean(route.paneId) && actionBusyPaneId === route.paneId;
   const readNowBusy = Boolean(route.paneId) && readNowBusyPaneId === route.paneId;
 
+  const activeAgentId =
+    chat && chat.pane.id === route.paneId ? (chat.pane.agent?.id ?? null) : null;
   const activePaneIdRef = useRef<string | null>(route.paneId);
   activePaneIdRef.current = route.paneId;
+  const activeAgentIdRef = useRef<string | null>(activeAgentId);
+  activeAgentIdRef.current = activeAgentId;
+  const prevCommandsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
+  const prevModelsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const loadEarlierAbortRef = useRef<AbortController | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -565,18 +587,29 @@ export function App() {
     };
   }, [route.embed, hasPaneId, syncRoute]);
 
-  // Lazily fetch slash commands once per active pane (SWR over bounded per-pane cache)
+  // Lazily fetch slash commands per active pane + agent (SWR over bounded cache)
   useEffect(() => {
     if (!route.paneId) {
+      prevCommandsPaneAgentRef.current = null;
       setSlashCommands(EMPTY_COMMANDS);
       return;
     }
     const currentPaneId = route.paneId;
-    const cached = commandsCache.get(currentPaneId);
-    setSlashCommands((prev) => {
-      const next = cached ?? EMPTY_COMMANDS;
-      return prev === next ? prev : next;
-    });
+    const currentAgentId = activeAgentId;
+    const cacheKey = paneAgentCacheKey(currentPaneId, currentAgentId);
+    const prevKey = prevCommandsPaneAgentRef.current;
+    prevCommandsPaneAgentRef.current = { paneId: currentPaneId, agentId: currentAgentId };
+    const isColdStartUpgrade =
+      prevKey !== null &&
+      prevKey.paneId === currentPaneId &&
+      prevKey.agentId === null &&
+      currentAgentId !== null;
+    const cached = commandsCache.get(cacheKey);
+    if (cached !== undefined) {
+      setSlashCommands((prev) => (prev === cached ? prev : cached));
+    } else if (!isColdStartUpgrade) {
+      setSlashCommands((prev) => (prev === EMPTY_COMMANDS ? prev : EMPTY_COMMANDS));
+    }
     const controller = new AbortController();
 
     void (async () => {
@@ -590,11 +623,14 @@ export function App() {
         if (
           controller.signal.aborted ||
           activePaneIdRef.current !== currentPaneId ||
+          activeAgentIdRef.current !== currentAgentId ||
           !Array.isArray(data.commands)
         ) {
           return;
         }
-        commandsCache.set(currentPaneId, data.commands);
+        if (currentAgentId !== null || data.commands.length > 0) {
+          commandsCache.set(cacheKey, data.commands);
+        }
         setSlashCommands(data.commands);
       } catch {
         // silent fallback
@@ -604,21 +640,32 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, commandsCache, commandsRefreshSeq]);
+  }, [route.paneId, activeAgentId, commandsCache, commandsRefreshSeq]);
 
-  // Lazily fetch available models once per active pane (SWR over bounded per-pane cache)
+  // Lazily fetch available models per active pane + agent (SWR over bounded cache)
   useEffect(() => {
     if (!route.paneId) {
+      prevModelsPaneAgentRef.current = null;
       setModelsInfo(EMPTY_MODELS);
       setModelError(null);
       return;
     }
     const currentPaneId = route.paneId;
-    const cached = modelsCache.get(currentPaneId);
-    setModelsInfo((prev) => {
-      const next = cached ?? EMPTY_MODELS;
-      return prev === next ? prev : next;
-    });
+    const currentAgentId = activeAgentId;
+    const cacheKey = paneAgentCacheKey(currentPaneId, currentAgentId);
+    const prevKey = prevModelsPaneAgentRef.current;
+    prevModelsPaneAgentRef.current = { paneId: currentPaneId, agentId: currentAgentId };
+    const isColdStartUpgrade =
+      prevKey !== null &&
+      prevKey.paneId === currentPaneId &&
+      prevKey.agentId === null &&
+      currentAgentId !== null;
+    const cached = modelsCache.get(cacheKey);
+    if (cached !== undefined) {
+      setModelsInfo((prev) => (prev === cached ? prev : cached));
+    } else if (!isColdStartUpgrade) {
+      setModelsInfo((prev) => (prev === EMPTY_MODELS ? prev : EMPTY_MODELS));
+    }
     setModelError(null);
     const controller = new AbortController();
 
@@ -633,6 +680,7 @@ export function App() {
         if (
           controller.signal.aborted ||
           activePaneIdRef.current !== currentPaneId ||
+          activeAgentIdRef.current !== currentAgentId ||
           !Array.isArray(data.models)
         ) {
           return;
@@ -642,7 +690,12 @@ export function App() {
           models: data.models,
           ...(data.keeps ? { keeps: true } : {}),
         };
-        modelsCache.set(currentPaneId, normalized);
+        if (
+          currentAgentId !== null ||
+          (normalized.supported && normalized.models.length > 0)
+        ) {
+          modelsCache.set(cacheKey, normalized);
+        }
         setModelsInfo(normalized);
       } catch {
         // silent fallback
@@ -652,7 +705,7 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [route.paneId, modelsCache, modelsRefreshSeq]);
+  }, [route.paneId, activeAgentId, modelsCache, modelsRefreshSeq]);
 
   // Subscribe to SSE for the active pane (SWR over bounded per-pane cache)
   useEffect(() => {
@@ -695,7 +748,9 @@ export function App() {
       );
       lastSigRef.current = { paneId: currentPaneId, sig: nextSig };
 
-      if (existing && existing.conversation !== merged.conversation) {
+      const conversationChanged =
+        existing !== null && existing.conversation !== merged.conversation;
+      if (conversationChanged) {
         setWriting(null);
         setLoadEarlierError(null);
       }
@@ -705,7 +760,10 @@ export function App() {
       setChatError(null);
       setRefreshing(false);
       setPendingMessages((prevPending) =>
-        reconcilePendingMessages(prevPending, currentPaneId, merged.entries),
+        reconcilePendingMessages(prevPending, currentPaneId, merged.entries, Date.now(), {
+          fresh: Boolean(incoming.fresh),
+          conversationChanged,
+        }),
       );
     };
 
@@ -883,14 +941,16 @@ export function App() {
       paneId: currentPaneId,
       seq: (prev?.seq ?? 0) + 1,
     }));
-    if (shouldReloadCommandsOnRefresh(slashCommands, commandsCache.peek(currentPaneId))) {
+    const activeMetaKey = paneAgentCacheKey(currentPaneId, activeAgentId);
+    if (shouldReloadCommandsOnRefresh(slashCommands, commandsCache.peek(activeMetaKey))) {
       setCommandsRefreshSeq((n) => n + 1);
     }
-    if (shouldReloadModelsOnRefresh(modelsInfo, modelsCache.peek(currentPaneId), modelError)) {
+    if (shouldReloadModelsOnRefresh(modelsInfo, modelsCache.peek(activeMetaKey), modelError)) {
       setModelsRefreshSeq((n) => n + 1);
     }
   }, [
     route.paneId,
+    activeAgentId,
     refreshing,
     slashCommands,
     commandsCache,
@@ -898,6 +958,19 @@ export function App() {
     modelsCache,
     modelError,
   ]);
+
+  // Arm a cleanup timer whenever any pending message is in "queued" state so delivered
+  // slash commands (/clear, /status, /cost) or non-transcript prompts never stay stuck once SSE goes quiet.
+  useEffect(() => {
+    const delay = getNextPendingExpiryDelay(pendingMessages);
+    if (delay === null) return;
+    const timer = window.setTimeout(() => {
+      setPendingMessages((prev) => pruneExpiredPendingMessages(prev));
+    }, delay);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [pendingMessages]);
 
   const activePending = useMemo(
     () => getPendingForPane(pendingMessages, route.paneId),
@@ -1156,7 +1229,7 @@ export function App() {
           return;
         }
         setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
-        setPendingMessages((prev) => markPendingQueued(prev, pendingId));
+        setPendingMessages((prev) => markPendingQueued(prev, pendingId, Date.now()));
       } catch (error) {
         const message = error instanceof Error ? error.message : "Failed to send";
         setPendingMessages((prev) => markPendingFailed(prev, pendingId, message));

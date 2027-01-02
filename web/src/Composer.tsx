@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ChatRuns,
   ModelChoiceItem,
@@ -17,7 +17,7 @@ import {
   StopIcon,
   XIcon,
 } from "./Icons.tsx";
-import { formatEffortLabel } from "./model-picker.ts";
+import { findActiveModel, formatEffortLabel } from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { extractCommandQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
@@ -60,6 +60,34 @@ export function composeMessageWithAttachments(
 }
 
 export const MAX_COMPOSER_HEIGHT_PX = 192;
+export const MODEL_MENU_MAX_HEIGHT_PX = 360;
+export const SLASH_MENU_MAX_HEIGHT_PX = 240;
+export const POPOVER_MIN_HEIGHT_PX = 120;
+export const POPOVER_TOP_CLEARANCE_PX = 12;
+
+export function computePopoverMaxHeight(
+  spaceAbove: number,
+  capPx: number = MODEL_MENU_MAX_HEIGHT_PX,
+): number | undefined {
+  if (!Number.isFinite(spaceAbove) || spaceAbove <= 0) return undefined;
+  const available = Math.floor(spaceAbove - POPOVER_TOP_CLEARANCE_PX);
+  if (available >= POPOVER_MIN_HEIGHT_PX) {
+    return Math.min(capPx, available);
+  }
+  // Popover sits 6px above .composer-shell; leave >= 4px clearance from viewport top.
+  const hardFit = Math.floor(spaceAbove - 10);
+  return Math.min(capPx, Math.max(48, hardFit));
+}
+
+export function resolveComposerModelLabel(
+  models: readonly ModelChoiceItem[],
+  runs?: ChatRuns,
+): string | null {
+  const matched = findActiveModel(models, runs)?.name?.trim();
+  if (matched) return matched;
+  const fallback = runs?.model?.name?.trim();
+  return fallback || null;
+}
 
 export interface TextareaHeightLike {
   readonly clientWidth: number;
@@ -160,6 +188,7 @@ export function Composer({
   onSelectEffort?: (effort: string) => Promise<boolean> | void;
   onClearModelError?: () => void;
 }) {
+  const composerShellRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
@@ -175,6 +204,7 @@ export function Composer({
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [popoverSpaceAbove, setPopoverSpaceAbove] = useState<number | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
 
@@ -278,6 +308,39 @@ export function Composer({
       document.removeEventListener("pointerdown", onPointerDown);
     };
   }, [modelMenuOpen]);
+
+  const popoverOpen = menuOpen || (modelMenuOpen && hasModels);
+
+  // Measure available space above .composer-shell while SlashMenu or ModelPicker is open
+  // so tall multi-line drafts or keyboard-open viewports never clip the popover above the top edge.
+  useLayoutEffect(() => {
+    if (!popoverOpen) {
+      setPopoverSpaceAbove(null);
+      return;
+    }
+    const measure = () => {
+      const shell = composerShellRef.current;
+      if (!shell) return;
+      const rect = shell.getBoundingClientRect();
+      const visualTop = Math.max(0, window.visualViewport?.offsetTop ?? 0);
+      const next = Math.max(0, rect.top - visualTop);
+      setPopoverSpaceAbove((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", measure);
+    vv?.addEventListener("scroll", measure);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (composerShellRef.current) ro?.observe(composerShellRef.current);
+    if (document.documentElement) ro?.observe(document.documentElement);
+    return () => {
+      window.removeEventListener("resize", measure);
+      vv?.removeEventListener("resize", measure);
+      vv?.removeEventListener("scroll", measure);
+      ro?.disconnect();
+    };
+  }, [popoverOpen, draft]);
 
   // Auto-resize composer textarea comfortably between 1 and ~8 lines
   useEffect(() => {
@@ -488,6 +551,14 @@ export function Composer({
   const toggleModelMenu = () => {
     if (isWorking || !hasModels) return;
     onClearModelError?.();
+    const opening = !modelMenuOpen;
+    if (
+      opening &&
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(pointer: coarse)")?.matches
+    ) {
+      textareaRef.current?.blur();
+    }
     setModelMenuOpen((prev) => {
       const next = !prev;
       if (next && commandQuery !== null) {
@@ -573,8 +644,9 @@ export function Composer({
 
   // Build borderless inline metadata parts inside the card bottom row
   const textParts: string[] = [];
-  if (runs?.model?.name) {
-    textParts.push(runs.model.name);
+  const activeModelName = resolveComposerModelLabel(models, runs);
+  if (activeModelName) {
+    textParts.push(activeModelName);
   }
   if (runs?.effort) {
     textParts.push(formatEffortLabel(runs.effort).toLowerCase() === "xhigh" ? "XHigh" : runs.effort);
@@ -596,12 +668,22 @@ export function Composer({
       ? formatDuration(Math.round(worked / 1_000))
       : null;
 
+  const slashMenuMaxHeight =
+    popoverSpaceAbove !== null
+      ? computePopoverMaxHeight(popoverSpaceAbove, SLASH_MENU_MAX_HEIGHT_PX)
+      : undefined;
+  const modelMenuMaxHeight =
+    popoverSpaceAbove !== null
+      ? computePopoverMaxHeight(popoverSpaceAbove, MODEL_MENU_MAX_HEIGHT_PX)
+      : undefined;
+
   return (
     <div className="composer-dock">
-      <div className="composer-shell">
+      <div ref={composerShellRef} className="composer-shell">
         {menuOpen && (
           <SlashMenu
             menuRef={slashMenuRef}
+            maxHeight={slashMenuMaxHeight}
             commands={slashMatches}
             activeIndex={safeIndex}
             onHover={setActiveIndex}
@@ -612,6 +694,7 @@ export function Composer({
         {modelMenuOpen && hasModels && (
           <ModelPicker
             menuRef={modelMenuRef}
+            maxHeight={modelMenuMaxHeight}
             models={models}
             runs={runs}
             keeps={modelsKeeps}

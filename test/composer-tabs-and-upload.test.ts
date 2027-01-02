@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Composer } from "../web/src/Composer.tsx";
+import {
+  Composer,
+  computePopoverMaxHeight,
+  MODEL_MENU_MAX_HEIGHT_PX,
+  resolveComposerModelLabel,
+  SLASH_MENU_MAX_HEIGHT_PX,
+} from "../web/src/Composer.tsx";
 import { PlusIcon } from "../web/src/Icons.tsx";
 
 function baseComposerProps(
@@ -195,5 +201,38 @@ describe("Composer queue strip", () => {
     expect(multiHtml).toContain(">Queued (2)</span>");
     expect(multiHtml).toContain("First follow-up");
     expect(multiHtml).toContain("Second follow-up");
+  });
+});
+
+describe("Composer model display name and dynamic popover height", () => {
+  it("resolves friendly display name from models instead of raw slug gemini-4-carbon", () => {
+    const models = [
+      { id: "gemini-4-carbon", name: "Gemini Carbon", efforts: ["low", "medium", "high"], usual: "medium" },
+      { id: "gemini-pro-orchestrator-neon", name: "Gemini Neon", efforts: ["low", "medium", "high"], usual: "high" },
+    ];
+    const runs = {
+      model: { id: "gemini-4-carbon", name: "gemini-4-carbon" },
+      effort: "medium",
+    };
+
+    expect(resolveComposerModelLabel(models, runs)).toBe("Gemini Carbon");
+    expect(resolveComposerModelLabel([], runs)).toBe("gemini-4-carbon");
+    expect(resolveComposerModelLabel(models, undefined)).toBeNull();
+
+    const html = renderToStaticMarkup(
+      React.createElement(Composer, baseComposerProps({ models, runs })),
+    );
+    expect(html).toContain(">Gemini Carbon · medium</span>");
+    expect(html).not.toContain("gemini-4-carbon");
+  });
+
+  it("computes dynamic popover maxHeight from available space above .composer-shell", () => {
+    expect(computePopoverMaxHeight(600, MODEL_MENU_MAX_HEIGHT_PX)).toBe(360);
+    expect(computePopoverMaxHeight(600, SLASH_MENU_MAX_HEIGHT_PX)).toBe(240);
+    expect(computePopoverMaxHeight(220, MODEL_MENU_MAX_HEIGHT_PX)).toBe(208);
+    expect(computePopoverMaxHeight(180, SLASH_MENU_MAX_HEIGHT_PX)).toBe(168);
+    // Keep top clearance >= 4px even when spaceAbove is tight (popover bottom is shellTop - 6)
+    expect(computePopoverMaxHeight(120, MODEL_MENU_MAX_HEIGHT_PX)).toBe(110);
+    expect(computePopoverMaxHeight(0)).toBeUndefined();
   });
 });

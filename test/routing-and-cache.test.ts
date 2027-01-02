@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   buildHashPaneRoute,
   isHashRoute,
+  paneAgentCacheKey,
   parseRouteFromLocation,
   reconcileRouteUpdate,
 } from "../web/src/App.tsx";
@@ -446,5 +447,15 @@ describe("reconcileRouteUpdate (App hash update stability)", () => {
     expect(added).not.toBe(withoutTabs);
     expect(added.tabCount).toBe(2);
     expect(added.paneId).toBe("t9g");
+  });
+});
+
+describe("paneAgentCacheKey", () => {
+  it("separates cold-start null agent from detected agent ids on the same pane", () => {
+    expect(paneAgentCacheKey("t1", null)).toBe("t1:");
+    expect(paneAgentCacheKey("t1", undefined)).toBe("t1:");
+    expect(paneAgentCacheKey("t1", "agy")).toBe("t1:agy");
+    expect(paneAgentCacheKey("t1", "claude")).toBe("t1:claude");
+    expect(paneAgentCacheKey("t1", null)).not.toBe(paneAgentCacheKey("t1", "agy"));
   });
 });

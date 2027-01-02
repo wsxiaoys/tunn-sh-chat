@@ -4,11 +4,16 @@ import {
   countUserEntries,
   createPendingMessage,
   dismissPendingMessage,
+  getNextPendingExpiryDelay,
   getPendingForPane,
+  isSlashCommandText,
   markPendingFailed,
   markPendingQueued,
   markPendingRetrying,
+  pruneExpiredPendingMessages,
   reconcilePendingMessages,
+  SLASH_COMMAND_QUEUED_MS,
+  STALE_QUEUED_MS,
 } from "../web/src/pending-messages.ts";
 
 function userEntry(id: string, text: string, at: number | null = 10_000): ChatEntry {
@@ -217,5 +222,90 @@ describe("pending-messages lifecycle and reconciliation", () => {
     // Tick 3: second "continue" lands -> now p2 reconciles cleanly
     const tick3: ChatEntry[] = [...tick1, userEntry("u3", "continue", 12_500)];
     expect(reconcilePendingMessages(afterTick2, "pane-1", tick3, 13_000)).toEqual([]);
+  });
+
+  it("drops delivered /clear slash commands immediately on fresh empty snapshot or conversation change", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Hello", 1_000)];
+    const sendingClear = createPendingMessage("pane-1", "/clear", initial, 2_000, "p-clear");
+    expect(isSlashCommandText("  /clear")).toBe(true);
+    expect(isSlashCommandText("hello")).toBe(false);
+
+    // While still "sending", do NOT drop prematurely on fresh empty snapshot
+    expect(
+      reconcilePendingMessages([sendingClear], "pane-1", [], 2_100, { fresh: true }),
+    ).toHaveLength(1);
+
+    // Once delivered ("queued"), fresh:true empty snapshot drops /clear immediately
+    const queuedClear = markPendingQueued([sendingClear], "p-clear", 2_200);
+    expect(
+      reconcilePendingMessages(queuedClear, "pane-1", [], 2_300, { fresh: true }),
+    ).toEqual([]);
+
+    // Conversation change also drops delivered slash command immediately even if new conversation has entries
+    const queuedNew = markPendingQueued(
+      [createPendingMessage("pane-1", " /new", initial, 2_000, "p-new")],
+      "p-new",
+      2_200,
+    );
+    expect(
+      reconcilePendingMessages(queuedNew, "pane-1", initial, 2_300, {
+        fresh: true,
+        conversationChanged: true,
+      }),
+    ).toEqual([]);
+
+    // Ordinary non-slash queued messages stay visible on fresh:true empty snapshot until STALE_QUEUED_MS
+    const queuedPrompt = markPendingQueued(
+      [createPendingMessage("pane-1", "Explain this", initial, 2_000, "p-msg")],
+      "p-msg",
+      2_200,
+    );
+    expect(
+      reconcilePendingMessages(queuedPrompt, "pane-1", [], 2_300, { fresh: true }),
+    ).toHaveLength(1);
+  });
+
+  it("schedules and prunes delivered slash commands (4s) and ordinary messages (30s) via timer helpers", () => {
+    const slash = markPendingQueued(
+      [createPendingMessage("pane-1", "/status", [], 10_000, "p-slash")],
+      "p-slash",
+      10_500,
+    )[0]!;
+    const normal = markPendingQueued(
+      [createPendingMessage("pane-1", "Run tests", [], 10_000, "p-normal")],
+      "p-normal",
+      10_200,
+    )[0]!;
+    const sending = createPendingMessage("pane-1", "/cost", [], 10_000, "p-sending");
+    const failed = markPendingFailed(
+      [createPendingMessage("pane-1", "/clear", [], 10_000, "p-failed")],
+      "p-failed",
+      "Offline",
+    )[0]!;
+
+    // Sending & failed messages never arm a cleanup timer
+    expect(getNextPendingExpiryDelay([sending, failed], 11_000)).toBeNull();
+
+    // Earliest expiry is slash command (queuedAt 10_500 + SLASH_COMMAND_QUEUED_MS 4_000 = 14_500)
+    expect(SLASH_COMMAND_QUEUED_MS).toBe(4_000);
+    expect(STALE_QUEUED_MS).toBe(30_000);
+    expect(getNextPendingExpiryDelay([slash, normal, sending, failed], 11_500)).toBe(3_000);
+
+    // At t = 14_499, nothing pruned yet
+    expect(
+      pruneExpiredPendingMessages([slash, normal, sending, failed], 14_499).map((m) => m.id),
+    ).toEqual(["p-slash", "p-normal", "p-sending", "p-failed"]);
+
+    // At t = 14_500, /status expires cleanly while normal, sending, failed remain
+    const afterSlashExpiry = pruneExpiredPendingMessages([slash, normal, sending, failed], 14_500);
+    expect(afterSlashExpiry.map((m) => m.id)).toEqual(["p-normal", "p-sending", "p-failed"]);
+
+    // Next delay targets normal message (queuedAt 10_200 + 30_000 = 40_200 -> 25_700ms remaining)
+    expect(getNextPendingExpiryDelay(afterSlashExpiry, 14_500)).toBe(25_700);
+
+    // At t = 40_200, normal expires too; sending & failed remain untouched
+    const afterNormalExpiry = pruneExpiredPendingMessages(afterSlashExpiry, 40_200);
+    expect(afterNormalExpiry.map((m) => m.id)).toEqual(["p-sending", "p-failed"]);
+    expect(getNextPendingExpiryDelay(afterNormalExpiry, 40_200)).toBeNull();
   });
 });

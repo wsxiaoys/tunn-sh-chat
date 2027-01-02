@@ -5,6 +5,7 @@ import { findActiveModel, formatEffortLabel } from "./model-picker.ts";
 
 export function ModelPicker({
   menuRef,
+  maxHeight,
   models,
   runs,
   keeps,
@@ -14,6 +15,7 @@ export function ModelPicker({
   onSelectEffort,
 }: {
   menuRef?: RefObject<HTMLDivElement | null>;
+  maxHeight?: number;
   models: readonly ModelChoiceItem[];
   runs?: ChatRuns;
   keeps?: boolean;
@@ -32,6 +34,7 @@ export function ModelPicker({
     <div
       ref={menuRef}
       className="model-menu"
+      style={maxHeight !== undefined ? { maxHeight: `${maxHeight}px` } : undefined}
       role="dialog"
       aria-label="Model and effort"
     >
