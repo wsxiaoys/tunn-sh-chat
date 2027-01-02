@@ -33,8 +33,6 @@ describe("Plan classification and Going integration", () => {
           plan: { steps: [] },
           goingOpen: false,
           pagesOpen: false,
-          onToggleGoing: () => {},
-          onTogglePages: () => {},
         }),
       ),
     ).toBe("");
@@ -69,8 +67,6 @@ describe("Plan classification and Going integration", () => {
         plan: inProgress,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(chipHtml).toContain("going-chip is-active");

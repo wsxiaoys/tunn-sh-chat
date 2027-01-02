@@ -17,31 +17,14 @@ export function buildPictureUrl(
 function EntryPictureItem({
   src,
   alt,
-  embed = false,
 }: {
   src: string;
   alt: string;
-  embed?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
 
   if (failed) {
     return <span className="entry-picture-fallback">Image unavailable</span>;
-  }
-
-  const img = (
-    <img
-      src={src}
-      alt={alt}
-      className="entry-picture-img"
-      loading="lazy"
-      decoding="async"
-      onError={() => setFailed(true)}
-    />
-  );
-
-  if (embed) {
-    return <div className="entry-picture-frame">{img}</div>;
   }
 
   return (
@@ -52,7 +35,14 @@ function EntryPictureItem({
       className="entry-picture-frame"
       title="Open full image"
     >
-      {img}
+      <img
+        src={src}
+        alt={alt}
+        className="entry-picture-img"
+        loading="lazy"
+        decoding="async"
+        onError={() => setFailed(true)}
+      />
     </a>
   );
 }
@@ -63,7 +53,6 @@ export function EntryPictures({
   helperId,
   entryId,
   count,
-  embed = false,
   compact = false,
 }: {
   paneId?: string | null;
@@ -86,7 +75,6 @@ export function EntryPictures({
             key={`${idx}:${src}`}
             src={src}
             alt={`Attachment ${idx + 1}`}
-            embed={embed}
           />
         );
       })}
