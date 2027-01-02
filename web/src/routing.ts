@@ -98,3 +98,13 @@ export function buildHashPaneRoute(paneId: string, currentHash: string): string 
   const suffix = query ? `?${query}` : "";
   return `#/pane/${encodeURIComponent(paneId)}${suffix}`;
 }
+
+/**
+ * Builds the root hash string (`#/[?existingHashQuery]`) while preserving any
+ * existing hash query parameters.
+ */
+export function buildHashRootRoute(currentHash: string): string {
+  const { query } = splitHash(currentHash);
+  const suffix = query ? `?${query}` : "";
+  return `#/${suffix}`;
+}

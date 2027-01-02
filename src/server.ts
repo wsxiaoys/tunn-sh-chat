@@ -1,4 +1,5 @@
 import type { Written } from "../vendor/ovis/packages/agents/agent.ts";
+import type { FilePrefixStamp } from "./agy-dedup.ts";
 import { type AssetResolver, createAssetResolver } from "./assets.ts";
 import { entriesHaveTextAfter, mergeChatDelta } from "./chat-merge.ts";
 import { ChatService, ChatServiceError, MAX_UPLOAD_BYTES } from "./chat-service.ts";
@@ -51,6 +52,7 @@ interface PaneWatcher {
   recordPath: string | null;
   after: string | null;
   mark: string | null;
+  fileStamp: FilePrefixStamp | null;
   lastSnapshot: ChatResponse | null;
   lastMetaFingerprint: string | null;
   lastFallbackFingerprint: string | null;
@@ -385,6 +387,7 @@ export function createPaneWatcherHub(
           recordPath: watcher.recordPath,
           after: watcher.after,
           mark: watcher.mark,
+          fileStamp: watcher.fileStamp,
         });
         if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
 
@@ -396,6 +399,7 @@ export function createPaneWatcherHub(
         watcher.recordPath = result.recordPath;
         watcher.mark = result.mark;
         watcher.after = result.chat.after;
+        watcher.fileStamp = result.fileStamp ?? null;
         watcher.lastSnapshot = mergeChatDelta(watcher.lastSnapshot, result.chat);
         watcher.lastErrorFingerprint = null;
 
@@ -567,6 +571,7 @@ export function createPaneWatcherHub(
         recordPath: null,
         after: null,
         mark: null,
+        fileStamp: null,
         lastSnapshot: null,
         lastMetaFingerprint: null,
         lastFallbackFingerprint: null,

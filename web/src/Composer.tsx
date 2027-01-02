@@ -273,6 +273,7 @@ export function Composer({
   sending,
   actionBusy,
   sendError,
+  noAgent = false,
   embed = false,
   tabCount = null,
   onChangeDraft,
@@ -314,6 +315,7 @@ export function Composer({
   sending: boolean;
   actionBusy: boolean;
   sendError: string | null;
+  noAgent?: boolean;
   embed?: boolean;
   tabCount?: number | null;
   onChangeDraft: (next: string) => void;
@@ -340,6 +342,8 @@ export function Composer({
   const submittedThisTickRef = useRef(false);
   const paneIdRef = useRef<string | null>(paneId);
   paneIdRef.current = paneId;
+  const noAgentRef = useRef(noAgent);
+  noAgentRef.current = noAgent;
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -383,8 +387,9 @@ export function Composer({
   );
   const hasUploading = attachments.some((a) => a.status === "uploading");
   const hasReadyAttachments = readyReferences.length > 0;
+  const inputDisabled = !paneId || noAgent;
   const hasPayload = hasDraft || hasReadyAttachments;
-  const canSend = Boolean(paneId) && !sending && !hasUploading && hasPayload;
+  const canSend = !inputDisabled && !sending && !hasUploading && hasPayload;
   const hasModels = models.length > 0;
 
   const commandQuery = useMemo(() => extractCommandQuery(draft, commands), [draft, commands]);
@@ -394,7 +399,11 @@ export function Composer({
   }, [commands, commandQuery, dismissedDraft, draft]);
 
   const menuOpen =
-    !modelMenuOpen && commandQuery !== null && dismissedDraft !== draft && slashMatches.length > 0;
+    !inputDisabled &&
+    !modelMenuOpen &&
+    commandQuery !== null &&
+    dismissedDraft !== draft &&
+    slashMatches.length > 0;
   const safeIndex =
     slashMatches.length > 0 ? Math.min(activeIndex, slashMatches.length - 1) : 0;
 
@@ -415,6 +424,7 @@ export function Composer({
 
   const cleanSuggestion = suggestion?.trim() || null;
   const showSuggestion =
+    !inputDisabled &&
     Boolean(cleanSuggestion) &&
     !hasDraft &&
     !menuOpen &&
@@ -435,6 +445,13 @@ export function Composer({
     dragDepthRef.current = 0;
     setDragging(false);
   }, [paneId]);
+
+  useEffect(() => {
+    if (inputDisabled) {
+      dragDepthRef.current = 0;
+      setDragging(false);
+    }
+  }, [inputDisabled]);
 
   const modelPickerVisible = modelMenuOpen && hasModels && !isWorking && !isBlocked;
 
@@ -557,7 +574,7 @@ export function Composer({
 
   // Desktop-only auto-focus on pane switch (never pop soft keyboard on touch/mobile)
   useEffect(() => {
-    if (!paneId) return;
+    if (!paneId || noAgentRef.current) return;
     if (
       typeof window !== "undefined" &&
       window.matchMedia?.("(pointer: fine) and (min-width: 769px)").matches
@@ -568,7 +585,7 @@ export function Composer({
 
   const uploadFiles = (files: readonly File[]) => {
     const targetPaneId = paneIdRef.current;
-    if (!targetPaneId || files.length === 0) return;
+    if (!targetPaneId || noAgentRef.current || files.length === 0) return;
 
     for (const file of files) {
       const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -638,7 +655,7 @@ export function Composer({
   };
 
   const handleSubmit = () => {
-    if (!canSend || !paneId || submittedThisTickRef.current) return;
+    if (!canSend || inputDisabled || !paneId || submittedThisTickRef.current) return;
     const composed = composeMessageWithAttachments(draft, readyReferences);
     if (!composed) return;
     submittedThisTickRef.current = true;
@@ -665,7 +682,7 @@ export function Composer({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    if (!paneId) return;
+    if (inputDisabled) return;
     const dt = e.clipboardData;
     if (!dt) return;
 
@@ -691,20 +708,20 @@ export function Composer({
     Boolean(dt && Array.from(dt.types).includes("Files"));
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
     setDragging(true);
   };
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!paneId || !hasDraggedFiles(e.dataTransfer)) return;
+    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -713,7 +730,7 @@ export function Composer({
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!paneId) return;
+    if (inputDisabled) return;
     const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
     if (files.length === 0 && !hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
@@ -1026,6 +1043,7 @@ export function Composer({
             ref={fileInputRef}
             type="file"
             multiple
+            disabled={inputDisabled}
             className="sr-only-input"
             tabIndex={-1}
             aria-hidden="true"
@@ -1073,17 +1091,19 @@ export function Composer({
             ref={textareaRef}
             rows={1}
             value={draft}
-            disabled={!paneId}
+            disabled={inputDisabled}
             placeholder={
-              paneId
-                ? cleanReplyTo
-                  ? "Reply directly…"
-                  : asidesCount > 0
-                    ? `Answer ${asidesCount === 1 ? "pending question" : `${asidesCount} pending questions`}…`
-                    : isWorking
-                      ? "Type to steer or queue next message…"
-                      : "Message agent…"
-                : "Select a pane…"
+              noAgent
+                ? "No coding agent detected in this pane…"
+                : paneId
+                  ? cleanReplyTo
+                    ? "Reply directly…"
+                    : asidesCount > 0
+                      ? `Answer ${asidesCount === 1 ? "pending question" : `${asidesCount} pending questions`}…`
+                      : isWorking
+                        ? "Type to steer or queue next message…"
+                        : "Message agent…"
+                  : "Select a pane…"
             }
             onCompositionStart={() => {
               composingRef.current = true;
@@ -1209,7 +1229,7 @@ export function Composer({
               <button
                 type="button"
                 className="attach-btn"
-                disabled={!paneId}
+                disabled={inputDisabled}
                 aria-label="Attach image or file"
                 title="Attach image or file"
                 onClick={() => fileInputRef.current?.click()}

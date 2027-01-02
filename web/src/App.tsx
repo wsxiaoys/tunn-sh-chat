@@ -22,6 +22,11 @@ import type {
   WritingEvent,
 } from "../../src/types.ts";
 import { Composer, type DraftConflictState } from "./Composer.tsx";
+import {
+  fetchPanesWithOfflineFallback,
+  overlayLivePane,
+  resolveDesktopPaneAfterList,
+} from "./desktop-panes.ts";
 import { MenuIcon, MoonIcon, SunIcon } from "./Icons.tsx";
 import {
   advanceTouchGesture,
@@ -69,6 +74,7 @@ import {
 } from "./refresh-pill.ts";
 import {
   buildHashPaneRoute,
+  buildHashRootRoute,
   isHashRoute,
   type ParsedRoute,
   parseRouteFromLocation,
@@ -99,7 +105,16 @@ export {
   type LoadingPlaceholderTimerApi,
 } from "./loading-placeholder.ts";
 export {
+  buildOfflinePanesState,
+  fetchPanesWithOfflineFallback,
+  overlayLivePane,
+  overlayLivePaneInList,
+  resolveDesktopPaneAfterList,
+  type DesktopPaneDecision,
+} from "./desktop-panes.ts";
+export {
   buildHashPaneRoute,
+  buildHashRootRoute,
   isHashRoute,
   parseRouteFromLocation,
   type PaletteOverrides,
@@ -436,6 +451,9 @@ export function App() {
   activePaneIdRef.current = route.paneId;
   const activeAgentIdRef = useRef<string | null>(activeAgentId);
   activeAgentIdRef.current = activeAgentId;
+  const panesStateRef = useRef<PanesResponse | null>(panesState);
+  panesStateRef.current = panesState;
+  const loadPanesRef = useRef<(() => void) | null>(null);
   const prevCommandsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const prevModelsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const loadEarlierAbortRef = useRef<AbortController | null>(null);
@@ -639,47 +657,96 @@ export function App() {
     [syncRoute],
   );
 
-  const hasPaneId = Boolean(route.paneId);
-
   // Poll pane list (only outside embed mode)
   useEffect(() => {
-    if (route.embed) return;
+    if (route.embed) {
+      loadPanesRef.current = null;
+      return;
+    }
     let cancelled = false;
+    let loadSeq = 0;
 
     const loadPanes = async () => {
-      try {
-        const res = await fetch("/api/panes");
-        if (!res.ok) return;
-        const data = (await res.json()) as PanesResponse;
-        if (cancelled) return;
-        setPanesState(data);
-        if (!activePaneIdRef.current && data.panes.length > 0) {
-          const preferred = data.panes.find((p) => p.active) ?? data.panes[0]!;
-          if (isHashRoute(window.location.hash)) {
-            const nextHash = buildHashPaneRoute(preferred.id, window.location.hash);
-            window.history.replaceState(
-              null,
-              "",
-              `${window.location.pathname}${window.location.search}${nextHash}`,
-            );
-          } else {
-            const nextUrl = `/pane/${encodeURIComponent(preferred.id)}${window.location.search}`;
-            window.history.replaceState(null, "", nextUrl);
-          }
-          syncRoute();
+      const seq = ++loadSeq;
+      const data = await fetchPanesWithOfflineFallback(
+        fetch,
+        () => panesStateRef.current,
+      );
+      if (cancelled || seq !== loadSeq) return;
+      setPanesState(data);
+
+      const currentPaneId = activePaneIdRef.current;
+      const decision = resolveDesktopPaneAfterList(
+        currentPaneId,
+        data.panes,
+        data.sock_connected,
+      );
+
+      if (decision.action === "select") {
+        if (currentPaneId && currentPaneId !== decision.paneId) {
+          chatCache.delete(currentPaneId);
         }
-      } catch {
-        // retry on next interval
+        setChatError(null);
+        setActiveHelper(null);
+        if (isHashRoute(window.location.hash)) {
+          const nextHash = buildHashPaneRoute(decision.paneId, window.location.hash);
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.search}${nextHash}`,
+          );
+        } else {
+          const nextUrl = `/pane/${encodeURIComponent(decision.paneId)}${window.location.search}`;
+          window.history.replaceState(null, "", nextUrl);
+        }
+        syncRoute();
+      } else if (decision.action === "clear") {
+        if (currentPaneId) {
+          chatCache.delete(currentPaneId);
+        }
+        setChat(null);
+        setChatError(null);
+        setActiveHelper(null);
+        if (isHashRoute(window.location.hash)) {
+          const nextHash = buildHashRootRoute(window.location.hash);
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.search}${nextHash}`,
+          );
+        } else {
+          const nextUrl = `/${window.location.search}`;
+          window.history.replaceState(null, "", nextUrl);
+        }
+        syncRoute();
       }
     };
 
-    void loadPanes();
-    const timer = window.setInterval(() => void loadPanes(), 4_000);
+    const triggerLoadPanes = () => {
+      void loadPanes();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerLoadPanes();
+      }
+    };
+    const onOnline = () => {
+      triggerLoadPanes();
+    };
+
+    loadPanesRef.current = triggerLoadPanes;
+    triggerLoadPanes();
+    const timer = window.setInterval(triggerLoadPanes, 4_000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onOnline);
     return () => {
       cancelled = true;
+      loadPanesRef.current = null;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onOnline);
     };
-  }, [route.embed, hasPaneId, syncRoute]);
+  }, [route.embed, chatCache, syncRoute]);
 
   // Lazily fetch slash commands per active pane + agent (SWR over bounded cache)
   useEffect(() => {
@@ -914,6 +981,9 @@ export function App() {
         if (parsed.status === 404) {
           chatCache.delete(currentPaneId);
           setChat(null);
+          if (!route.embed) {
+            loadPanesRef.current?.();
+          }
         }
         setChatError(parsed.error);
         setRefreshing(false);
@@ -1420,7 +1490,7 @@ export function App() {
 
   const handleSend = (overrideText?: string) => {
     const paneId = route.paneId;
-    if (!paneId) return;
+    if (!paneId || !paneHasAgent) return;
     const text = (overrideText ?? draftRef.current).trim();
     if (!text) return;
     if (
@@ -1666,25 +1736,33 @@ export function App() {
     return handleAction({ answer_text: text });
   };
 
-  // Group panes by sanitized workspace label
+  const liveChatPane = chat && chat.pane.id === route.paneId ? chat.pane : null;
+
+  // Group panes by sanitized workspace label, overlaying live SSE fields on the active pane
   const groupedPanes = useMemo(() => {
     const groups = new Map<
       string,
       Array<{ pane: PaneSummary; display: ReturnType<typeof formatPaneDisplay> }>
     >();
-    for (const pane of panesState?.panes ?? []) {
+    for (const rawPane of panesState?.panes ?? []) {
+      const pane = overlayLivePane(rawPane, liveChatPane);
       const display = formatPaneDisplay(pane);
       const list = groups.get(display.workspaceLabel) ?? [];
       list.push({ pane, display });
       groups.set(display.workspaceLabel, list);
     }
     return [...groups.entries()];
-  }, [panesState?.panes]);
+  }, [panesState?.panes, liveChatPane]);
 
   const activePane =
-    (chat && chat.pane.id === route.paneId ? chat.pane : null) ??
+    liveChatPane ??
     panesState?.panes.find((p) => p.id === route.paneId) ??
     null;
+
+  const paneHasAgent = !(
+    (chat?.from === "none" && chat.reason === "no_agent") ||
+    (activePane !== null && activePane.agent === null)
+  );
 
   const activeDisplay = useMemo(
     () => (activePane ? formatPaneDisplay(activePane) : null),
@@ -2041,6 +2119,7 @@ export function App() {
               sending={false}
               actionBusy={actionBusy}
               sendError={actionError}
+              noAgent={!paneHasAgent}
               embed={route.embed}
               tabCount={route.tabCount}
               onChangeDraft={handleDraftChange}

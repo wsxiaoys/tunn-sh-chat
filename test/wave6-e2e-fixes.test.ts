@@ -321,7 +321,7 @@ describe("Defect 2: per-tab FIFO input serialization mutex", () => {
 
     const service = new ChatService(muxer, {
       sleep: async () => {},
-      resolveAgent: () => ({ info: null, agent: undefined }),
+      resolveAgent: () => ({ info: { id: "stub", name: "Stub" }, agent: undefined }),
     });
 
     const pA = service.sendMessage("p-A", "hello A");

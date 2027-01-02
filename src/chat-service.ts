@@ -10,6 +10,15 @@ import { asksIn } from "../vendor/ovis/packages/wire/asks.ts";
 import { listedAs } from "../vendor/ovis/packages/wire/models.ts";
 import { KEYS, type Detail, type Entry, type ModelChange, type Runs, type Task } from "../vendor/ovis/packages/wire/v1.ts";
 import {
+  computeFilePrefixStamp,
+  type FilePrefixStamp,
+  filterEntriesByActiveOffsets,
+  foldAgyTranscriptOffsets,
+  invalidateAgyFoldCache,
+  isPrefixUnchanged,
+  parseByteOffsetCursor,
+} from "./agy-dedup.ts";
+import {
   type MuxerClientLike,
   MuxerClientError,
   type MuxerTab,
@@ -124,12 +133,14 @@ export interface PollPaneStateInput {
   recordPath: string | null;
   after: string | null;
   mark: string | null;
+  fileStamp?: FilePrefixStamp | null;
 }
 
 export interface PollPaneStateResult {
   chat: ChatResponse;
   recordPath: string | null;
   mark: string | null;
+  fileStamp?: FilePrefixStamp | null;
   screen: string;
   agent: Agent | undefined;
   compacts: boolean;
@@ -2250,13 +2261,22 @@ export class ChatService {
     const recordPath = resolved.path;
     const conversation = basename(recordPath);
     const sameRequestedConv = !requestedConv || requestedConv === conversation;
-    const wantDelta = Boolean(afterCursor && sameRequestedConv);
+    let wantDelta = Boolean(afterCursor && sameRequestedConv);
+    if (wantDelta && agent.id === "agy") {
+      const afterByte = parseByteOffsetCursor(afterCursor);
+      if (afterByte !== null) {
+        const folded = await foldAgyTranscriptOffsets(recordPath);
+        if (folded?.hadNonMonotonicAfter(afterByte)) {
+          wantDelta = false;
+        }
+      }
+    }
 
     const [mark, initialParsed, workData, pages] = await Promise.all([
       agent.records.mark(recordPath).catch(() => null),
       wantDelta
-        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: afterCursor })
-        : this.#readTranscript(agent.records, recordPath, tab.cwd),
+        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: afterCursor }, agent.id)
+        : this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id),
       this.#collectWork(agent.records, recordPath, tab.cwd),
       this.#collectPages(agent.records, recordPath),
     ]);
@@ -2265,7 +2285,7 @@ export class ChatService {
     let parsed = initialParsed;
     if (wantDelta && !parsed) {
       // Rewind or cursor past EOF: fall back to a full fresh page
-      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd);
+      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id);
       fresh = true;
     }
 
@@ -2430,6 +2450,7 @@ export class ChatService {
         },
         recordPath: null,
         mark: null,
+        fileStamp: null,
         screen,
         agent,
         compacts,
@@ -2468,6 +2489,7 @@ export class ChatService {
         },
         recordPath: null,
         mark: null,
+        fileStamp: null,
         screen,
         agent,
         compacts,
@@ -2478,7 +2500,20 @@ export class ChatService {
     const recordPath = resolved.path;
     const conversation = basename(recordPath);
     const mark = await agent.records.mark(recordPath).catch(() => null);
-    const sameRecord = state.recordPath === recordPath && state.after !== null;
+    let sameRecord = state.recordPath === recordPath && state.after !== null;
+
+    // Prefix-rewrite guard: verify (dev, ino, size >= afterByte) and SHA-256 of [0, afterByte)
+    // before trusting either the unchanged-mark fast path or an incremental `after` delta.
+    if (sameRecord && state.fileStamp) {
+      const prefixOk = await isPrefixUnchanged(recordPath, state.fileStamp);
+      if (!prefixOk) {
+        sameRecord = false;
+        if (agent.id === "agy") {
+          invalidateAgyFoldCache(recordPath);
+        }
+      }
+    }
+
     const cachedMeta = this.#recordMeta.get(recordPath);
 
     // Fast path: record mark unchanged since last poll — skip transcript & pages re-read
@@ -2533,6 +2568,7 @@ export class ChatService {
         },
         recordPath,
         mark,
+        fileStamp: state.fileStamp ?? null,
         screen,
         agent,
         compacts,
@@ -2540,10 +2576,22 @@ export class ChatService {
       };
     }
 
+    if (sameRecord) {
+      const afterByte = parseByteOffsetCursor(state.after);
+      if (afterByte === 0) {
+        sameRecord = false;
+      } else if (agent.id === "agy" && afterByte !== null) {
+        const folded = await foldAgyTranscriptOffsets(recordPath);
+        if (folded?.hadNonMonotonicAfter(afterByte)) {
+          sameRecord = false;
+        }
+      }
+    }
+
     const [initialParsed, workData, pages] = await Promise.all([
       sameRecord
-        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: state.after! })
-        : this.#readTranscript(agent.records, recordPath, tab.cwd),
+        ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: state.after! }, agent.id)
+        : this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id),
       this.#collectWork(agent.records, recordPath, tab.cwd),
       this.#collectPages(agent.records, recordPath),
     ]);
@@ -2551,7 +2599,7 @@ export class ChatService {
     let fresh = !sameRecord;
     let parsed = initialParsed;
     if (sameRecord && !parsed) {
-      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd);
+      parsed = await this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id);
       fresh = true;
     }
 
@@ -2585,12 +2633,19 @@ export class ChatService {
         },
         recordPath: null,
         mark: null,
+        fileStamp: null,
         screen,
         agent,
         compacts,
         unchangedTranscript: false,
       };
     }
+
+    const nextAfterByte = parseByteOffsetCursor(parsed.after);
+    const fileStamp =
+      nextAfterByte !== null
+        ? await computeFilePrefixStamp(recordPath, nextAfterByte)
+        : null;
 
     const recordedRuns = fresh
       ? extractRuns(parsed.runs)
@@ -2653,6 +2708,7 @@ export class ChatService {
       },
       recordPath,
       mark,
+      fileStamp,
       screen,
       agent,
       compacts,
@@ -2674,9 +2730,13 @@ export class ChatService {
       throw new ChatServiceError(409, "Conversation has changed");
     }
 
-    const parsed = await this.#readTranscript(agent.records!, recordPath, tab.cwd, {
-      before: beforeCursor,
-    });
+    const parsed = await this.#readTranscript(
+      agent.records!,
+      recordPath,
+      tab.cwd,
+      { before: beforeCursor },
+      agent.id,
+    );
     if (!parsed) {
       throw new ChatServiceError(404, "Older conversation page not found");
     }
@@ -2816,6 +2876,7 @@ export class ChatService {
         helperPath,
         tab.cwd,
         beforeCursor ? { before: beforeCursor } : undefined,
+        agent.id,
       ),
       this.#collectWork(agent.records, recordPath, tab.cwd),
     ]);
@@ -3298,6 +3359,11 @@ export class ChatService {
     }
 
     const { info, agent } = this.#resolveAgent(tab);
+    if (!info) {
+      throw new ChatServiceError(409, "No coding agent is running in this pane.", {
+        code: "no_agent",
+      });
+    }
     let screen = "";
     try {
       screen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
@@ -4668,6 +4734,7 @@ export class ChatService {
     recordPath: string,
     cwd: string,
     cursor?: { before?: string; after?: string },
+    agentId?: string,
   ): Promise<{
     entries: ChatEntry[];
     before: string | null;
@@ -4680,10 +4747,16 @@ export class ChatService {
         : cursor?.before !== undefined
           ? { before: cursor.before, files: true }
           : { files: true };
-    const stretch = await records.read(recordPath, from).catch(() => null);
+    const [stretch, agyFold] = await Promise.all([
+      records.read(recordPath, from).catch(() => null),
+      agentId === "agy" ? foldAgyTranscriptOffsets(recordPath) : Promise.resolve(null),
+    ]);
     if (!stretch) return null;
 
-    const entries = stretch.entries.map((entry): ChatEntry => toChatEntry(entry, cwd));
+    const mapped = stretch.entries.map((entry): ChatEntry => toChatEntry(entry, cwd));
+    const entries = agyFold
+      ? filterEntriesByActiveOffsets(mapped, agyFold.activeOffsets)
+      : mapped;
     const runs = extractRuns(stretch.runs);
     return {
       entries,
