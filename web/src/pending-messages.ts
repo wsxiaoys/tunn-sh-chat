@@ -14,6 +14,7 @@ export interface PendingMessage {
   baselineUserCount: number;
   state: PendingMessageState;
   error?: string;
+  errorCode?: string;
   ignoredEntryIds?: readonly string[];
 }
 
@@ -149,6 +150,7 @@ export function markPendingQueued(
           ...msg,
           state: "queued",
           error: undefined,
+          errorCode: undefined,
           idleSince: undefined,
           ...(now !== undefined ? { queuedAt: now } : {}),
           ...(delivery !== undefined ? { delivery } : {}),
@@ -161,9 +163,73 @@ export function markPendingFailed(
   list: readonly PendingMessage[],
   id: string,
   error: string,
+  errorCode?: string,
 ): PendingMessage[] {
   return list.map((msg) =>
-    msg.id === id ? { ...msg, state: "failed", error, idleSince: undefined } : msg,
+    msg.id === id
+      ? {
+          ...msg,
+          state: "failed",
+          error,
+          errorCode,
+          idleSince: undefined,
+        }
+      : msg,
+  );
+}
+
+/**
+ * Mark a pending message as failed due to a 409 terminal-draft conflict and
+ * remove any superseded prior draft-conflict pending bubbles on the same pane
+ * so at most one active draft-conflict bubble remains paired with the bar.
+ */
+export function markPendingDraftConflict(
+  list: readonly PendingMessage[],
+  paneId: string,
+  id: string,
+  error: string,
+  supersededIds?: ReadonlySet<string>,
+): PendingMessage[] {
+  const next: PendingMessage[] = [];
+  for (const msg of list) {
+    if (msg.id === id) {
+      next.push({
+        ...msg,
+        state: "failed",
+        error,
+        errorCode: "draft",
+        idleSince: undefined,
+      });
+      continue;
+    }
+    if (
+      msg.paneId === paneId &&
+      ((msg.state === "failed" && msg.errorCode === "draft") ||
+        Boolean(supersededIds?.has(msg.id)))
+    ) {
+      continue;
+    }
+    next.push(msg);
+  }
+  return next;
+}
+
+/**
+ * Remove any failed draft-conflict pending bubbles on a pane when a newer
+ * send supersedes the previous draft conflict.
+ */
+export function dismissPaneDraftConflictPending(
+  list: readonly PendingMessage[],
+  paneId: string,
+  conflictPendingId?: string | null,
+): PendingMessage[] {
+  return list.filter(
+    (msg) =>
+      msg.paneId !== paneId ||
+      !(
+        (msg.state === "failed" && msg.errorCode === "draft") ||
+        (Boolean(conflictPendingId) && msg.id === conflictPendingId)
+      ),
   );
 }
 
@@ -184,6 +250,7 @@ export function markPendingRetrying(
           idleSince: undefined,
           baselineUserCount,
           error: undefined,
+          errorCode: undefined,
           ignoredEntryIds: undefined,
         }
       : msg,

@@ -62,10 +62,12 @@ import { BoundedLruCache, MAX_PANE_CACHE_SIZE } from "./pane-cache.ts";
 import { formatPaneDisplay, paneStatusLabel } from "./pane-display.ts";
 import {
   createPendingMessage,
+  dismissPaneDraftConflictPending,
   dismissPendingMessage,
   getNextPendingExpiryDelay,
   getPendingForPane,
   isPaneQueueActive,
+  markPendingDraftConflict,
   markPendingFailed,
   markPendingQueued,
   markPendingRetrying,
@@ -1674,8 +1676,14 @@ export function App() {
                 terminalDraft: err.draft ?? "",
               }),
             );
+            setPendingMessages((prev) =>
+              markPendingDraftConflict(prev, paneId, pendingId, errMsg),
+            );
+            return;
           }
-          setPendingMessages((prev) => markPendingFailed(prev, pendingId, errMsg));
+          setPendingMessages((prev) =>
+            markPendingFailed(prev, pendingId, errMsg, err.code),
+          );
           return;
         }
         const data = (await res.json().catch(() => ({}))) as Partial<SendMessageResponse>;
@@ -1737,9 +1745,14 @@ export function App() {
     draftRef.current = "";
     setDraft("");
     writeStoredDraft(paneId, "", draftsRef.current);
+    const prevConflictPendingId =
+      getPaneDraftConflict(draftConflictsByPane, paneId)?.pendingId ?? null;
     setActionError(null);
     setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
-    setPendingMessages((prev) => [...prev, pending]);
+    setPendingMessages((prev) => [
+      ...dismissPaneDraftConflictPending(prev, paneId, prevConflictPendingId),
+      pending,
+    ]);
 
     scrollAnchorRef.current.stuck = true;
     setShowJump(false);
