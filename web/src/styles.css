@@ -843,6 +843,10 @@ button, input, textarea {
   text-overflow: ellipsis;
 }
 
+.new-pane-workspace-override {
+  color: var(--text);
+}
+
 .new-pane-close-btn {
   width: 30px;
   height: 30px;
@@ -948,6 +952,11 @@ button, input, textarea {
   padding: 0 11px;
   font-family: var(--font-mono);
   font-size: 12.5px;
+}
+
+.new-pane-input-text {
+  font-family: var(--font-sans);
+  font-size: 13px;
 }
 
 .new-pane-textarea {

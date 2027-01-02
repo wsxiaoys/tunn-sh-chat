@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { ChatService } from "../src/chat-service.ts";
+import type { MuxerClientLike, MuxerCreateTabRequest } from "../src/muxer-client.ts";
 import type { HarnessInfo, PanesResponse, PaneSummary } from "../src/types.ts";
 import { SidebarGroupHeader } from "../web/src/App.tsx";
 import { NewPaneModalPreview } from "../web/src/NewPaneModal.tsx";
@@ -295,6 +297,228 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
     expect(html).not.toContain("role=\"radiogroup\"");
     expect(html).toContain("No coding agent harnesses detected on this host.");
     expect(html).toMatch(/<button type="submit" class="new-pane-btn new-pane-btn-primary" disabled="">Create<\/button>/);
+  });
+
+  it("renders optional Workspace input empty by default for both global and workspace-targeted opens", () => {
+    const target = resolveWorkspaceNewTabTarget("ws-beta", [betaPane], alphaPane.id);
+
+    for (const targetWorkspace of [null, target]) {
+      const html = renderToStaticMarkup(
+        React.createElement(NewPaneModalPreview, {
+          harnesses: HARNESSES,
+          home: "/home/dev",
+          panes: [alphaPane, betaPane],
+          activePane: alphaPane,
+          targetWorkspace,
+          onClose: () => {},
+          onCreated: () => {},
+          onUnsupported: () => {},
+        }),
+      );
+
+      // Accessible <label htmlFor> linked to <input id> for Workspace
+      const labelMatch = html.match(/<label for="([^"]+)" class="new-pane-label">Workspace<\/label>/);
+      expect(labelMatch).toBeTruthy();
+      const inputId = labelMatch![1]!;
+      expect(html).toContain(
+        `<input id="${inputId}" type="text" class="new-pane-input new-pane-input-text" placeholder="New workspace name"`,
+      );
+      expect(html).toContain("Optional · current workspace");
+      // Empty by default (must not prefill current or target workspace name)
+      expect(html).toMatch(
+        new RegExp(`<input[^>]*id="${inputId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[^>]*value=""`),
+      );
+      expect(html).not.toContain("new-pane-workspace-override");
+    }
+  });
+
+  it("updates modal header preview and hint when user types a workspace override", () => {
+    const target = resolveWorkspaceNewTabTarget("ws-beta", [betaPane], alphaPane.id);
+
+    // Overriding targetWorkspace in header
+    const overrideFromTargetHtml = renderToStaticMarkup(
+      React.createElement(NewPaneModalPreview, {
+        harnesses: HARNESSES,
+        home: "/home/dev",
+        panes: [alphaPane, betaPane],
+        activePane: alphaPane,
+        targetWorkspace: target,
+        workspaceInput: "  billing  ",
+        onClose: () => {},
+        onCreated: () => {},
+        onUnsupported: () => {},
+      }),
+    );
+
+    expect(overrideFromTargetHtml).toContain(
+      `<span class="new-pane-workspace new-pane-workspace-override" title="billing">billing</span>`,
+    );
+    expect(overrideFromTargetHtml).not.toContain(`title="ws-beta">ws-beta<`);
+    expect(overrideFromTargetHtml).toContain("New or existing workspace");
+
+    // Typing a workspace name when launched globally (targetWorkspace = null)
+    const overrideFromGlobalHtml = renderToStaticMarkup(
+      React.createElement(NewPaneModalPreview, {
+        harnesses: HARNESSES,
+        home: "/home/dev",
+        panes: [alphaPane, betaPane],
+        activePane: alphaPane,
+        targetWorkspace: null,
+        workspaceInput: "api-v2",
+        onClose: () => {},
+        onCreated: () => {},
+        onUnsupported: () => {},
+      }),
+    );
+
+    expect(overrideFromGlobalHtml).toContain(
+      `<span class="new-pane-workspace new-pane-workspace-override" title="api-v2">api-v2</span>`,
+    );
+  });
+
+  it("overrides workspace in buildCreatePaneRequest when workspaceInput is non-empty and reverts when cleared", () => {
+    const target = resolveWorkspaceNewTabTarget("ws-beta", [betaPane], alphaPane.id);
+
+    // Non-empty workspaceInput trims and overrides both targetWorkspace and activePane
+    expect(
+      buildCreatePaneRequest({
+        cwdInput: "~/beta",
+        home: "/home/dev",
+        harness: "codex",
+        prompt: "",
+        activePane: alphaPane,
+        targetWorkspace: target,
+        workspaceInput: "  billing  ",
+      }),
+    ).toEqual({
+      cwd: "/home/dev/beta",
+      workspace: "billing",
+      harness: "codex",
+    });
+
+    // Supports spaces and hyphens in human workspace labels
+    expect(
+      buildCreatePaneRequest({
+        cwdInput: "~/alpha",
+        home: "/home/dev",
+        harness: "claude",
+        prompt: "hi",
+        activePane: alphaPane,
+        targetWorkspace: null,
+        workspaceInput: "  q1 billing-ops  ",
+      }),
+    ).toEqual({
+      cwd: "/home/dev/alpha",
+      workspace: "q1 billing-ops",
+      harness: "claude",
+      prompt: "hi",
+    });
+
+    // Empty / whitespace workspaceInput reverts cleanly to targetWorkspace or activePane
+    for (const emptyWs of ["", "   ", "\t\n"]) {
+      expect(
+        buildCreatePaneRequest({
+          cwdInput: "~/beta",
+          home: "/home/dev",
+          harness: "codex",
+          prompt: "",
+          activePane: alphaPane,
+          targetWorkspace: target,
+          workspaceInput: emptyWs,
+        }).workspace,
+      ).toBe("ws-beta");
+
+      expect(
+        buildCreatePaneRequest({
+          cwdInput: "~/alpha",
+          home: "/home/dev",
+          harness: "claude",
+          prompt: "",
+          activePane: alphaPane,
+          targetWorkspace: null,
+          workspaceInput: emptyWs,
+        }).workspace,
+      ).toBe("ws-alpha");
+    }
+
+    // Works even when both targetWorkspace and activePane are null
+    expect(
+      buildCreatePaneRequest({
+        cwdInput: "",
+        home: "/home/dev",
+        harness: "claude",
+        prompt: "",
+        activePane: null,
+        targetWorkspace: null,
+        workspaceInput: "fresh-ws",
+      }),
+    ).toEqual({
+      workspace: "fresh-ws",
+      harness: "claude",
+    });
+  });
+
+  it("resets workspaceInput on modal open, disables during submitting, and introduces no extra API fields", () => {
+    const modalSrc = readFileSync(
+      join(import.meta.dir, "..", "web", "src", "NewPaneModal.tsx"),
+      "utf8",
+    );
+    expect(modalSrc).toContain('const [workspaceInput, setWorkspaceInput] = useState<string>("");');
+    expect(modalSrc).toContain('setWorkspaceInput("");');
+    expect(modalSrc).toContain("workspaceInput,");
+    expect(modalSrc).not.toContain("new_workspace");
+    expect(modalSrc).not.toContain("capabilities");
+  });
+
+  it("forwards human workspace names with spaces and hyphens through ChatService.createPane to muxer.createTab", async () => {
+    const sent: MuxerCreateTabRequest[] = [];
+    const muxer: MuxerClientLike = {
+      sockPath: "/tmp/mock-daemon.sock",
+      async listTabs() {
+        return {
+          muxer: "hc",
+          tabs: [
+            {
+              id: "p-new",
+              title: "Claude Code",
+              app: "claude",
+              workspace: "q1 billing-ops",
+              workspace_label: "q1 billing-ops",
+              cwd: "/home/dev/alpha",
+              cwd_label: "alpha",
+              active: true,
+            },
+          ],
+        };
+      },
+      async getScreen(tabId) {
+        return { id: tabId, ansi: false, screen: "" };
+      },
+      async sendInput() {
+        return { ok: true };
+      },
+      async createTab(req) {
+        sent.push(req);
+        return { id: "p-new" };
+      },
+    };
+
+    const service = new ChatService(muxer);
+    const res = await service.createPane({
+      cwd: "/home/dev/alpha",
+      workspace: "  q1 billing-ops  ",
+      harness: "claude",
+    });
+
+    expect(res.id).toBe("p-new");
+    expect(res.pane?.workspace).toBe("q1 billing-ops");
+    expect(sent).toEqual([
+      {
+        cwd: "/home/dev/alpha",
+        workspace: "q1 billing-ops",
+        harness: "claude",
+      },
+    ]);
   });
 });
 

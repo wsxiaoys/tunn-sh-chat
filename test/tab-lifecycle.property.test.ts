@@ -327,22 +327,38 @@ describe("tab-lifecycle property invariants", () => {
         fc.string({ maxLength: 20 }),
         fc.constantFrom("", "   ", "agy", "claude"),
         fc.string({ maxLength: 20 }),
+        fc.string({ maxLength: 20 }),
         uniquePanesArb,
         fc.option(paneIdArb, { nil: null }),
         statusArb,
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
-        (cwdInput, harness, prompt, panes, activeId, status, embed, sockConnected, unsupported) => {
+        (cwdInput, harness, prompt, workspaceInput, panes, activeId, status, embed, sockConnected, unsupported) => {
           const targetWs = resolveWorkspaceNewTabTarget("Dev", panes, activeId);
+          const activePane = panes[0] ?? null;
           const req = buildCreatePaneRequest({
             cwdInput,
             home: "/home/dev",
             harness,
             prompt,
-            activePane: panes[0] ?? null,
+            activePane,
             targetWorkspace: targetWs,
+            workspaceInput,
           });
+
+          // Non-empty workspaceInput always overrides targetWorkspace and activePane workspace
+          const trimmedWsInput = workspaceInput.trim();
+          const fallbackWs =
+            targetWs.workspace.trim() ||
+            (targetWs.referencePane ?? activePane)?.workspace.trim() ||
+            "";
+          const expectedWs = trimmedWsInput || fallbackWs;
+          if (expectedWs) {
+            expect(req.workspace).toBe(expectedWs);
+          } else {
+            expect(req.workspace).toBeUndefined();
+          }
 
           // Empty/whitespace harness (no harness available) must never attach prompt or harness
           if (!harness.trim()) {
