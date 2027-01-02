@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPSTREAM_JSON="$ROOT_DIR/vendor/ovis/UPSTREAM.json"
-DEFAULT_SHA="54193afb890e263a3cd97278c5734a1d2cb7b189"
+DEFAULT_SHA="1279add19d92857d40003049f5739caebbcd5283"
 OVIS_REPO="${OVIS_REPO:-https://github.com/ovis-sh/ovis.git}"
 
 if [[ -n "${1:-}" ]]; then

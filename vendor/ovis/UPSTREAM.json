@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/ovis-sh/ovis",
   "license": "MIT",
-  "commit": "54193afb890e263a3cd97278c5734a1d2cb7b189",
+  "commit": "1279add19d92857d40003049f5739caebbcd5283",
   "paths": [
     "packages/agents",
     "packages/wire"
@@ -13,5 +13,5 @@
     "*.fixture.*",
     "tsconfig*.json"
   ],
-  "syncedAt": "2027-01-01T05:41:04Z"
+  "syncedAt": "2027-01-02T09:05:00Z"
 }

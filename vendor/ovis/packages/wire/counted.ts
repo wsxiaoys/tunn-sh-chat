@@ -24,7 +24,7 @@ export const PRESSED = [
  */
 export const CONTROLS = {
   // the list of work and of the agents, with what puts them in order
-  list: ["agent", "all_pcs", "fold", "folded_row", "folded_search", "helpers", "manage_pcs", "menu", "new", "page", "pc", "resize", "resize_agents", "waiting", "workspace"],
+  list: ["agent", "background", "all_pcs", "fold", "folded_row", "folded_search", "helpers", "manage_pcs", "menu", "new", "page", "pc", "resize", "resize_agents", "waiting", "workspace"],
   sort: ["activity", "name", "reverse", "state", "waiting", "within", "workspace"],
   // the menus of a workspace, an agent and a PC
   workspace: ["close", "close_group", "delete_worktree", "new_worktree", "open_worktree", "rename"],
@@ -37,14 +37,14 @@ export const CONTROLS = {
   // the shortcuts, by the name each has in apps/web/client/keys.ts
   key: ["agentAfter", "agentBefore", "begin", "closePane", "closeTab", "down", "face", "find", "list", "mine", "newTab", "paneAfter", "paneBefore", "quote", "renameTab", "reopen", "search", "settings", "splitDown", "splitRight", "tabAfter", "tabBefore", "up", "waiting", "workspaceAfter", "workspaceBefore", "write", "zoom"],
   // what stands beside a pane
-  box: ["agent_face", "away", "back", "pin", "reopen", "resize", "swipe"],
+  box: ["agent_face", "away", "back", "pin", "reopen", "resize", "resize_height", "swipe"],
   // a chat: its words, steps and tasks, its limit, its pictures and what finds words in it
   chat: ["answer_as_message", "between", "comment", "copy_code", "copy_message", "edit_unsent", "link", "more_files", "older", "open_artifact", "open_file", "open_handed", "picture", "quote", "read_now", "remove_comment", "save_comment", "send_again", "show_page", "side_add", "side_ask", "side_copy", "side_earlier", "side_fold", "side_open", "side_unfold", "take_back", "tasks_ended", "to_end", "to_mine", "unfold_code", "unfold_message", "unfold_note", "unfold_step", "unfold_thought", "unfold_work", "wrap_code"],
   limit: ["cancel", "go_on", "go_on_then", "other_model"],
   picture: ["copy", "download", "open", "step", "zoom"],
   find: ["all", "chat", "lines", "pick", "step", "terminal"],
   // the message box, the choice of a model, and a question on its card
-  composer: ["allows", "drop_file", "paste_file", "pick", "remove_file", "take_suggestion", "unfold_file"],
+  composer: ["allows", "chat_key", "held_followup", "drop_file", "paste_file", "pick", "remove_file", "take_suggestion", "unfold_file"],
   model: ["effort", "more", "open", "pick", "search", "source", "star"],
   card: ["answer", "back", "key", "own_words", "submit", "type", "whole"],
   ask: ["no", "sign_in", "yes"],
@@ -58,7 +58,7 @@ export const CONTROLS = {
   changes: ["add_note", "base", "between", "copy_patch", "copy_path", "file", "find", "fold", "fold_around", "layout", "note", "open_file", "reload", "scope", "tests", "viewed"],
   web: ["in_browser", "open_alone", "reload"],
   browser: ["address", "asks", "back", "close_page", "close_tab", "close_window", "dialog", "file_from_device", "file_from_pc", "forward", "give", "keyboard", "new_tab", "pick", "reload", "settings", "tab", "which"],
-  link: ["copy", "open", "share"],
+  link: ["local_tab", "local_panel", "copy", "open", "share"],
   // new work, pull requests and the plan's limits
   new: ["browse", "browse_find", "browse_folder", "browse_hidden", "browse_use", "effort", "first_message", "folder", "git", "git_address", "git_into", "git_only", "git_settings", "group", "make_folder", "model", "name", "pc", "permissions", "recent_folder", "resume_filter", "resume_pick", "start", "tree_make", "tree_none", "tree_open", "worktree_field", "worktree_pick"],
   pull: ["choose", "on_github", "reload", "send", "start", "unfold"],
@@ -77,7 +77,12 @@ export const CONTROLS = {
   collie: ["agent", "change", "face", "gone", "half", "new", "new_talk", "old_talk", "open", "put_away", "save"],
   // the pages of the settings, and what is done there. What is chosen there is told as a setting
   page: ["about", "account", "agents", "alerts", "appearance", "browser", "chat", "devices", "experimental", "github", "key-bar", "models", "permissions", "runtime", "shortcuts", "terminal", "usage"],
-  settings: ["agent_open", "agent_sign_in", "agents_check", "agents_pc", "alerts_anew", "alerts_test", "copy_command", "found", "github", "links", "record_key", "reload", "restore", "runtime", "search", "skills_remove", "skip_all", "theme_docs", "unfold", "update", "update_herdr", "what_is_sent"],
+  preference: ["markdown", "sidebar_rows", "tab_names", "working_style", "agent_marks", "background_workspaces", "fold_helpers", "collapse", "queue", "web_links", "chat_keys", "dark_theme", "light_theme",
+    "theme", "language", "ui_size", "terminal_size", "thinking", "density", "ui_font", "terminal_font", "chat_font", "line_height", "worktree_names", "sidebar_peek", "context_left", "agent_tree", "agents_hidden", "status_signs", "default_view", "chat_width", "delegated", "new_tab", "enter_sends", "long_paste", "artifacts", "suggestions", "quick_replies", "file_size", "file_open", "wrap_lines",
+    "input_mode", "display_mode", "herdr_window", "wheel_speed", "password_field", "clipboard", "images", "bar_layout",
+    "alerts", "alert_sound", "alert_input", "alert_permission", "alert_error", "alert_done", "alert_workers", "alert_pcs", "permission", "model",
+    "usage", "usage_limit", "usage_count", "usage_source", "usage_sort", "go_on", "skip_all"],
+  settings: ["font_browse", "font_pick", "font_search", "agent_sign_in", "agents_check", "agents_pc", "alerts_anew", "alerts_on", "alerts_test", "copy_command", "found", "github", "links", "record_key", "reload", "restore", "runtime", "search", "skills_remove", "theme_docs", "unfold", "update", "update_herdr", "what_is_sent"],
   account: ["add_pc", "add_way", "erase", "how", "remove", "sign_in", "sign_out"],
   accounts: ["add", "hide", "hub", "move", "remove", "restore", "sign_in"],
   devices: ["account", "add_pc", "check", "connect", "copy_address", "reconnect", "remove", "rename", "reset_relay", "revoke_all", "show_pc", "sign_out", "tailscale"],
@@ -102,13 +107,16 @@ const SIZE = ["smaller", "larger"] as const, ON_OFF = ["on", "off"] as const;
  * Which list of settings this is, those of the PC with it (apps/host/services/telemetry-settings.ts). One more each time a setting comes or
  * goes, or is another as it comes; that file then says from which list on it is meant so. A PC takes what a page says by its own list only.
  *  1: the settings of 0.6.0, the first that tells of any
+ *  2: appearance, sidebar, message queue, link and touch preferences restored from 0.5.19
+ *  3: every row of the appearance, the terminal, the alerts and the agents, told as it is seen and as it is changed
  */
-export const LIST = 1;
+export const LIST = 3;
 /**
  * The settings that a device keeps for itself, each with the words that may be told of it. Of any other value, as of all
  * that somebody typed, only that it is not as it came. Those that all devices share the PC knows itself.
  */
 export const SETTINGS = {
+  workingStyle: ["spark", "minimal", "dot"], foldHelpers: [], sidebarBackgroundWorkspaces: [], foldWork: ["off", "commands"], webLinks: ["tab"], chatKeyRow: [],
   density: [], uiFontSize: SIZE, uiFontFamily: ["system", "noto"], chatFontSize: SIZE, chatFontFamily: [], terminalFontSize: SIZE, terminalFontFamily: [], terminalLineHeight: SIZE, fileFontSize: SIZE,
   listOrder: ["workspace", "waiting", "activity", "name"], listOrderWithin: ["wait", "name"], listOrderReverse: [], sidebarPeek: [], sidebarContext: [], sidebarAgentTree: [], sidebarHideAgentsList: [], statusIndicators: ["classic", "earlier", "dots", "symbols"], hiddenPcs: [], pcOrder: [], pcLoad: [],
   defaultView: ["chat", "terminal"], newTabButton: ["choose", "agent"], expandThinking: [], chatWidth: ["narrow", "wide", "full"], showDelegatedTasks: [], enterSends: ON_OFF, composerAttachLongPaste: [], composerArtifacts: [], composerBtw: [], suggestionChip: [], fileOpen: [], wrapCode: [], diffStyle: [],
