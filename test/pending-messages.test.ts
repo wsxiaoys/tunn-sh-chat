@@ -6,12 +6,16 @@ import {
   dismissPendingMessage,
   getNextPendingExpiryDelay,
   getPendingForPane,
+  isPaneQueueActive,
   isSlashCommandText,
+  isTruncatedQueuePrefix,
   markPendingFailed,
   markPendingQueued,
   markPendingRetrying,
+  matchesQueuedText,
   pruneExpiredPendingMessages,
   reconcilePendingMessages,
+  setPendingDelivery,
   SLASH_COMMAND_QUEUED_MS,
   STALE_QUEUED_MS,
 } from "../web/src/pending-messages.ts";
@@ -401,5 +405,207 @@ describe("pending-messages lifecycle and reconciliation", () => {
       userEntry("u5", "continue\ncontinue", 10_300),
     ];
     expect(reconcilePendingMessages([dup1, dup2], "pane-1", mergedDups, 10_500)).toEqual([]);
+  });
+});
+
+
+describe("T-627: delivery routing, auto-promotion, and long-turn queue persistence", () => {
+  it("tracks delivery channel via createPendingMessage, setPendingDelivery, and markPendingQueued", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start", 1_000)];
+    const direct = createPendingMessage("pane-1", "Idle msg", initial, 2_000, "p-direct", "direct");
+    const queued = createPendingMessage("pane-1", "Working msg", initial, 2_100, "p-queue", "queue");
+    expect(direct.delivery).toBe("direct");
+    expect(queued.delivery).toBe("queue");
+
+    const promoted = setPendingDelivery([direct], "p-direct", "queue");
+    expect(promoted[0]?.delivery).toBe("queue");
+
+    const deliveredPromoted = markPendingQueued([direct], "p-direct", 2_200, "queue");
+    expect(deliveredPromoted[0]?.state).toBe("queued");
+    expect(deliveredPromoted[0]?.delivery).toBe("queue");
+
+    const demoted = markPendingQueued([queued], "p-queue", 2_300, "direct");
+    expect(demoted[0]?.delivery).toBe("direct");
+  });
+
+  it("matches exact normalized and terminal-truncated server queue texts", () => {
+    expect(matchesQueuedText("Check   the tests", "Check the tests")).toBe(true);
+    expect(isTruncatedQueuePrefix("Check the failing…", "Check the failing unit tests")).toBe(true);
+    expect(isTruncatedQueuePrefix("Check the failing...", "Check the failing unit tests")).toBe(true);
+    expect(matchesQueuedText("Check the failing…", "Check the failing unit tests")).toBe(true);
+    expect(isTruncatedQueuePrefix("a…", "also check tests")).toBe(false);
+    expect(isTruncatedQueuePrefix("Check the failing", "Check the failing unit tests")).toBe(false);
+    expect(matchesQueuedText("Unrelated…", "Check the failing unit tests")).toBe(false);
+  });
+
+  it("auto-promotes non-failed direct pending messages matching opts.queue (exact or truncated) without promoting failed ones", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start", 1_000)];
+    const directExact = createPendingMessage("pane-1", "Run lint", initial, 2_000, "p1", "direct");
+    const directTrunc = markPendingQueued(
+      [createPendingMessage("pane-1", "Also check mobile layout width", initial, 2_100, "p2", "direct")],
+      "p2",
+      2_150,
+    )[0]!;
+    const failedDirect = markPendingFailed(
+      [createPendingMessage("pane-1", "Run lint", initial, 2_200, "p3", "direct")],
+      "p3",
+      "409 conflict",
+    )[0]!;
+
+    const next = reconcilePendingMessages([directExact, directTrunc, failedDirect], "pane-1", initial, 3_000, {
+      status: "working",
+      queue: ["Run lint", "Also check mobile…"],
+      queuedCount: 2,
+    });
+
+    expect(next.find((m) => m.id === "p1")?.delivery).toBe("queue");
+    expect(next.find((m) => m.id === "p2")?.delivery).toBe("queue");
+    expect(next.find((m) => m.id === "p3")?.delivery).toBe("direct");
+  });
+
+  it("persists delivery:'queue' items beyond 30s while working or server queue is non-empty, then expires cleanly once idle", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start", 1_000)];
+    const p = markPendingQueued(
+      [createPendingMessage("pane-1", "Long-turn follow-up", initial, 2_000, "p-long", "queue")],
+      "p-long",
+      2_100,
+    );
+
+    expect(isPaneQueueActive({ status: "working" })).toBe(true);
+    expect(isPaneQueueActive({ status: "idle", queuedCount: 1 })).toBe(true);
+    expect(isPaneQueueActive({ status: "idle", queue: ["foo"] })).toBe(true);
+    expect(isPaneQueueActive({ status: "idle", queue: [], queuedCount: 0 })).toBe(false);
+
+    // 3 minutes into a working turn -> still present, idleSince stays undefined
+    const at3Min = reconcilePendingMessages(p, "pane-1", initial, 182_000, {
+      status: "working",
+      queue: [],
+      queuedCount: 0,
+    });
+    expect(at3Min).toHaveLength(1);
+    expect(at3Min[0]?.idleSince).toBeUndefined();
+
+    // Still present if status is idle briefly while server still reports queued_count > 0
+    const withServerCount = reconcilePendingMessages(at3Min, "pane-1", initial, 200_000, {
+      status: "idle",
+      queue: [],
+      queuedCount: 1,
+    });
+    expect(withServerCount).toHaveLength(1);
+    expect(withServerCount[0]?.idleSince).toBeUndefined();
+
+    // Pane transitions to idle with empty queue (e.g. cancelled in terminal) -> stamps idleSince at 210_000
+    const firstIdle = reconcilePendingMessages(withServerCount, "pane-1", initial, 210_000, {
+      status: "idle",
+      queue: [],
+      queuedCount: 0,
+    });
+    expect(firstIdle).toHaveLength(1);
+    expect(firstIdle[0]?.idleSince).toBe(210_000);
+
+    // If pane resumes working before 30s, idleSince resets
+    const backToWorking = reconcilePendingMessages(firstIdle, "pane-1", initial, 225_000, {
+      status: "working",
+      queue: [],
+      queuedCount: 0,
+    });
+    expect(backToWorking).toHaveLength(1);
+    expect(backToWorking[0]?.idleSince).toBeUndefined();
+
+    // Returns to idle at 230_000 -> stays alive at 259_999, expires cleanly at 260_000
+    const idleAgain = reconcilePendingMessages(backToWorking, "pane-1", initial, 230_000, {
+      status: "idle",
+      queue: [],
+      queuedCount: 0,
+    });
+    expect(idleAgain[0]?.idleSince).toBe(230_000);
+    expect(
+      reconcilePendingMessages(idleAgain, "pane-1", initial, 259_999, {
+        status: "idle",
+        queue: [],
+        queuedCount: 0,
+      }),
+    ).toHaveLength(1);
+    expect(
+      reconcilePendingMessages(idleAgain, "pane-1", initial, 260_000, {
+        status: "idle",
+        queue: [],
+        queuedCount: 0,
+      }),
+    ).toEqual([]);
+  });
+
+  it("pauses timer expiry helpers for delivery:'queue' on active-queue panes while still expiring direct & idle-orphaned items", () => {
+    const qActive = markPendingQueued(
+      [createPendingMessage("pane-work", "Queued follow-up", [], 1_000, "p-q-work", "queue")],
+      "p-q-work",
+      1_100,
+    )[0]!;
+    const qIdle = {
+      ...markPendingQueued(
+        [createPendingMessage("pane-idle", "Cancelled in TUI", [], 1_000, "p-q-idle", "queue")],
+        "p-q-idle",
+        1_100,
+      )[0]!,
+      idleSince: 100_000,
+    };
+    const direct = markPendingQueued(
+      [createPendingMessage("pane-work", "Direct msg", [], 1_000, "p-direct", "direct")],
+      "p-direct",
+      1_200,
+    )[0]!;
+
+    const isQueueActive = (paneId: string) => paneId === "pane-work";
+
+    // Active queued item alone -> no expiry timer armed
+    expect(
+      getNextPendingExpiryDelay([qActive], 500_000, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive),
+    ).toBeNull();
+    expect(
+      pruneExpiredPendingMessages([qActive], 500_000, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive).map(
+        (m) => m.id,
+      ),
+    ).toEqual(["p-q-work"]);
+
+    // Direct message on working pane still expires normally at 1_200 + 30_000 = 31_200
+    expect(
+      getNextPendingExpiryDelay([qActive, direct], 11_200, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive),
+    ).toBe(20_000);
+    expect(
+      pruneExpiredPendingMessages([qActive, direct], 31_200, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive).map(
+        (m) => m.id,
+      ),
+    ).toEqual(["p-q-work"]);
+
+    // Idle orphaned queued item expires at idleSince (100_000) + 30_000 = 130_000
+    expect(
+      getNextPendingExpiryDelay([qActive, qIdle], 110_000, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive),
+    ).toBe(20_000);
+    expect(
+      pruneExpiredPendingMessages([qActive, qIdle], 130_000, STALE_QUEUED_MS, SLASH_COMMAND_QUEUED_MS, isQueueActive).map(
+        (m) => m.id,
+      ),
+    ).toEqual(["p-q-work"]);
+  });
+
+  it("reconciles delivery:'queue' immediately once agent consumes it and emits a user entry", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "First prompt", 1_000)];
+    const queued = markPendingQueued(
+      [createPendingMessage("pane-1", "Follow-up after turn", initial, 2_000, "p-q", "queue")],
+      "p-q",
+      2_100,
+    );
+
+    const consumed: ChatEntry[] = [
+      ...initial,
+      userEntry("u2", "Follow-up after turn", 120_000),
+    ];
+    expect(
+      reconcilePendingMessages(queued, "pane-1", consumed, 120_500, {
+        status: "working",
+        queue: [],
+        queuedCount: 0,
+      }),
+    ).toEqual([]);
   });
 });
