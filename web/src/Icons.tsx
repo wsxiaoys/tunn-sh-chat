@@ -372,6 +372,54 @@ export function CautionIcon(props: IconProps) {
   );
 }
 
+export function LayersIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.5 2.5 5.5 8 8.5l5.5-3L8 2.5Z" />
+      <path d="M2.5 8.5 8 11.5l5.5-3" />
+      <path d="M2.5 11.25 8 14.25l5.5-3" />
+    </Svg>
+  );
+}
+
+export function TargetIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <circle cx="8" cy="8" r="2.75" />
+      <circle cx="8" cy="8" r="0.65" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function ClockIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 4.75V8l2.25 1.5" />
+    </Svg>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M9.5 2.75h3.75V6.5" />
+      <path d="M6.75 9.25 13.25 2.75" />
+      <path d="M12.25 9v3a1.25 1.25 0 0 1-1.25 1.25H4A1.25 1.25 0 0 1 2.75 12V5A1.25 1.25 0 0 1 4 3.75h3" />
+    </Svg>
+  );
+}
+
+export function SlashCircleIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M4.2 11.8 11.8 4.2" />
+    </Svg>
+  );
+}
+
 export function ToolCategoryIcon({ name, size = 14, className }: { name: string; size?: number; className?: string }) {
   const n = name.toLowerCase();
   if (/^(?:read|read_file|view|view_file|cat|open)$/.test(n)) {
