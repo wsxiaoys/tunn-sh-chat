@@ -730,12 +730,14 @@ export function PagesPopover({
   pages,
   embed = false,
   nowMs: fixedNowMs,
+  onClose,
 }: {
   popoverRef?: RefObject<HTMLDivElement | null>;
   maxHeight?: number;
   pages: readonly ChatPage[];
   embed?: boolean;
   nowMs?: number;
+  onClose?: () => void;
 }) {
   if (pages.length === 0) return null;
 
@@ -770,9 +772,10 @@ export function PagesPopover({
                   rel="noopener noreferrer"
                   title={page.url}
                   onClick={
-                    embed
+                    embed || onClose
                       ? (e) => {
-                          e.stopPropagation();
+                          if (embed) e.stopPropagation();
+                          onClose?.();
                         }
                       : undefined
                   }

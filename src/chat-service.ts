@@ -1701,11 +1701,15 @@ function toChatEntry(entry: Entry, cwd: string, toolDetail?: ToolDetail): ChatEn
   }
 }
 
+export function isTaskActive(task: Pick<Task, "state" | "ended"> | Pick<ChatTask, "state" | "ended">): boolean {
+  return task.state === "runs" || (task.state === "unknown" && task.ended === null);
+}
+
 function sortTasks(tasks: readonly Task[]): Task[] {
   const active: Task[] = [];
   const finished: Task[] = [];
   for (const task of tasks) {
-    if (task.state === "runs") active.push(task);
+    if (isTaskActive(task)) active.push(task);
     else finished.push(task);
   }
   active.sort((a, b) => (b.began ?? 0) - (a.began ?? 0));
@@ -2273,8 +2277,10 @@ export class ChatService {
           const { info, agent } = this.#resolveAgent(tab);
           const hasTranscript = await this.#hasAnyTranscript(tab, agent);
           const workActivity = await this.#cachedWorkActivity(tab, agent);
+          const recordInTurn = await this.#cachedRecordInTurn(tab, agent, workActivity);
           const status = deriveStatus(tab, agent, {
             workActivity,
+            recordInTurn,
             sentAt: this.#sentAtByTab.get(tab.id),
             nowMs,
           });
@@ -2844,7 +2850,7 @@ export class ChatService {
 
     // Fast path: record mark unchanged since last poll — skip transcript & pages re-read
     if (sameRecord && mark !== null && state.mark === mark && cachedMeta) {
-      const hasRunningTask = Boolean(cachedMeta.work.tasks?.some((t) => t.state === "runs"));
+      const hasRunningTask = Boolean(cachedMeta.work.tasks?.some((t) => isTaskActive(t)));
       const workData = hasRunningTask
         ? await this.#collectWork(agent.records, recordPath, tab.cwd)
         : cachedMeta.work;
@@ -5375,6 +5381,25 @@ export class ChatService {
     return work?.activity;
   }
 
+  async #cachedRecordInTurn(
+    tab: MuxerTab,
+    agent: Agent | undefined,
+    workActivity: Work["activity"],
+  ): Promise<boolean | undefined> {
+    if (
+      !agent?.records?.inTurn ||
+      workActivity !== undefined ||
+      normalizeStatus(tab.status?.state) !== "working"
+    ) {
+      return undefined;
+    }
+    const cached = this.#cache.get(tab.id);
+    if (!matchesCachedTab(cached, agent.id, tab)) {
+      return undefined;
+    }
+    return agent.records.inTurn(cached.recordPath).catch(() => undefined);
+  }
+
   async #interruptTab(tabId: string, expectedConversation?: string): Promise<void> {
     let tabsRes;
     try {
@@ -5530,7 +5555,7 @@ export class ChatService {
             if (!kind) kind = "helper";
             if (!step || !model || tokens === undefined) {
               const meta = await this.#readHelperMeta(records, helperPath, cwd);
-              if (!step && task.state === "runs" && meta.step) step = meta.step;
+              if (!step && isTaskActive(task) && meta.step) step = meta.step;
               if (!model && meta.model) model = meta.model;
               if (tokens === undefined && meta.tokens !== undefined) tokens = meta.tokens;
             }

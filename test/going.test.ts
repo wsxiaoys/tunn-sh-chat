@@ -21,6 +21,7 @@ import {
   shouldDefaultEndedOpen,
   summarizePlan,
 } from "../web/src/Going.tsx";
+import { resolveLiveSubagentTask, SubagentView } from "../web/src/SubagentView.tsx";
 
 const NOW = 1_750_000_100_000;
 
@@ -531,6 +532,136 @@ describe("PagesPopover SSR rendering", () => {
     expect(html).toContain("3m ago");
     expect(html).toContain("docs.example.com/reference");
     expect(html).toContain("just now");
+  });
+
+  it("invokes onClose on page link click in desktop and embed modes while preserving embed stopPropagation", () => {
+    const pages: ChatPage[] = [
+      { url: "https://example.com/dashboard", title: "Live Dashboard", at: NOW - 10_000 },
+    ];
+
+    const findAnchor = (node: React.ReactNode): React.ReactElement<any> | null => {
+      if (!node || typeof node !== "object") return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findAnchor(child);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      const el = node as React.ReactElement<any>;
+      if (el.type === "a") return el;
+      return findAnchor(el.props?.children);
+    };
+
+    // Desktop mode: invokes onClose, does not require stopPropagation
+    let desktopClosed = 0;
+    let desktopStopped = 0;
+    const desktopTree = PagesPopover({
+      pages,
+      embed: false,
+      nowMs: NOW,
+      onClose: () => {
+        desktopClosed += 1;
+      },
+    });
+    const desktopAnchor = findAnchor(desktopTree);
+    expect(desktopAnchor).not.toBeNull();
+    desktopAnchor!.props.onClick({
+      stopPropagation: () => {
+        desktopStopped += 1;
+      },
+    });
+    expect(desktopClosed).toBe(1);
+    expect(desktopStopped).toBe(0);
+
+    // Embed mode: calls both stopPropagation and onClose
+    let embedClosed = 0;
+    let embedStopped = 0;
+    const embedTree = PagesPopover({
+      pages,
+      embed: true,
+      nowMs: NOW,
+      onClose: () => {
+        embedClosed += 1;
+      },
+    });
+    const embedAnchor = findAnchor(embedTree);
+    expect(embedAnchor).not.toBeNull();
+    embedAnchor!.props.onClick({
+      stopPropagation: () => {
+        embedStopped += 1;
+      },
+    });
+    expect(embedClosed).toBe(1);
+    expect(embedStopped).toBe(1);
+
+    // Composer wires onClose={() => setPagesOpen(false)} into PagesPopover
+    const composerSrc = readFileSync(
+      join(import.meta.dir, "..", "web", "src", "Composer.tsx"),
+      "utf8",
+    );
+    expect(composerSrc).toMatch(/<PagesPopover[\s\S]*?onClose=\{\(\) => setPagesOpen\(false\)\}/);
+  });
+});
+
+describe("SubagentView unknown live-task handling", () => {
+  it("treats unknown && ended === null as running in resolveLiveSubagentTask and SubagentView status", () => {
+    const unknownLive = makeTask({
+      id: "sub-unk-live",
+      title: "Live unknown helper",
+      state: "unknown",
+      ended: null,
+      kind: "helper",
+      talks: true,
+    });
+    const unknownFinished = makeTask({
+      id: "sub-unk-live",
+      title: "Live unknown helper",
+      state: "unknown",
+      ended: NOW - 1_000,
+      kind: "helper",
+      talks: true,
+    });
+    const doneTask = makeTask({
+      id: "sub-unk-live",
+      title: "Live unknown helper",
+      state: "done",
+      ended: NOW - 500,
+      kind: "helper",
+      talks: true,
+    });
+
+    // Parent transitioned to terminal (done or unknown with ended != null) while fetchedTask is still live
+    expect(resolveLiveSubagentTask(doneTask, unknownLive).state).toBe("done");
+    expect(resolveLiveSubagentTask(unknownFinished, unknownLive).ended).toBe(NOW - 1_000);
+    // Still live on parent, fetchedTask also live -> keeps fetchedTask
+    expect(resolveLiveSubagentTask(unknownLive, { ...unknownLive, step: "Scanning" }).step).toBe(
+      "Scanning",
+    );
+    // Parent still live, fetchedTask finished -> uses fetchedTask terminal state
+    expect(resolveLiveSubagentTask(unknownLive, doneTask).state).toBe("done");
+
+    // SSR rendering shows Running / dot-working for unknown && ended === null
+    const liveHtml = renderToStaticMarkup(
+      React.createElement(SubagentView, {
+        paneId: "p1",
+        task: unknownLive,
+        onBack: () => {},
+      }),
+    );
+    expect(liveHtml).toContain("dot-working");
+    expect(liveHtml).toContain('aria-label="Running"');
+
+    // SSR rendering shows Done / dot-done for unknown with ended timestamp
+    const finishedHtml = renderToStaticMarkup(
+      React.createElement(SubagentView, {
+        paneId: "p1",
+        task: unknownFinished,
+        onBack: () => {},
+      }),
+    );
+    expect(finishedHtml).toContain("dot-done");
+    expect(finishedHtml).toContain('aria-label="Done"');
   });
 });
 

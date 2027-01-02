@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { prependOlderPage } from "../../src/chat-merge.ts";
 import type { ChatResponse, ChatTask, PaneStatus } from "../../src/types.ts";
+import { isTaskRunning } from "./Going.tsx";
 import { XIcon } from "./Icons.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatTokens } from "./work-groups.ts";
@@ -9,15 +10,15 @@ import { formatTokens } from "./work-groups.ts";
  * Reconcile the live `task` prop (fed from parent SSE `chat.tasks`) with the
  * latest `data.task` returned by `/api/panes/:id/chat?helper=...`.
  *
- * Once the parent task transitions out of `"runs"`, reflect the terminal state
- * immediately even before the helper endpoint finishes its next poll cycle.
+ * Once the parent task transitions out of an active state, reflect the terminal
+ * state immediately even before the helper endpoint finishes its next poll cycle.
  */
 export function resolveLiveSubagentTask(
   task: ChatTask,
   fetchedTask?: ChatTask,
 ): ChatTask {
   if (!fetchedTask) return task;
-  if (task.state !== "runs" && fetchedTask.state === "runs") {
+  if (!isTaskRunning(task) && isTaskRunning(fetchedTask)) {
     return { ...fetchedTask, ...task };
   }
   return fetchedTask;
@@ -51,7 +52,7 @@ export function SubagentView({
   const titleId = useId();
 
   const liveTask = resolveLiveSubagentTask(task, data?.task);
-  const isRunning = liveTask.state === "runs";
+  const isRunning = isTaskRunning(liveTask);
 
   useEffect(() => {
     modalRef.current?.focus({ preventScroll: true });
