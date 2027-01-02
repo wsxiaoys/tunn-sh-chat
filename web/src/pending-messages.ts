@@ -1,6 +1,7 @@
-import type { ChatEntry } from "../../src/types.ts";
+import type { ChatEntry, PaneStatus } from "../../src/types.ts";
 
 export type PendingMessageState = "sending" | "queued" | "failed";
+export type PendingMessageDelivery = "direct" | "queue";
 
 export interface PendingMessage {
   id: string;
@@ -8,13 +9,21 @@ export interface PendingMessage {
   text: string;
   sentAt: number;
   queuedAt?: number;
+  idleSince?: number;
+  delivery?: PendingMessageDelivery;
   baselineUserCount: number;
   state: PendingMessageState;
   error?: string;
   ignoredEntryIds?: readonly string[];
 }
 
-export interface ReconcilePendingOptions {
+export interface PaneQueueState {
+  status?: PaneStatus | null;
+  queue?: readonly string[];
+  queuedCount?: number;
+}
+
+export interface ReconcilePendingOptions extends PaneQueueState {
   fresh?: boolean;
   conversationChanged?: boolean;
   fallbackMs?: number;
@@ -26,6 +35,7 @@ export const SLASH_COMMAND_QUEUED_MS = 4_000;
 
 const TAIL_MATCH_WINDOW = 4;
 const CLOCK_SKEW_GRACE_MS = 5_000;
+const MIN_TRUNCATED_PREFIX_LEN = 3;
 
 export function isSlashCommandText(text: string): boolean {
   return text.trimStart().startsWith("/");
@@ -41,8 +51,47 @@ export function getPendingExpiryMs(
 
 let nextLocalId = 1;
 
-function normalizeText(value: string): string {
+export function normalizeQueuedText(value: string): string {
   return value.trim().replace(/\s+/g, " ");
+}
+
+function normalizeText(value: string): string {
+  return normalizeQueuedText(value);
+}
+
+/**
+ * Match a terminal-truncated server queue entry (ending in `…` or `...`)
+ * against the normalized fuller local pending message text.
+ */
+export function isTruncatedQueuePrefix(serverText: string, localText: string): boolean {
+  const normServer = normalizeQueuedText(serverText);
+  const normLocal = normalizeQueuedText(localText);
+  if (!normServer || !normLocal) return false;
+  const prefix = normServer.replace(/(?:…|\.{3})$/, "").trimEnd();
+  if (prefix === normServer || prefix.length < MIN_TRUNCATED_PREFIX_LEN) {
+    return false;
+  }
+  return normLocal.startsWith(prefix);
+}
+
+/**
+ * Whether a server queue row matches a local pending message via exact
+ * normalized equality or terminal-truncated prefix match.
+ */
+export function matchesQueuedText(serverText: string, localText: string): boolean {
+  const normServer = normalizeQueuedText(serverText);
+  const normLocal = normalizeQueuedText(localText);
+  if (!normServer || !normLocal) return false;
+  return normServer === normLocal || isTruncatedQueuePrefix(normServer, normLocal);
+}
+
+export function isPaneQueueActive(state?: PaneQueueState | null): boolean {
+  if (!state) return false;
+  return (
+    state.status === "working" ||
+    (state.queue?.length ?? 0) > 0 ||
+    (state.queuedCount ?? 0) > 0
+  );
 }
 
 export function countUserEntries(entries: readonly ChatEntry[]): number {
@@ -59,6 +108,7 @@ export function createPendingMessage(
   entries: readonly ChatEntry[],
   now = Date.now(),
   id?: string,
+  delivery?: PendingMessageDelivery,
 ): PendingMessage {
   return {
     id: id ?? `pending-${now}-${nextLocalId++}`,
@@ -67,13 +117,31 @@ export function createPendingMessage(
     sentAt: now,
     baselineUserCount: countUserEntries(entries),
     state: "sending",
+    ...(delivery !== undefined ? { delivery } : {}),
   };
+}
+
+export function setPendingDelivery(
+  list: readonly PendingMessage[],
+  id: string,
+  delivery: PendingMessageDelivery,
+): PendingMessage[] {
+  return list.map((msg) =>
+    msg.id === id
+      ? {
+          ...msg,
+          delivery,
+          idleSince: undefined,
+        }
+      : msg,
+  );
 }
 
 export function markPendingQueued(
   list: readonly PendingMessage[],
   id: string,
   now?: number,
+  delivery?: PendingMessageDelivery,
 ): PendingMessage[] {
   return list.map((msg) =>
     msg.id === id
@@ -81,7 +149,9 @@ export function markPendingQueued(
           ...msg,
           state: "queued",
           error: undefined,
+          idleSince: undefined,
           ...(now !== undefined ? { queuedAt: now } : {}),
+          ...(delivery !== undefined ? { delivery } : {}),
         }
       : msg,
   );
@@ -93,7 +163,7 @@ export function markPendingFailed(
   error: string,
 ): PendingMessage[] {
   return list.map((msg) =>
-    msg.id === id ? { ...msg, state: "failed", error } : msg,
+    msg.id === id ? { ...msg, state: "failed", error, idleSince: undefined } : msg,
   );
 }
 
@@ -111,6 +181,7 @@ export function markPendingRetrying(
           state: "sending",
           sentAt: now,
           queuedAt: undefined,
+          idleSince: undefined,
           baselineUserCount,
           error: undefined,
           ignoredEntryIds: undefined,
@@ -134,17 +205,29 @@ export function getPendingForPane(
   return list.filter((msg) => msg.paneId === paneId);
 }
 
+function getPendingExpirySince(msg: PendingMessage): number {
+  if (msg.delivery === "queue") {
+    return msg.idleSince ?? msg.queuedAt ?? msg.sentAt;
+  }
+  return msg.queuedAt ?? msg.sentAt;
+}
+
 export function getNextPendingExpiryDelay(
   list: readonly PendingMessage[],
   now = Date.now(),
   fallbackMs = STALE_QUEUED_MS,
   slashFallbackMs = SLASH_COMMAND_QUEUED_MS,
+  isQueueActive?: (paneId: string) => boolean,
 ): number | null {
   let earliest: number | null = null;
   for (const msg of list) {
     if (msg.state !== "queued") continue;
-    const since = msg.queuedAt ?? msg.sentAt;
-    const remaining = Math.max(0, since + getPendingExpiryMs(msg, fallbackMs, slashFallbackMs) - now);
+    if (msg.delivery === "queue" && isQueueActive?.(msg.paneId)) continue;
+    const since = getPendingExpirySince(msg);
+    const remaining = Math.max(
+      0,
+      since + getPendingExpiryMs(msg, fallbackMs, slashFallbackMs) - now,
+    );
     if (earliest === null || remaining < earliest) {
       earliest = remaining;
     }
@@ -157,12 +240,17 @@ export function pruneExpiredPendingMessages(
   now = Date.now(),
   fallbackMs = STALE_QUEUED_MS,
   slashFallbackMs = SLASH_COMMAND_QUEUED_MS,
+  isQueueActive?: (paneId: string) => boolean,
 ): PendingMessage[] {
   let changed = false;
   const next: PendingMessage[] = [];
   for (const msg of list) {
     if (msg.state === "queued") {
-      const since = msg.queuedAt ?? msg.sentAt;
+      if (msg.delivery === "queue" && isQueueActive?.(msg.paneId)) {
+        next.push(msg);
+        continue;
+      }
+      const since = getPendingExpirySince(msg);
       if (now - since >= getPendingExpiryMs(msg, fallbackMs, slashFallbackMs)) {
         changed = true;
         continue;
@@ -190,6 +278,10 @@ export function reconcilePendingMessages(
   const slashFallbackMs = opts.slashFallbackMs ?? Math.min(fallbackMs, SLASH_COMMAND_QUEUED_MS);
   const freshEmpty = Boolean(opts.fresh) && entries.length === 0;
   const conversationChanged = Boolean(opts.conversationChanged);
+  const hasQueueContext =
+    opts.status !== undefined || opts.queue !== undefined || opts.queuedCount !== undefined;
+  const paneQueueActive = isPaneQueueActive(opts);
+  const serverQueue = opts.queue ?? [];
 
   const userEntries = entries.filter(
     (entry): entry is Extract<ChatEntry, { type: "user" }> => entry.type === "user",
@@ -308,14 +400,60 @@ export function reconcilePendingMessages(
       continue;
     }
 
-    // 4. Safe fallback expiry if a delivered message was transformed out of user entries
-    const expiryMs = getPendingExpiryMs(msg, fallbackMs, slashFallbackMs);
-    const queuedSince = msg.queuedAt ?? msg.sentAt;
-    if (msg.state === "queued" && now - queuedSince >= expiryMs) {
+    // Auto-promote a direct pending message into delivery:"queue" if the server queue
+    // already contains a matching entry, preventing duplicate Timeline + Queue Strip items.
+    let updatedMsg = msg;
+    if (
+      updatedMsg.delivery !== "queue" &&
+      serverQueue.length > 0 &&
+      serverQueue.some((q) => matchesQueuedText(q, updatedMsg.text))
+    ) {
+      updatedMsg = {
+        ...updatedMsg,
+        delivery: "queue",
+        idleSince: undefined,
+      };
+    }
+
+    // 4. Safe fallback expiry if a delivered message was transformed out of user entries.
+    //    For queued-delivery messages, pause expiry while the pane is actively working
+    //    or reporting a non-empty queue so long agent turns never drop queued items mid-turn.
+    if (updatedMsg.delivery === "queue") {
+      if (hasQueueContext && paneQueueActive) {
+        if (updatedMsg.idleSince !== undefined) {
+          updatedMsg = { ...updatedMsg, idleSince: undefined };
+        }
+        next.push(updatedMsg);
+        continue;
+      }
+      if (updatedMsg.state === "queued") {
+        const expiryMs = getPendingExpiryMs(updatedMsg, fallbackMs, slashFallbackMs);
+        if (hasQueueContext) {
+          const idleSince = updatedMsg.idleSince ?? now;
+          if (now - idleSince >= expiryMs) {
+            continue;
+          }
+          if (updatedMsg.idleSince !== idleSince) {
+            updatedMsg = { ...updatedMsg, idleSince };
+          }
+        } else {
+          const since = getPendingExpirySince(updatedMsg);
+          if (now - since >= expiryMs) {
+            continue;
+          }
+        }
+      }
+      next.push(updatedMsg);
       continue;
     }
 
-    next.push(msg);
+    const expiryMs = getPendingExpiryMs(updatedMsg, fallbackMs, slashFallbackMs);
+    const queuedSince = updatedMsg.queuedAt ?? updatedMsg.sentAt;
+    if (updatedMsg.state === "queued" && now - queuedSince >= expiryMs) {
+      continue;
+    }
+
+    next.push(updatedMsg);
   }
 
   if (consumed.size === 0) return next;

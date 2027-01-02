@@ -17,6 +17,7 @@ import type {
   ModelsResponse,
   PanesResponse,
   PaneSummary,
+  SendMessageResponse,
   SlashCommand,
   WritingEvent,
 } from "../../src/types.ts";
@@ -44,12 +45,16 @@ import {
   dismissPendingMessage,
   getNextPendingExpiryDelay,
   getPendingForPane,
+  isPaneQueueActive,
   markPendingFailed,
   markPendingQueued,
   markPendingRetrying,
   type PendingMessage,
+  type PendingMessageDelivery,
   pruneExpiredPendingMessages,
   reconcilePendingMessages,
+  SLASH_COMMAND_QUEUED_MS,
+  STALE_QUEUED_MS,
 } from "./pending-messages.ts";
 import { GoalStrip, PagesStrip } from "./MetadataStrips.tsx";
 import { PlanStrip } from "./PlanStrip.tsx";
@@ -861,6 +866,9 @@ export function App() {
         reconcilePendingMessages(prevPending, currentPaneId, merged.entries, Date.now(), {
           fresh: Boolean(incoming.fresh),
           conversationChanged,
+          status: merged.pane.status,
+          queue: merged.queue,
+          queuedCount: merged.queued_count,
         }),
       );
     };
@@ -1057,22 +1065,73 @@ export function App() {
     modelError,
   ]);
 
+  const isPaneQueueActiveById = useCallback(
+    (paneId: string): boolean => {
+      if (chat && chat.pane.id === paneId) {
+        return isPaneQueueActive({
+          status: chat.pane.status,
+          queue: chat.queue,
+          queuedCount: chat.queued_count,
+        });
+      }
+      const summary = panesState?.panes.find((p) => p.id === paneId);
+      if (summary) {
+        return isPaneQueueActive({ status: summary.status });
+      }
+      const cached = chatCache.peek(paneId);
+      if (cached) {
+        return isPaneQueueActive({
+          status: cached.pane.status,
+          queue: cached.queue,
+          queuedCount: cached.queued_count,
+        });
+      }
+      return false;
+    },
+    [chat, panesState, chatCache],
+  );
+  const isPaneQueueActiveRef = useRef(isPaneQueueActiveById);
+  isPaneQueueActiveRef.current = isPaneQueueActiveById;
+
   // Arm a cleanup timer whenever any pending message is in "queued" state so delivered
-  // slash commands (/clear, /status, /cost) or non-transcript prompts never stay stuck once SSE goes quiet.
+  // slash commands (/clear, /status, /cost) or orphaned prompts never stay stuck once SSE goes quiet,
+  // while pausing expiry for queued-delivery messages on panes that are still working or reporting a queue.
   useEffect(() => {
-    const delay = getNextPendingExpiryDelay(pendingMessages);
+    const delay = getNextPendingExpiryDelay(
+      pendingMessages,
+      Date.now(),
+      STALE_QUEUED_MS,
+      SLASH_COMMAND_QUEUED_MS,
+      isPaneQueueActiveById,
+    );
     if (delay === null) return;
     const timer = window.setTimeout(() => {
-      setPendingMessages((prev) => pruneExpiredPendingMessages(prev));
+      setPendingMessages((prev) =>
+        pruneExpiredPendingMessages(
+          prev,
+          Date.now(),
+          STALE_QUEUED_MS,
+          SLASH_COMMAND_QUEUED_MS,
+          (paneId) => isPaneQueueActiveRef.current(paneId),
+        ),
+      );
     }, delay);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [pendingMessages]);
+  }, [pendingMessages, isPaneQueueActiveById]);
 
   const activePending = useMemo(
     () => getPendingForPane(pendingMessages, route.paneId),
     [pendingMessages, route.paneId],
+  );
+  const timelinePending = useMemo(
+    () => activePending.filter((msg) => msg.delivery !== "queue"),
+    [activePending],
+  );
+  const queuedPending = useMemo(
+    () => activePending.filter((msg) => msg.delivery === "queue"),
+    [activePending],
   );
 
   const refreshPill = useMemo(
@@ -1328,16 +1387,35 @@ export function App() {
           setPendingMessages((prev) => markPendingFailed(prev, pendingId, errMsg));
           return;
         }
+        const data = (await res.json().catch(() => ({}))) as Partial<SendMessageResponse>;
         setDraftConflictsByPane((prev) =>
           clearPaneDraftConflictByPendingId(prev, pendingId, paneId),
         );
-        setPendingMessages((prev) => markPendingQueued(prev, pendingId, Date.now()));
+        const latestChat = chatCache.peek(paneId);
+        const latestActiveQueue = isPaneQueueActive(
+          latestChat
+            ? {
+                status: latestChat.pane.status,
+                queue: latestChat.queue,
+                queuedCount: latestChat.queued_count,
+              }
+            : null,
+        );
+        const nextDelivery: PendingMessageDelivery | undefined =
+          data.queued === true
+            ? "queue"
+            : !latestActiveQueue
+              ? "direct"
+              : undefined;
+        setPendingMessages((prev) =>
+          markPendingQueued(prev, pendingId, Date.now(), nextDelivery),
+        );
       } catch (error) {
         const message = error instanceof Error ? error.message : "Failed to send";
         setPendingMessages((prev) => markPendingFailed(prev, pendingId, message));
       }
     },
-    [],
+    [chatCache],
   );
 
   const handleSend = (overrideText?: string) => {
@@ -1356,7 +1434,14 @@ export function App() {
 
     const entries = chat?.pane.id === paneId ? chat.entries : [];
     const conversation = chat?.pane.id === paneId ? chat.conversation : null;
-    const pending = createPendingMessage(paneId, text, entries);
+    const paneStatus =
+      (chat?.pane.id === paneId ? chat.pane.status : null) ??
+      panesState?.panes.find((p) => p.id === paneId)?.status ??
+      null;
+    const hasReplyTo = Boolean(chat?.pane.id === paneId && chat.reply_to?.trim());
+    const delivery: PendingMessageDelivery =
+      paneStatus === "working" && !hasReplyTo ? "queue" : "direct";
+    const pending = createPendingMessage(paneId, text, entries, Date.now(), undefined, delivery);
 
     draftRef.current = "";
     setDraft("");
@@ -1411,14 +1496,28 @@ export function App() {
         over: overValue,
       });
     } else {
-      const pending = createPendingMessage(paneId, conflict.text, entries);
+      const paneStatus =
+        (chat?.pane.id === paneId ? chat.pane.status : null) ??
+        panesState?.panes.find((p) => p.id === paneId)?.status ??
+        null;
+      const hasReplyTo = Boolean(chat?.pane.id === paneId && chat.reply_to?.trim());
+      const delivery: PendingMessageDelivery =
+        paneStatus === "working" && !hasReplyTo ? "queue" : "direct";
+      const pending = createPendingMessage(
+        paneId,
+        conflict.text,
+        entries,
+        Date.now(),
+        undefined,
+        delivery,
+      );
       setPendingMessages((prev) => [...prev, pending]);
       void transmitPending(paneId, pending.id, conflict.text, {
         conversation,
         over: overValue,
       });
     }
-  }, [activeDraftConflict, route.paneId, chat, pendingMessages, transmitPending]);
+  }, [activeDraftConflict, route.paneId, chat, panesState, pendingMessages, transmitPending]);
 
   const handleDismissPending = useCallback((pendingId: string) => {
     setDraftConflictsByPane((prev) => clearPaneDraftConflictByPendingId(prev, pendingId));
@@ -1611,7 +1710,7 @@ export function App() {
 
   const hasTimelineContent =
     (chat !== null && chat.entries.length > 0) ||
-    activePending.length > 0 ||
+    timelinePending.length > 0 ||
     Boolean(streamingText) ||
     compacting ||
     Boolean(chat?.runs?.recap);
@@ -1847,7 +1946,7 @@ export function App() {
                     cwd={activePane?.cwd}
                     embed={route.embed}
                     scrollContainerRef={timelineRef}
-                    pendingMessages={activePending}
+                    pendingMessages={timelinePending}
                     draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
                     onRetryPending={handleRetryPending}
                     onDismissPending={handleDismissPending}
@@ -1924,6 +2023,8 @@ export function App() {
               suggestion={chat?.suggestion ?? null}
               queue={chat?.queue}
               queuedCount={chat?.queued_count}
+              pendingQueued={queuedPending}
+              draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
               canReadNow={Boolean(chat?.now)}
               queueClears={Boolean(chat?.clears)}
               readNowBusy={readNowBusy}
@@ -1948,6 +2049,8 @@ export function App() {
               onReadNow={() => void handleReadNow()}
               onOverrideDraft={handleOverrideDraft}
               onDismissDraftConflict={handleDismissDraftConflict}
+              onRetryPending={handleRetryPending}
+              onDismissPending={handleDismissPending}
               onSelectModel={(model) => handleChangeModel({ model })}
               onSelectEffort={(effort) => handleChangeModel({ effort })}
               onClearModelError={() => setModelError(null)}

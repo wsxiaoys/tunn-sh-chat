@@ -19,6 +19,8 @@ import {
 } from "./Icons.tsx";
 import { findActiveModel, formatEffortLabel } from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import type { PendingMessage } from "./pending-messages.ts";
+import { buildQueueStripModel, type QueueStripRow } from "./queue-strip.ts";
 import { extractCommandQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
 import { formatDuration, formatTokens } from "./work-groups.ts";
@@ -161,6 +163,8 @@ export function Composer({
   suggestion = null,
   queue = [],
   queuedCount = 0,
+  pendingQueued = [],
+  draftConflictPendingId = null,
   canReadNow = false,
   queueClears = false,
   readNowBusy = false,
@@ -185,6 +189,8 @@ export function Composer({
   onReadNow,
   onOverrideDraft,
   onDismissDraftConflict,
+  onRetryPending,
+  onDismissPending,
   onSelectModel,
   onSelectEffort,
   onClearModelError,
@@ -198,6 +204,8 @@ export function Composer({
   suggestion?: string | null;
   queue?: readonly string[];
   queuedCount?: number;
+  pendingQueued?: readonly PendingMessage[];
+  draftConflictPendingId?: string | null;
   canReadNow?: boolean;
   queueClears?: boolean;
   readNowBusy?: boolean;
@@ -222,6 +230,8 @@ export function Composer({
   onReadNow?: () => void;
   onOverrideDraft?: () => void;
   onDismissDraftConflict?: () => void;
+  onRetryPending?: (id: string) => void;
+  onDismissPending?: (id: string) => void;
   onSelectModel?: (modelId: string) => Promise<boolean> | void;
   onSelectEffort?: (effort: string) => Promise<boolean> | void;
   onClearModelError?: () => void;
@@ -294,8 +304,19 @@ export function Composer({
   const safeIndex =
     slashMatches.length > 0 ? Math.min(activeIndex, slashMatches.length - 1) : 0;
 
-  const effectiveQueueCount = Math.max(queue.length, queuedCount);
-  const showQueueStrip = effectiveQueueCount > 0;
+  const effectiveConflictPendingId =
+    draftConflictPendingId ?? draftConflict?.pendingId ?? null;
+  const queueStrip = useMemo(
+    () =>
+      buildQueueStripModel({
+        serverQueue: queue,
+        serverQueuedCount: queuedCount,
+        localQueued: pendingQueued,
+        draftConflictPendingId: effectiveConflictPendingId,
+      }),
+    [queue, queuedCount, pendingQueued, effectiveConflictPendingId],
+  );
+  const showQueueStrip = queueStrip.visible;
   const cleanReplyTo = replyTo?.trim() || null;
 
   const cleanSuggestion = suggestion?.trim() || null;
@@ -780,21 +801,13 @@ export function Composer({
 
         {showQueueStrip && (
           <div
-            className={`queue-strip${queue.length === 0 ? " queue-strip-compact" : ""}`}
+            className={`queue-strip${queueStrip.compact ? " queue-strip-compact" : ""}`}
             role="region"
             aria-label="Queued messages"
           >
             <div className="queue-strip-head">
               <div className="queue-strip-meta">
-                <span className="queue-strip-title">
-                  {queue.length === 0
-                    ? effectiveQueueCount === 1
-                      ? "1 message queued"
-                      : `${effectiveQueueCount} messages queued`
-                    : effectiveQueueCount === 1
-                      ? "Queued"
-                      : `Queued (${effectiveQueueCount})`}
-                </span>
+                <span className="queue-strip-title">{queueStrip.title}</span>
                 {queueClears && (
                   <>
                     <span className="queue-strip-sep" aria-hidden="true">·</span>
@@ -814,15 +827,65 @@ export function Composer({
                 </button>
               )}
             </div>
-            {queue.length > 0 && (
+            {!queueStrip.compact && (
               <div className="queue-strip-items">
-                {queue.slice(0, 3).map((item, idx) => (
-                  <div key={`${idx}:${item}`} className="queue-strip-item" title={item}>
-                    {item}
+                {queueStrip.queuedRows.map((row: QueueStripRow) => (
+                  <div
+                    key={row.key}
+                    className={`queue-strip-item${row.status === "sending" ? " is-sending" : ""}`}
+                    title={row.text}
+                  >
+                    <span className="queue-strip-item-text">{row.text}</span>
+                    {row.status === "sending" && (
+                      <span className="queue-strip-item-status">Sending…</span>
+                    )}
                   </div>
                 ))}
-                {queue.length > 3 && (
-                  <div className="queue-strip-more">+{queue.length - 3} more queued</div>
+                {queueStrip.hiddenQueuedCount > 0 && (
+                  <div className="queue-strip-more">
+                    +{queueStrip.hiddenQueuedCount} more queued
+                  </div>
+                )}
+                {queueStrip.failedRows.map((row: QueueStripRow) =>
+                  row.status === "conflict" ? (
+                    <div
+                      key={row.key}
+                      className="queue-strip-item is-conflict"
+                      title={row.text}
+                    >
+                      <span className="queue-strip-item-text">{row.text}</span>
+                      <span className="queue-strip-item-status">Waiting for terminal draft</span>
+                    </div>
+                  ) : (
+                    <div key={row.key} className="queue-strip-item is-failed">
+                      <div className="queue-strip-item-main">
+                        <span className="queue-strip-item-text" title={row.text}>
+                          {row.text}
+                        </span>
+                        <div className="queue-strip-item-actions">
+                          {onRetryPending && row.pendingId && (
+                            <button
+                              type="button"
+                              className="pending-action-btn"
+                              onClick={() => onRetryPending(row.pendingId!)}
+                            >
+                              Retry
+                            </button>
+                          )}
+                          {onDismissPending && row.pendingId && (
+                            <button
+                              type="button"
+                              className="pending-action-btn muted"
+                              onClick={() => onDismissPending(row.pendingId!)}
+                            >
+                              Dismiss
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {row.error && <div className="queue-strip-item-error">{row.error}</div>}
+                    </div>
+                  ),
                 )}
               </div>
             )}

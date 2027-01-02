@@ -380,7 +380,7 @@ describe("Wave 7 Fix 2: post-submit prompt-clear settle inside #withTabInputLock
     ]);
 
     expect(res1).toEqual({ ok: true });
-    expect(res2).toEqual({ ok: true });
+    expect(res2).toEqual({ ok: true, queued: true });
     expect(events).toEqual([
       "send1:paste",
       "send1:enter",

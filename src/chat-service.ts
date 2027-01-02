@@ -678,6 +678,41 @@ export function normalizeAgyEmptyModePrompt(screen: string): string {
   return rawLines.join(eol);
 }
 
+const AGY_QUEUED_LAST_RE = /^▸ .*\(alt\+m to send immediately\)$/;
+const AGY_QUEUED_SUFFIX_RE = /\s*\(alt\+m to send immediately\)$/;
+
+/**
+ * Extract queued follow-up messages rendered right above `agy`'s composer rule:
+ *   ▸ first queued message
+ *   ▸ second queued message (alt+m to send immediately)
+ * Matches `vendor/ovis/packages/agents/agy/screen.ts`'s `queued()` layout
+ * without modifying vendored files.
+ */
+export function readAgyQueuedMessages(screen: string): string[] {
+  if (!screen) return [];
+  const lines = linesOf(screen);
+  const at = findAgyPromptBox(lines);
+  if (!at) return [];
+  const over = lines.slice(0, at.from - 1);
+  const lastRow = over.at(-1) ?? "";
+  if (!AGY_QUEUED_LAST_RE.test(lastRow)) return [];
+
+  const start = over.findLastIndex((line) => !line.startsWith("▸ ")) + 1;
+  const rows = over.slice(start);
+  const result: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    let text = rows[i]!.slice(2);
+    if (i === rows.length - 1) {
+      text = text.replace(AGY_QUEUED_SUFFIX_RE, "");
+    }
+    text = text.trim();
+    if (text.length > 0) {
+      result.push(text);
+    }
+  }
+  return result;
+}
+
 function normalizeScreenForAgent(agent: Agent | undefined, screen: string): string {
   if (!screen || agent?.id !== "agy") return screen;
   return normalizeAgyEmptyModePrompt(normalizeAgyDialogHints(screen));
@@ -3367,6 +3402,12 @@ export class ChatService {
     ) {
       queueKeySpec = await this.#resolveQueueKey(agent, tab);
     }
+    const isEnterWorkingQueue =
+      status === "working" &&
+      !replyingToPrompt &&
+      !isSlashCmd &&
+      !agent?.queueKey &&
+      Boolean(agent?.queued || agent?.waiting || agent?.readsNow);
 
     // 4. Slash command (`hasRow`, `takes`, `opensList`, `writesDown`) & `@skill` (`picks`) preparation
     const trimmedPrepared = preparedText.trim();
@@ -3422,6 +3463,9 @@ export class ChatService {
     // herdr-core (hc) terminal.send always pastes text and presses Enter atomically;
     // there is no paste-without-Enter RPC, so skip two-phase post-paste verification/submit.
     const muxerAutoSubmitsText = tabsRes.muxer.trim().toLowerCase() === "hc";
+    const isWorkingQueue = Boolean(
+      (!muxerAutoSubmitsText && queueKeySpec) || isEnterWorkingQueue,
+    );
 
     const needsTwoPhase =
       !muxerAutoSubmitsText &&
@@ -3450,7 +3494,7 @@ export class ChatService {
       ) {
         await this.#waitForPostSubmitClear(tabId, agent, preparedText);
       }
-      return { ok: true };
+      return isWorkingQueue ? { ok: true, queued: true } : { ok: true };
     }
 
     // Two-phase send: paste text -> wait/verify/handle completion list -> send submit or queue key
@@ -3716,7 +3760,7 @@ export class ChatService {
     if (canWaitForPostSubmitClear && agent) {
       await this.#waitForPostSubmitClear(tabId, agent, preparedText);
     }
-    return { ok: true };
+    return isWorkingQueue ? { ok: true, queued: true } : { ok: true };
     });
   }
 
@@ -4224,6 +4268,13 @@ export class ChatService {
       try {
         const w = agent.waiting(screen);
         if (Array.isArray(w)) screenWaiting = w.filter((s) => typeof s === "string" && s.trim().length > 0);
+      } catch {
+        screenWaiting = [];
+      }
+    }
+    if (screen && agent?.id === "agy" && screenWaiting.length === 0) {
+      try {
+        screenWaiting = readAgyQueuedMessages(normalizeScreenForAgent(agent, screen));
       } catch {
         screenWaiting = [];
       }

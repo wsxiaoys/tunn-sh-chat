@@ -10,6 +10,7 @@ import {
   deriveStatus,
   extractPaneTitleAndTopic,
   matchesPastedText,
+  readAgyQueuedMessages,
 } from "../src/chat-service.ts";
 import {
   type MuxerClientLike,
@@ -339,7 +340,7 @@ describe("sendMessage safety guards & terminal input verification", () => {
 
     // 1. Working turn with spinner/output changes above prompt -> succeeds via typed()
     const ok = await service.sendMessage("agy-1", "check the failing log");
-    expect(ok).toEqual({ ok: true });
+    expect(ok).toEqual({ ok: true, queued: true });
     expect(muxer.inputs).toEqual([
       { id: "agy-1", req: { text: "check the failing log" } },
       { id: "agy-1", req: { keys: ["Enter"] } },
@@ -371,7 +372,7 @@ describe("sendMessage safety guards & terminal input verification", () => {
     };
 
     const settled = await service.sendMessage("agy-1", "check the failing log");
-    expect(settled).toEqual({ ok: true });
+    expect(settled).toEqual({ ok: true, queued: true });
     expect(readsAfterPaste).toBe(3);
     expect(sleeps.filter((ms) => ms === 50)).toHaveLength(2);
     expect(muxer.inputs.at(-1)?.req).toEqual({ keys: ["Enter"] });
@@ -1781,5 +1782,157 @@ describe("QuestionBar topic heading for prose questions vs approvals", () => {
       );
       expect(html).toContain(`<span class="question-topic">${expected}</span>`);
     }
+  });
+});
+
+
+describe("T-627: agy queued text extraction and Enter-to-queue send response", () => {
+  const rule = "─".repeat(60);
+
+  function makeAgyQueuedScreen(
+    above: string[],
+    promptLine = ">",
+    footer = "esc to cancel                          Gemini 2.5 Pro",
+  ): string {
+    return [...above, rule, promptLine, rule, footer].join("\n");
+  }
+
+  it("readAgyQueuedMessages extracts single and multi-row queued items and strips suffix", () => {
+    const single = makeAgyQueuedScreen([
+      "⠋ Running tests (12s)",
+      "▸ also check mobile layout (alt+m to send immediately)",
+    ]);
+    expect(readAgyQueuedMessages(single)).toEqual(["also check mobile layout"]);
+
+    const multi = makeAgyQueuedScreen([
+      "⠙ Working (20s)",
+      "▸ first follow-up task",
+      "▸ second follow-up task",
+      "▸ third follow-up task (alt+m to send immediately)",
+    ]);
+    expect(readAgyQueuedMessages(multi)).toEqual([
+      "first follow-up task",
+      "second follow-up task",
+      "third follow-up task",
+    ]);
+
+    // ANSI colors and empty placeholder rows are handled cleanly
+    const ansiScreen = makeAgyQueuedScreen([
+      "\x1b[2m▸ first colored\x1b[0m",
+      "\x1b[2m▸   (alt+m to send immediately)\x1b[0m",
+    ]);
+    expect(readAgyQueuedMessages(ansiScreen)).toEqual(["first colored"]);
+
+    // Scrolled off-screen: only footer hint is visible, no ▸ rows -> returns []
+    const offscreen = makeAgyQueuedScreen(
+      ["⠋ Working (45s)", "  Running integration tests..."],
+      ">",
+      "Press up to edit queued messages       Gemini 2.5 Pro",
+    );
+    expect(readAgyQueuedMessages(offscreen)).toEqual([]);
+
+    // Unrelated ▸ bullet without trailing (alt+m to send immediately) is ignored
+    const unrelated = makeAgyQueuedScreen([
+      "▸ bullet point in assistant output",
+    ]);
+    expect(readAgyQueuedMessages(unrelated)).toEqual([]);
+  });
+
+  it("populates chat.queue for agy when queued rows are visible and falls back to queued_count when off-screen", async () => {
+    const agy = agentOf("agy")!;
+    const tab = makeTab("agy-q", {
+      app: "agy",
+      status: { state: "working" },
+      foreground: { pid: 3001, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+    });
+    const visibleScreen = makeAgyQueuedScreen([
+      "⠋ Building (8s)",
+      "▸ run lint after tests",
+      "▸ update docs (alt+m to send immediately)",
+    ]);
+    const muxer = new ScriptedMuxer([tab], { "agy-q": visibleScreen });
+    const service = new ChatService(muxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({
+        info: { id: "agy", name: "Antigravity" },
+        agent: { ...agy, records: undefined },
+      }),
+    });
+
+    const chatVisible = await service.getPaneChat("agy-q");
+    expect(chatVisible.queue).toEqual(["run lint after tests", "update docs"]);
+    expect(chatVisible.queued_count).toBe(2);
+    expect(chatVisible.waits).toBe(true);
+
+    // Off-screen fallback: only footer hint visible -> queued_count: 1, queue omitted
+    muxer.screens["agy-q"] = makeAgyQueuedScreen(
+      ["⠋ Building (25s)"],
+      ">",
+      "Press up to edit queued messages       Gemini 2.5 Pro",
+    );
+    const chatOffscreen = await service.getPaneChat("agy-q");
+    expect(chatOffscreen.queue).toBeUndefined();
+    expect(chatOffscreen.queued_count).toBe(1);
+    expect(chatOffscreen.waits).toBe(true);
+  });
+
+  it("returns { ok: true, queued: true } for working-turn Enter-to-queue agents and { ok: true } for idle, slash, or replyTo sends", async () => {
+    const agy = agentOf("agy")!;
+    const workingScreen = makeAgyQueuedScreen(["⠋ Running tests (5s)"], ">");
+    const idleScreen = makeAgyQueuedScreen(
+      ["Done."],
+      ">",
+      "? for shortcuts                        Gemini 2.5 Pro",
+    );
+
+    // 1. hc fast-path working agy send -> { ok: true, queued: true }
+    const hcTab = makeTab("agy-hc-work", {
+      app: "agy",
+      status: { state: "working" },
+      foreground: { pid: 3002, name: "agy", argv: ["agy"], cwd: "/tmp/repo" },
+    });
+    const hcMuxer = new ScriptedMuxer([hcTab], { "agy-hc-work": workingScreen }, "hc");
+    const hcService = new ChatService(hcMuxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: { ...agy, records: undefined } }),
+    });
+    expect(await hcService.sendMessage("agy-hc-work", "follow up")).toEqual({
+      ok: true,
+      queued: true,
+    });
+
+    // 2. Working slash command on Enter-to-queue agent -> { ok: true } (not queued: true)
+    expect(await hcService.sendMessage("agy-hc-work", "/status")).toEqual({ ok: true });
+
+    // 3. Idle send on agy -> { ok: true }
+    hcMuxer.screens["agy-hc-work"] = idleScreen;
+    hcTab.status = { state: "idle" };
+    expect(await hcService.sendMessage("agy-hc-work", "hello")).toEqual({ ok: true });
+
+    // 4. Enter-to-queue agent with readsNow (Claude-style) while working -> { ok: true, queued: true },
+    //    and with replyTo active -> { ok: true }
+    const claudeTab = makeTab("cl-work", { status: { state: "working" } });
+    let replyToActive = false;
+    const claudeStub: Agent = {
+      id: "claude",
+      name: "Claude Code",
+      shell: " ",
+      input: () => "empty",
+      typed: () => "",
+      readsNow: () => "ctrl+m",
+      replyTo: () => (replyToActive ? "Enter password:" : null),
+    };
+    const claudeMuxer = new ScriptedMuxer([claudeTab], { "cl-work": "working screen" }, "hc");
+    const claudeService = new ChatService(claudeMuxer, {
+      sleep: async () => {},
+      resolveAgent: () => ({ info: { id: "claude", name: "Claude Code" }, agent: claudeStub }),
+    });
+    expect(await claudeService.sendMessage("cl-work", "queue this")).toEqual({
+      ok: true,
+      queued: true,
+    });
+
+    replyToActive = true;
+    expect(await claudeService.sendMessage("cl-work", "direct reply")).toEqual({ ok: true });
   });
 });

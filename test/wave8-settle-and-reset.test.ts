@@ -164,7 +164,7 @@ describe("Wave 8 Fix 1: #waitForPostSubmitClear authoritative agent.input and sc
     ]);
 
     expect(res1).toEqual({ ok: true });
-    expect(res2).toEqual({ ok: true });
+    expect(res2).toEqual({ ok: true, queued: true });
     expect(send1PostSubmitPolls).toBe(31);
     expect(events).toEqual([
       "send1:paste",
