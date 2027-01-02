@@ -105,6 +105,7 @@ const ALLOWED_IMAGE_MIME_RE = /^image\/(?:png|jpeg|gif|webp)$/;
 
 const MAX_CLEAR_DRAFT_STEPS = 6;
 const MAX_HYDRATE_TOOL_LOOKUPS = 6;
+const MAX_FAMILY_HYDRATE_RECORDS = 4;
 const SCREEN_SNIPPET_LINES = 20;
 const ALLOWED_SCREEN_KEYS = new Set<string>(KEYS);
 
@@ -174,6 +175,7 @@ interface CachedRecordMeta {
   runs?: ChatRuns;
   hasAssistantText: boolean;
   work: CollectedWork;
+  worked_bytes?: number;
   pages?: ChatPage[];
   pendingTools?: PendingToolRef[];
 }
@@ -397,6 +399,7 @@ export interface DeriveStatusContext {
   screen?: string;
   hasQuestion?: boolean;
   workActivity?: Work["activity"];
+  recordInTurn?: boolean | null;
   hasCompletedAssistantEntry?: boolean;
   sentAt?: number;
   nowMs?: number;
@@ -809,6 +812,18 @@ function readScreenFails(
   }
 }
 
+function readScreenLeaves(
+  agent: Agent | undefined,
+  screen: string | undefined,
+): boolean {
+  if (!screen || !agent?.leaves) return false;
+  try {
+    return agent.leaves(Bun.stripANSI(screen)) === true;
+  } catch {
+    return false;
+  }
+}
+
 function isRemoteTab(agent: Agent | undefined, tab: MuxerTab): boolean {
   if (!agent?.isRemote) return false;
   const argv = runningOf(tab).processes[0]?.argv;
@@ -850,6 +865,7 @@ export function deriveStatus(
     screen,
     hasQuestion = false,
     workActivity,
+    recordInTurn,
     hasCompletedAssistantEntry = false,
     sentAt,
     nowMs = Date.now(),
@@ -919,6 +935,21 @@ export function deriveStatus(
     turnSeconds === null
   ) {
     return restStatus();
+  }
+
+  const inSubmitGrace =
+    fromTab === "working" &&
+    sentAt !== undefined &&
+    nowMs - sentAt >= 0 &&
+    nowMs - sentAt < FRESH_SUBMIT_GRACE_MS;
+
+  if (fromTab === "working" && turnSeconds === null && !inSubmitGrace) {
+    if (recordInTurn === false) {
+      return restStatus();
+    }
+    if (readScreenLeaves(agent, screen) && recordInTurn !== true) {
+      return restStatus();
+    }
   }
 
   // 5. Fallback when neither work.activity nor agent.activity(screen) gave an answer
@@ -2490,13 +2521,14 @@ export class ChatService {
       }
     }
 
-    const [mark, initialParsed, workData, pages] = await Promise.all([
+    const [mark, initialParsed, workData, pages, workedBytes] = await Promise.all([
       agent.records.mark(recordPath).catch(() => null),
       wantDelta
         ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: afterCursor }, agent.id)
         : this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id),
       this.#collectWork(agent.records, recordPath, tab.cwd),
       this.#collectPages(agent.records, recordPath),
+      this.#readRecordSize(agent.records, recordPath),
     ]);
 
     let fresh = !wantDelta;
@@ -2550,24 +2582,29 @@ export class ChatService {
       ...(recordedRuns ? { runs: recordedRuns } : {}),
       hasAssistantText: hasCompletedAssistantEntry,
       work: workData,
+      ...(workedBytes !== undefined ? { worked_bytes: workedBytes } : {}),
       ...(pages ? { pages } : {}),
       ...(pendingTools.length > 0 ? { pendingTools } : {}),
     });
 
-    const question = await this.#readAndHydrateQuestion(
-      tab,
-      agent,
-      screen,
-      recordPath,
-      tab.cwd,
-      pendingTools,
-      nowMs,
-    );
+    const [question, recordInTurn] = await Promise.all([
+      this.#readAndHydrateQuestion(
+        tab,
+        agent,
+        screen,
+        recordPath,
+        tab.cwd,
+        pendingTools,
+        nowMs,
+      ),
+      this.#readRecordInTurn(tab, agent, recordPath, workData),
+    ]);
     const screenMeta = this.#extractScreenMeta(agent, screen, workData);
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion: question !== null,
       workActivity: workData.activity,
+      recordInTurn,
       hasCompletedAssistantEntry,
       sentAt,
       nowMs,
@@ -2589,6 +2626,7 @@ export class ChatService {
       ...(workData.goal ? { goal: workData.goal } : {}),
       ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
       ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+      ...(workedBytes !== undefined ? { worked_bytes: workedBytes } : {}),
       ...(pages ? { pages } : {}),
       ...screenMeta,
       question,
@@ -2743,20 +2781,24 @@ export class ChatService {
       if (hasRunningTask) {
         this.#setRecordMeta(recordPath, { ...cachedMeta, work: workData });
       }
-      const question = await this.#readAndHydrateQuestion(
-        tab,
-        agent,
-        screen,
-        recordPath,
-        tab.cwd,
-        cachedMeta.pendingTools ?? [],
-        nowMs,
-      );
+      const [question, recordInTurn] = await Promise.all([
+        this.#readAndHydrateQuestion(
+          tab,
+          agent,
+          screen,
+          recordPath,
+          tab.cwd,
+          cachedMeta.pendingTools ?? [],
+          nowMs,
+        ),
+        this.#readRecordInTurn(tab, agent, recordPath, workData),
+      ]);
       const screenMeta = this.#extractScreenMeta(agent, screen, workData);
       const status = deriveStatus(tab, agent, {
         screen,
         hasQuestion: question !== null,
         workActivity: workData.activity,
+        recordInTurn,
         hasCompletedAssistantEntry: cachedMeta.hasAssistantText,
         sentAt,
         nowMs,
@@ -2778,6 +2820,7 @@ export class ChatService {
           ...(workData.goal ? { goal: workData.goal } : {}),
           ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
           ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+          ...(cachedMeta.worked_bytes !== undefined ? { worked_bytes: cachedMeta.worked_bytes } : {}),
           ...(cachedMeta.pages ? { pages: cachedMeta.pages } : {}),
           ...screenMeta,
           question,
@@ -2806,12 +2849,13 @@ export class ChatService {
       }
     }
 
-    const [initialParsed, workData, pages] = await Promise.all([
+    const [initialParsed, workData, pages, workedBytes] = await Promise.all([
       sameRecord
         ? this.#readTranscript(agent.records, recordPath, tab.cwd, { after: state.after! }, agent.id)
         : this.#readTranscript(agent.records, recordPath, tab.cwd, undefined, agent.id),
       this.#collectWork(agent.records, recordPath, tab.cwd),
       this.#collectPages(agent.records, recordPath),
+      this.#readRecordSize(agent.records, recordPath),
     ]);
 
     let fresh = !sameRecord;
@@ -2878,24 +2922,29 @@ export class ChatService {
       ...(recordedRuns ? { runs: recordedRuns } : {}),
       hasAssistantText: hasCompletedAssistantEntry,
       work: workData,
+      ...(workedBytes !== undefined ? { worked_bytes: workedBytes } : {}),
       ...(pages ? { pages } : {}),
       ...(pendingTools.length > 0 ? { pendingTools } : {}),
     });
 
-    const question = await this.#readAndHydrateQuestion(
-      tab,
-      agent,
-      screen,
-      recordPath,
-      tab.cwd,
-      pendingTools,
-      nowMs,
-    );
+    const [question, recordInTurn] = await Promise.all([
+      this.#readAndHydrateQuestion(
+        tab,
+        agent,
+        screen,
+        recordPath,
+        tab.cwd,
+        pendingTools,
+        nowMs,
+      ),
+      this.#readRecordInTurn(tab, agent, recordPath, workData),
+    ]);
     const screenMeta = this.#extractScreenMeta(agent, screen, workData);
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion: question !== null,
       workActivity: workData.activity,
+      recordInTurn,
       hasCompletedAssistantEntry,
       sentAt,
       nowMs,
@@ -2918,6 +2967,7 @@ export class ChatService {
         ...(workData.goal ? { goal: workData.goal } : {}),
         ...(workData.worked !== undefined ? { worked: workData.worked } : {}),
         ...(workData.worked_whole !== undefined ? { worked_whole: workData.worked_whole } : {}),
+        ...(workedBytes !== undefined ? { worked_bytes: workedBytes } : {}),
         ...(pages ? { pages } : {}),
         ...screenMeta,
         question,
@@ -4506,18 +4556,59 @@ export class ChatService {
       !asked.elsewhere &&
       recordPath &&
       agent?.records?.detail &&
-      (asked.cut || asked.called || asked.plan) &&
-      pendingTools.length > 0
+      (asked.cut || asked.called || asked.plan)
     ) {
-      const candidates = pendingTools.slice(-MAX_HYDRATE_TOOL_LOOKUPS).reverse();
-      for (const tool of candidates) {
-        const detail = await agent.records.detail(recordPath, tool.id).catch(() => null);
-        if (!detail) continue;
-        const hydrated = hydrateAskedFromDetail(asked, tool.name, detail, cwd);
-        if (hydrated) {
-          asked = hydrated;
-          break;
+      let hydratedAsked: Asked | null = null;
+
+      if (pendingTools.length > 0) {
+        const candidates = pendingTools.slice(-MAX_HYDRATE_TOOL_LOOKUPS).reverse();
+        for (const tool of candidates) {
+          const detail = await agent.records.detail(recordPath, tool.id).catch(() => null);
+          if (!detail) continue;
+          const hydrated = hydrateAskedFromDetail(asked, tool.name, detail, cwd);
+          if (hydrated) {
+            hydratedAsked = hydrated;
+            break;
+          }
         }
+      }
+
+      if (!hydratedAsked && agent.records.family) {
+        const rawFamily = await agent.records.family(recordPath).catch(() => []);
+        const seenFamily = new Set<string>([recordPath]);
+        const uniqueFamily: string[] = [];
+        for (const famPath of rawFamily) {
+          if (typeof famPath === "string" && famPath.length > 0 && !seenFamily.has(famPath)) {
+            seenFamily.add(famPath);
+            uniqueFamily.push(famPath);
+          }
+        }
+        const recentFamily = uniqueFamily.slice(-MAX_FAMILY_HYDRATE_RECORDS).reverse();
+        for (const famPath of recentFamily) {
+          const stretch = await agent.records.read(famPath).catch(() => null);
+          if (!stretch) continue;
+          const famPending = stretch.entries
+            .filter(
+              (entry): entry is Extract<Entry, { type: "tool" }> =>
+                entry.type === "tool" && entry.ok === null,
+            )
+            .slice(-MAX_HYDRATE_TOOL_LOOKUPS)
+            .reverse();
+          for (const tool of famPending) {
+            const detail = await agent.records.detail(famPath, tool.id).catch(() => null);
+            if (!detail) continue;
+            const hydrated = hydrateAskedFromDetail(asked, tool.name, detail, cwd);
+            if (hydrated) {
+              hydratedAsked = hydrated;
+              break;
+            }
+          }
+          if (hydratedAsked) break;
+        }
+      }
+
+      if (hydratedAsked) {
+        asked = hydratedAsked;
       }
     }
 
@@ -4991,6 +5082,31 @@ export class ChatService {
       after: cursor?.before !== undefined ? null : stretch.after,
       ...(runs ? { runs } : {}),
     };
+  }
+
+  async #readRecordSize(records: Records, recordPath: string): Promise<number | undefined> {
+    if (!records.size) return undefined;
+    const bytes = await records.size(recordPath).catch(() => undefined);
+    return typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0
+      ? Math.round(bytes)
+      : undefined;
+  }
+
+  async #readRecordInTurn(
+    tab: MuxerTab,
+    agent: Agent | undefined,
+    recordPath: string | null,
+    workData: CollectedWork,
+  ): Promise<boolean | undefined> {
+    if (
+      !recordPath ||
+      !agent?.records?.inTurn ||
+      workData.activity !== undefined ||
+      normalizeStatus(tab.status?.state) !== "working"
+    ) {
+      return undefined;
+    }
+    return agent.records.inTurn(recordPath).catch(() => undefined);
   }
 
   async #collectPages(records: Records, recordPath: string): Promise<ChatPage[] | undefined> {

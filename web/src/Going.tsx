@@ -16,6 +16,7 @@ import {
   CircleIcon,
   ClockIcon,
   ExternalLinkIcon,
+  FileIcon,
   GlobeIcon,
   LayersIcon,
   SlashCircleIcon,
@@ -25,7 +26,7 @@ import {
 } from "./Icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
 import { formatRelativeTime } from "./time-format.ts";
-import { formatDuration, formatTokens } from "./work-groups.ts";
+import { formatBytes, formatDuration, formatTokens } from "./work-groups.ts";
 
 export type PlanStepKind = "done" | "active" | "pending";
 
@@ -506,6 +507,7 @@ export function GoingPopover({
   tasks = [],
   worked,
   workedWhole,
+  workedBytes,
   embed = false,
   nowMs: fixedNowMs,
   defaultEndedOpen,
@@ -519,6 +521,7 @@ export function GoingPopover({
   tasks?: readonly ChatTask[];
   worked?: number;
   workedWhole?: boolean;
+  workedBytes?: number;
   embed?: boolean;
   nowMs?: number;
   defaultEndedOpen?: boolean;
@@ -568,6 +571,16 @@ export function GoingPopover({
     typeof worked === "number" && worked >= 1_000
       ? formatDuration(Math.round(worked / 1_000))
       : null;
+  const workedLabel = workedText
+    ? workedWhole
+      ? `Worked ${workedText}`
+      : `Worked ${workedText} in recent turns`
+    : null;
+  const bytesText =
+    typeof workedBytes === "number" && Number.isFinite(workedBytes) && workedBytes > 0
+      ? formatBytes(workedBytes)
+      : null;
+  const footerParts = [workedLabel, bytesText].filter((p): p is string => Boolean(p));
 
   return (
     <div
@@ -697,14 +710,14 @@ export function GoingPopover({
         )}
       </div>
 
-      {workedText && (
+      {footerParts.length > 0 && (
         <div className="going-popover-footer">
-          <ClockIcon size={12} className="going-footer-icon" />
-          <span>
-            {workedWhole
-              ? `Worked ${workedText}`
-              : `Worked ${workedText} in recent turns`}
-          </span>
+          {workedLabel ? (
+            <ClockIcon size={12} className="going-footer-icon" />
+          ) : (
+            <FileIcon size={12} className="going-footer-icon" />
+          )}
+          <span>{footerParts.join(" · ")}</span>
         </div>
       )}
     </div>

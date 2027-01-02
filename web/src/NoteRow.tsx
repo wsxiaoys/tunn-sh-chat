@@ -1,10 +1,10 @@
 import { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
-import { AlertIcon, CheckIcon, ChevronIcon, MinusIcon, XIcon } from "./Icons.tsx";
+import { AlertIcon, CheckIcon, ChevronIcon, MessageIcon, MinusIcon, WarningIcon, XIcon } from "./Icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { formatFullTimestamp } from "./time-format.ts";
-import { formatTokens } from "./work-groups.ts";
+import { extractThoughtPreview, formatTokens } from "./work-groups.ts";
 
 type NoteEntry = Extract<ChatEntry, { type: "note" }>;
 
@@ -171,15 +171,67 @@ function FailedNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolea
   );
 }
 
+function CutNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
+  const body = entry.text.trim();
+  return (
+    <div className="note-cut-row" role="status">
+      <WarningIcon size={13} className="note-cut-icon" />
+      <span className="note-cut-text">
+        {body ? <LinkedText text={body} embed={embed} /> : "Session ended unexpectedly"}
+      </span>
+    </div>
+  );
+}
+
+function SessionNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const hasBody = entry.text.trim().length > 0;
+  const sender = entry.title?.trim() || "";
+  if (!hasBody && !sender) return null;
+  const preview = hasBody ? extractThoughtPreview(entry.text, 100) : "";
+
+  return (
+    <div className={`note-session-row${open ? " open" : ""}`}>
+      <button
+        type="button"
+        className="note-session-head"
+        disabled={!hasBody}
+        aria-expanded={open}
+        onClick={() => hasBody && setOpen((v) => !v)}
+      >
+        <span className="note-session-icon" aria-hidden="true">
+          <MessageIcon size={13} />
+        </span>
+        <span className="note-session-title">{sender || "Session message"}</span>
+        {!open && preview && (
+          <span className="note-session-preview">{preview}</span>
+        )}
+        {hasBody && <ChevronIcon open={open} size={12} />}
+      </button>
+      {open && hasBody && (
+        <div className="note-session-body">
+          <Markdown text={entry.text} embed={embed} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function NoteRow({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   if (entry.of === "stop") {
     return <StopDivider text={entry.text} />;
+  }
+  if (entry.of === "cut") {
+    return <CutNote entry={entry} embed={embed} />;
   }
   if (entry.of === "summary") {
     return <SummaryNote entry={entry} embed={embed} />;
   }
   if (entry.of === "task") {
     return <TaskNote entry={entry} embed={embed} />;
+  }
+  if (entry.of === "session") {
+    return <SessionNote entry={entry} embed={embed} />;
   }
   if (entry.limit) {
     return <LimitNote entry={entry} embed={embed} />;

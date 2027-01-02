@@ -2659,6 +2659,7 @@ export function App() {
           pages={chat?.pages ?? []}
           worked={chat?.worked}
           workedWhole={chat?.worked_whole}
+          workedBytes={chat?.worked_bytes}
           suggestion={chat?.suggestion ?? null}
           queue={chat?.queue}
           queuedCount={chat?.queued_count}

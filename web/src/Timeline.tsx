@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import type { ChatEntry, PaneStatus } from "../../src/types.ts";
 import { copyText as copyToClipboard } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
+import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
@@ -275,11 +276,7 @@ function areEntriesEqual(a: ChatEntry, b: ChatEntry): boolean {
     }
     case "files": {
       const bf = b as Extract<ChatEntry, { type: "files" }>;
-      if (a.changed.length !== bf.changed.length) return false;
-      for (let i = 0; i < a.changed.length; i++) {
-        if (a.changed[i] !== bf.changed[i]) return false;
-      }
-      return true;
+      return areFilesEntriesEqual(a, bf);
     }
     case "note": {
       const bn = b as Extract<ChatEntry, { type: "note" }>;
@@ -353,18 +350,7 @@ const StandaloneEntry = React.memo(
           />
         );
       case "files":
-        if (entry.changed.length === 0) return null;
-        return (
-          <div className="files-row">
-            <FileIcon size={13} className="files-row-icon" />
-            <span className="files-row-label">Edited</span>
-            {entry.changed.map((file, idx) => (
-              <span key={idx} className="file-tag" title={file}>
-                {formatDisplayPath(file, cwd)}
-              </span>
-            ))}
-          </div>
-        );
+        return <FilesRow entry={entry} cwd={cwd} />;
       case "note":
         return <NoteRow entry={entry} embed={embed} />;
       default:
