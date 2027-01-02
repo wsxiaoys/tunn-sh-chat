@@ -14,6 +14,9 @@ import {
   formatPaneTooltip,
 } from "../web/src/desktop-panes.ts";
 import { parseFileUriForCopy, resolveMarkdownHref } from "../web/src/Markdown.tsx";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { QuestionBar } from "../web/src/QuestionBar.tsx";
 import { getCopyableToolDetailText } from "../web/src/ToolRow.tsx";
 
 const cleanupPaths: string[] = [];
@@ -311,5 +314,81 @@ describe("ToolRow copyable detail helper and CSS/HTML desktop contracts", () => 
     expect(css).toContain("max-width: min(82%, 720px);");
     expect(css).toContain("max-width: 480px;");
     expect(html).toContain('rel="icon" type="image/svg+xml" href="data:image/svg+xml,');
+  });
+});
+
+describe("QuestionBar header middot alignment and short-viewport flex-shrink CSS contracts", () => {
+  const css = readFileSync(join(import.meta.dir, "..", "web", "src", "styles.css"), "utf8");
+
+  it("keeps .question-topic shrinkable without flex-grow so .question-place and .question-countdown stay adjacent", () => {
+    const topicBlock = css.match(/\.question-topic\s*\{[^}]+\}/)?.[0] ?? "";
+    const placeBlock = css.match(/\.question-place\s*\{[^}]+\}/)?.[0] ?? "";
+    const countdownBlock = css.match(/\.question-countdown\s*\{[^}]+\}/)?.[0] ?? "";
+    const backBtnBlock = css.match(/\.question-back-btn\s*\{[^}]+\}/)?.[0] ?? "";
+
+    expect(topicBlock).toContain("flex: 0 1 auto;");
+    expect(topicBlock).not.toContain("flex: 1 1 auto;");
+    expect(topicBlock).toContain("min-width: 0;");
+    expect(topicBlock).toContain("overflow: hidden;");
+    expect(topicBlock).toContain("text-overflow: ellipsis;");
+    expect(topicBlock).toContain("white-space: nowrap;");
+
+    expect(placeBlock).toContain("flex-shrink: 0;");
+    expect(placeBlock).toContain("white-space: nowrap;");
+    expect(countdownBlock).toContain("flex-shrink: 0;");
+    expect(countdownBlock).toContain("white-space: nowrap;");
+    expect(backBtnBlock).toContain("margin-left: auto;");
+    expect(backBtnBlock).toContain("flex-shrink: 0;");
+  });
+
+  it("allows .question-dock and .question-card to shrink and scroll internally on short viewports", () => {
+    const dockBlock = css.match(/\.question-dock\s*\{[^}]+\}/)?.[0] ?? "";
+    const cardBlock = css.match(/\.question-card\s*\{[^}]+\}/)?.[0] ?? "";
+
+    expect(dockBlock).toContain("flex: 0 1 auto;");
+    expect(dockBlock).not.toContain("flex-shrink: 0;");
+    expect(dockBlock).toContain("min-height: 0;");
+    expect(dockBlock).toContain("max-height: min(65%, calc(var(--app-height, 100dvh) - 120px));");
+    expect(dockBlock).toContain("display: flex;");
+    expect(dockBlock).toContain("flex-direction: column;");
+
+    expect(cardBlock).toContain("flex: 0 1 auto;");
+    expect(cardBlock).toContain("min-height: 0;");
+    expect(cardBlock).toContain("max-height: 100%;");
+    expect(cardBlock).toContain("overflow-y: auto;");
+  });
+
+  it("renders .question-topic, .question-place, .question-countdown, and .question-back-btn in order inside .question-head", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(QuestionBar, {
+        question: {
+          topic: "Deploy target",
+          place: "Step 1 of 2",
+          text: "Choose deployment environment",
+          about: null,
+          many: false,
+          write: false,
+          left: 95,
+          back: "esc",
+          options: [
+            { id: "staging", label: "Staging", detail: null },
+            { id: "prod", label: "Production", detail: null },
+          ],
+        },
+        busy: false,
+        onSelect: () => {},
+        onBack: () => {},
+      }),
+    );
+
+    const topicIdx = html.indexOf("<span class=\"question-topic\">Deploy target</span>");
+    const placeIdx = html.indexOf("<span class=\"question-place\">· Step 1 of 2</span>");
+    const countdownIdx = html.indexOf("class=\"question-countdown\"");
+    const backIdx = html.indexOf("class=\"question-back-btn\"");
+
+    expect(topicIdx).toBeGreaterThan(-1);
+    expect(placeIdx).toBeGreaterThan(topicIdx);
+    expect(countdownIdx).toBeGreaterThan(placeIdx);
+    expect(backIdx).toBeGreaterThan(countdownIdx);
   });
 });
