@@ -5,7 +5,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HarnessInfo, PanesResponse, PaneSummary } from "../src/types.ts";
 import { SidebarGroupHeader } from "../web/src/App.tsx";
-import { NewPaneModal } from "../web/src/NewPaneModal.tsx";
+import { NewPaneModalPreview } from "../web/src/NewPaneModal.tsx";
 import {
   buildCreatePaneRequest,
   canManageDesktopTabs,
@@ -170,7 +170,7 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
     const target = resolveWorkspaceNewTabTarget("ws-beta", [betaPane], alphaPane.id);
 
     const html = renderToStaticMarkup(
-      React.createElement(NewPaneModal, {
+      React.createElement(NewPaneModalPreview, {
         harnesses: HARNESSES,
         home: "/home/dev",
         panes: [alphaPane, betaPane],
@@ -202,7 +202,7 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
 
   it("falls back to activePane defaults and omits workspace header meta when targetWorkspace is null", () => {
     const html = renderToStaticMarkup(
-      React.createElement(NewPaneModal, {
+      React.createElement(NewPaneModalPreview, {
         harnesses: HARNESSES,
         home: "/home/dev",
         panes: [alphaPane, betaPane],

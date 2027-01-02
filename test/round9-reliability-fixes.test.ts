@@ -553,7 +553,7 @@ describe("T-667 Fix 4: QuestionBar conversation key & synchronous initial given 
 });
 
 describe("T-667 Fix 5: SubagentView Escape layering & onInspectHelper cleanup", () => {
-  it("App.tsx clears confirmClosePaneId and drawerOpen in onInspectHelper and guards global Escape on activeHelper", () => {
+  it("App.tsx clears confirmClosePaneId and drawerOpen in onInspectHelper and delegates modal Escape to Base UI Dialog", () => {
     const appSrc = readFileSync(join(import.meta.dir, "../web/src/App.tsx"), "utf8");
 
     const inspectMatch = appSrc.match(/onInspectHelper=\{\(task\) => \{[\s\S]*?\}\}/);
@@ -566,7 +566,8 @@ describe("T-667 Fix 5: SubagentView Escape layering & onInspectHelper cleanup", 
       /\/\/ Global Escape ergonomics:[\s\S]*?window\.addEventListener\("keydown", onKeyDown\);/,
     );
     expect(escapeEffectMatch).toBeTruthy();
-    expect(escapeEffectMatch![0]).toContain("if (newPaneOpen || activeHelper) return;");
     expect(escapeEffectMatch![0]).not.toContain("setActiveHelper(null)");
+    expect(escapeEffectMatch![0]).not.toContain("newPaneOpen");
+    expect(escapeEffectMatch![0]).not.toContain("activeHelper");
   });
 });

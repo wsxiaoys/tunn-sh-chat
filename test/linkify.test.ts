@@ -5,7 +5,7 @@ import type { ChatEntry, ChatGoal, PendingQuestion } from "../src/types.ts";
 import { LinkedText } from "../web/src/LinkedText.tsx";
 import { addressesIn } from "../web/src/linkify.ts";
 import { Markdown } from "../web/src/Markdown.tsx";
-import { GoingPopover } from "../web/src/Going.tsx";
+import { GoingPopoverContent } from "../web/src/Going.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
 import { QuestionBar } from "../web/src/QuestionBar.tsx";
 import { TimelineList } from "../web/src/Timeline.tsx";
@@ -404,7 +404,7 @@ describe("LinkedText and Chat View surface rendering", () => {
     };
 
     const html = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         goal,
         embed: false,
         onInspectHelper: () => {},

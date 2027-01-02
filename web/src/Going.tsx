@@ -1,3 +1,4 @@
+import { Popover } from "@base-ui/react/popover";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import type {
   ChatGoal,
@@ -382,140 +383,7 @@ function TaskRow({
   );
 }
 
-export function GoingChips({
-  goal,
-  plan,
-  tasks = [],
-  pages = [],
-  goingOpen,
-  pagesOpen,
-  goingTriggerRef,
-  pagesTriggerRef,
-  onToggleGoing,
-  onTogglePages,
-}: {
-  goal?: ChatGoal | null;
-  plan?: ChatPlan | null;
-  tasks?: readonly ChatTask[];
-  pages?: readonly ChatPage[];
-  goingOpen: boolean;
-  pagesOpen: boolean;
-  goingTriggerRef?: RefObject<HTMLButtonElement | null>;
-  pagesTriggerRef?: RefObject<HTMLButtonElement | null>;
-  onToggleGoing: () => void;
-  onTogglePages: () => void;
-}) {
-  const model = buildGoingChipModel({ goal, plan, tasks });
-  const hasPages = pages.length > 0;
-
-  if (!model.visible && !hasPages) return null;
-
-  const toneClass =
-    model.tone === "blocked"
-      ? " is-blocked"
-      : model.tone === "working"
-        ? " is-active is-working"
-        : model.tone === "active"
-          ? " is-active"
-          : "";
-
-  const pagesCountLabel = pages.length === 1 ? "1 page" : `${pages.length} pages`;
-  const firstPage = pages[0];
-  const pagesTitle = firstPage
-    ? `${pagesCountLabel} · ${firstPage.title?.trim() || formatPageDisplayUrl(firstPage.url)}`
-    : pagesCountLabel;
-
-  return (
-    <div className="composer-chips">
-      {model.visible && (
-        <button
-          ref={goingTriggerRef}
-          type="button"
-          className={`going-chip${toneClass}${goingOpen ? " open" : ""}`}
-          aria-haspopup="dialog"
-          aria-expanded={goingOpen}
-          aria-label={model.ariaLabel}
-          title={model.ariaLabel}
-          onClick={onToggleGoing}
-        >
-          {model.hasPlan && (
-            <>
-              <ChecklistIcon size={13} className="going-chip-icon" />
-              <span className="going-chip-plan">
-                <span className="going-chip-word">Plan </span>
-                {model.plan.doneCount}/{model.plan.totalCount}
-              </span>
-              {model.plan.activeStep && (
-                <span className="going-chip-step">· {model.plan.activeStep.title}</span>
-              )}
-            </>
-          )}
-          {model.hasPlan && model.tasks.running.length > 0 && (
-            <span className="going-chip-divider" aria-hidden="true" />
-          )}
-          {model.tasks.running.length > 0 ? (
-            <>
-              <span className="dot dot-behind" aria-hidden="true" />
-              <span className="going-chip-running">
-                {model.tasks.running.length}
-                {!model.hasPlan && <span className="going-chip-word"> running</span>}
-              </span>
-            </>
-          ) : !model.hasPlan && model.hasTasks ? (
-            <>
-              <LayersIcon size={13} className="going-chip-icon" />
-              <span className="going-chip-label">Background</span>
-            </>
-          ) : !model.hasPlan && !model.hasTasks && model.hasGoal ? (
-            <>
-              <TargetIcon size={13} className="going-chip-icon" />
-              <span className="going-chip-label">Goal</span>
-            </>
-          ) : null}
-        </button>
-      )}
-
-      {hasPages && (
-        <button
-          ref={pagesTriggerRef}
-          type="button"
-          className={`going-chip going-pages-chip${pagesOpen ? " open" : ""}`}
-          aria-haspopup="dialog"
-          aria-expanded={pagesOpen}
-          aria-label={pagesCountLabel}
-          title={pagesTitle}
-          onClick={onTogglePages}
-        >
-          <GlobeIcon size={13} className="going-chip-icon" />
-          <span className="going-chip-pages">
-            {pages.length}
-            <span className="going-chip-word">
-              {pages.length === 1 ? " page" : " pages"}
-            </span>
-          </span>
-        </button>
-      )}
-    </div>
-  );
-}
-
-export function GoingPopover({
-  popoverRef,
-  maxHeight,
-  goal,
-  plan,
-  tasks = [],
-  worked,
-  workedWhole,
-  workedBytes,
-  embed = false,
-  nowMs: fixedNowMs,
-  defaultEndedOpen,
-  onInspectHelper,
-  onClose,
-}: {
-  popoverRef?: RefObject<HTMLDivElement | null>;
-  maxHeight?: number;
+export interface GoingPopoverContentProps {
   goal?: ChatGoal | null;
   plan?: ChatPlan | null;
   tasks?: readonly ChatTask[];
@@ -527,7 +395,21 @@ export function GoingPopover({
   defaultEndedOpen?: boolean;
   onInspectHelper: (task: ChatTask) => void;
   onClose?: () => void;
-}) {
+}
+
+export function GoingPopoverContent({
+  goal,
+  plan,
+  tasks = [],
+  worked,
+  workedWhole,
+  workedBytes,
+  embed = false,
+  nowMs: fixedNowMs,
+  defaultEndedOpen,
+  onInspectHelper,
+  onClose,
+}: GoingPopoverContentProps) {
   const model = buildGoingChipModel({ goal, plan, tasks });
   const hasRunning = model.tasks.running.length > 0;
 
@@ -583,13 +465,7 @@ export function GoingPopover({
   const footerParts = [workedLabel, bytesText].filter((p): p is string => Boolean(p));
 
   return (
-    <div
-      ref={popoverRef}
-      className="going-popover"
-      style={maxHeight !== undefined ? { maxHeight: `${maxHeight}px` } : undefined}
-      role="dialog"
-      aria-label="Activity, plan, and goal"
-    >
+    <>
       <div className="going-popover-body">
         {model.hasGoal && goal && (
           <section className="going-section going-goal-section" aria-label="Goal">
@@ -720,76 +596,354 @@ export function GoingPopover({
           <span>{footerParts.join(" · ")}</span>
         </div>
       )}
-    </div>
+    </>
   );
 }
 
-export function PagesPopover({
-  popoverRef,
-  maxHeight,
-  pages,
-  embed = false,
-  nowMs: fixedNowMs,
-  onClose,
-}: {
-  popoverRef?: RefObject<HTMLDivElement | null>;
+export interface GoingPopoverProps extends GoingPopoverContentProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  anchorRef?: RefObject<HTMLElement | null>;
   maxHeight?: number;
+}
+
+export function GoingPopover({
+  open,
+  onOpenChange,
+  anchorRef,
+  maxHeight,
+  goal,
+  plan,
+  tasks = [],
+  worked,
+  workedWhole,
+  workedBytes,
+  embed = false,
+  nowMs,
+  defaultEndedOpen,
+  onInspectHelper,
+  onClose,
+}: GoingPopoverProps) {
+  const model = buildGoingChipModel({ goal, plan, tasks });
+  if (!model.visible) return null;
+
+  const toneClass =
+    model.tone === "blocked"
+      ? " is-blocked"
+      : model.tone === "working"
+        ? " is-active is-working"
+        : model.tone === "active"
+          ? " is-active"
+          : "";
+
+  const handleClose = () => {
+    onClose?.();
+    onOpenChange(false);
+  };
+
+  return (
+    <Popover.Root open={open} onOpenChange={(nextOpen) => onOpenChange(nextOpen)}>
+      <Popover.Trigger
+        className={`going-chip${toneClass}${open ? " open" : ""}`}
+        aria-expanded={open}
+        aria-label={model.ariaLabel}
+        title={model.ariaLabel}
+      >
+        {model.hasPlan && (
+          <>
+            <ChecklistIcon size={13} className="going-chip-icon" />
+            <span className="going-chip-plan">
+              <span className="going-chip-word">Plan </span>
+              {model.plan.doneCount}/{model.plan.totalCount}
+            </span>
+            {model.plan.activeStep && (
+              <span className="going-chip-step">· {model.plan.activeStep.title}</span>
+            )}
+          </>
+        )}
+        {model.hasPlan && model.tasks.running.length > 0 && (
+          <span className="going-chip-divider" aria-hidden="true" />
+        )}
+        {model.tasks.running.length > 0 ? (
+          <>
+            <span className="dot dot-behind" aria-hidden="true" />
+            <span className="going-chip-running">
+              {model.tasks.running.length}
+              {!model.hasPlan && <span className="going-chip-word"> running</span>}
+            </span>
+          </>
+        ) : !model.hasPlan && model.hasTasks ? (
+          <>
+            <LayersIcon size={13} className="going-chip-icon" />
+            <span className="going-chip-label">Background</span>
+          </>
+        ) : !model.hasPlan && !model.hasTasks && model.hasGoal ? (
+          <>
+            <TargetIcon size={13} className="going-chip-icon" />
+            <span className="going-chip-label">Goal</span>
+          </>
+        ) : null}
+      </Popover.Trigger>
+
+      <Popover.Portal>
+        <Popover.Positioner
+          anchor={anchorRef}
+          side="top"
+          align="end"
+          sideOffset={6}
+          collisionPadding={{ top: embed ? 10 : 56, right: 10, bottom: 10, left: 10 }}
+          collisionAvoidance={{ side: "none", align: "shift" }}
+          className="going-popover-positioner"
+        >
+          <Popover.Popup
+            className="going-popover"
+            data-embed={embed ? "true" : undefined}
+            style={maxHeight !== undefined ? { maxHeight: `${maxHeight}px` } : undefined}
+            aria-label="Activity, plan, and goal"
+          >
+            <GoingPopoverContent
+              goal={goal}
+              plan={plan}
+              tasks={tasks}
+              worked={worked}
+              workedWhole={workedWhole}
+              workedBytes={workedBytes}
+              embed={embed}
+              nowMs={nowMs}
+              defaultEndedOpen={defaultEndedOpen}
+              onInspectHelper={onInspectHelper}
+              onClose={handleClose}
+            />
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
+export interface PagesPopoverContentProps {
   pages: readonly ChatPage[];
   embed?: boolean;
   nowMs?: number;
   onClose?: () => void;
-}) {
+}
+
+export function PagesPopoverContent({
+  pages,
+  embed = false,
+  nowMs: fixedNowMs,
+  onClose,
+}: PagesPopoverContentProps) {
   if (pages.length === 0) return null;
 
   const nowMs = fixedNowMs ?? Date.now();
   const countLabel = pages.length === 1 ? "1 page" : `${pages.length} pages`;
 
   return (
-    <div
-      ref={popoverRef}
-      className="going-popover pages-popover"
-      style={maxHeight !== undefined ? { maxHeight: `${maxHeight}px` } : undefined}
-      role="dialog"
-      aria-label="Pages"
-    >
-      <div className="going-popover-body">
-        <section className="going-section going-pages-section" aria-label="Pages">
-          <div className="going-section-head">
-            <span className="going-section-title">Pages</span>
-            <span className="going-section-meta">{countLabel}</span>
-          </div>
-          <div className="going-pages-list" role="list">
-            {pages.map((page, idx) => {
-              const title = page.title?.trim() || formatPageDisplayUrl(page.url);
-              const rel = page.at !== null ? formatRelativeTime(page.at, nowMs) : "";
-              return (
-                <a
-                  key={`${page.url}-${idx}`}
-                  role="listitem"
-                  className="going-page-item"
-                  href={page.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title={page.url}
-                  onClick={
-                    embed || onClose
-                      ? (e) => {
-                          if (embed) e.stopPropagation();
-                          onClose?.();
-                        }
-                      : undefined
-                  }
-                >
-                  <GlobeIcon size={13} className="going-page-icon" />
-                  <span className="going-page-title">{title}</span>
-                  {rel && <span className="going-page-time">{rel}</span>}
-                  <ExternalLinkIcon size={12} className="going-page-ext" />
-                </a>
-              );
-            })}
-          </div>
-        </section>
-      </div>
+    <div className="going-popover-body">
+      <section className="going-section going-pages-section" aria-label="Pages">
+        <div className="going-section-head">
+          <span className="going-section-title">Pages</span>
+          <span className="going-section-meta">{countLabel}</span>
+        </div>
+        <div className="going-pages-list" role="list">
+          {pages.map((page, idx) => {
+            const title = page.title?.trim() || formatPageDisplayUrl(page.url);
+            const rel = page.at !== null ? formatRelativeTime(page.at, nowMs) : "";
+            return (
+              <a
+                key={`${page.url}-${idx}`}
+                role="listitem"
+                className="going-page-item"
+                href={page.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={page.url}
+                onClick={
+                  embed || onClose
+                    ? (e) => {
+                        if (embed) e.stopPropagation();
+                        onClose?.();
+                      }
+                    : undefined
+                }
+              >
+                <GlobeIcon size={13} className="going-page-icon" />
+                <span className="going-page-title">{title}</span>
+                {rel && <span className="going-page-time">{rel}</span>}
+                <ExternalLinkIcon size={12} className="going-page-ext" />
+              </a>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export interface PagesPopoverProps extends PagesPopoverContentProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  anchorRef?: RefObject<HTMLElement | null>;
+  maxHeight?: number;
+}
+
+export function PagesPopover({
+  open,
+  onOpenChange,
+  anchorRef,
+  maxHeight,
+  pages,
+  embed = false,
+  nowMs,
+  onClose,
+}: PagesPopoverProps) {
+  if (pages.length === 0) return null;
+
+  const pagesCountLabel = pages.length === 1 ? "1 page" : `${pages.length} pages`;
+  const firstPage = pages[0];
+  const pagesTitle = firstPage
+    ? `${pagesCountLabel} · ${firstPage.title?.trim() || formatPageDisplayUrl(firstPage.url)}`
+    : pagesCountLabel;
+
+  const handleClose = () => {
+    onClose?.();
+    onOpenChange(false);
+  };
+
+  return (
+    <Popover.Root open={open} onOpenChange={(nextOpen) => onOpenChange(nextOpen)}>
+      <Popover.Trigger
+        className={`going-chip going-pages-chip${open ? " open" : ""}`}
+        aria-expanded={open}
+        aria-label={pagesCountLabel}
+        title={pagesTitle}
+      >
+        <GlobeIcon size={13} className="going-chip-icon" />
+        <span className="going-chip-pages">
+          {pages.length}
+          <span className="going-chip-word">
+            {pages.length === 1 ? " page" : " pages"}
+          </span>
+        </span>
+      </Popover.Trigger>
+
+      <Popover.Portal>
+        <Popover.Positioner
+          anchor={anchorRef}
+          side="top"
+          align="end"
+          sideOffset={6}
+          collisionPadding={{ top: embed ? 10 : 56, right: 10, bottom: 10, left: 10 }}
+          collisionAvoidance={{ side: "none", align: "shift" }}
+          className="going-popover-positioner"
+        >
+          <Popover.Popup
+            className="going-popover pages-popover"
+            data-embed={embed ? "true" : undefined}
+            style={maxHeight !== undefined ? { maxHeight: `${maxHeight}px` } : undefined}
+            aria-label="Pages"
+          >
+            <PagesPopoverContent
+              pages={pages}
+              embed={embed}
+              nowMs={nowMs}
+              onClose={handleClose}
+            />
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
+export function GoingChips({
+  goal,
+  plan,
+  tasks = [],
+  pages = [],
+  worked,
+  workedWhole,
+  workedBytes,
+  embed = false,
+  goingOpen,
+  pagesOpen,
+  anchorRef,
+  maxHeight,
+  onGoingOpenChange,
+  onPagesOpenChange,
+  onToggleGoing,
+  onTogglePages,
+  onInspectHelper,
+}: {
+  goal?: ChatGoal | null;
+  plan?: ChatPlan | null;
+  tasks?: readonly ChatTask[];
+  pages?: readonly ChatPage[];
+  worked?: number;
+  workedWhole?: boolean;
+  workedBytes?: number;
+  embed?: boolean;
+  goingOpen: boolean;
+  pagesOpen: boolean;
+  anchorRef?: RefObject<HTMLElement | null>;
+  maxHeight?: number;
+  onGoingOpenChange?: (open: boolean) => void;
+  onPagesOpenChange?: (open: boolean) => void;
+  onToggleGoing?: () => void;
+  onTogglePages?: () => void;
+  onInspectHelper?: (task: ChatTask) => void;
+}) {
+  const model = buildGoingChipModel({ goal, plan, tasks });
+  const hasPages = pages.length > 0;
+
+  if (!model.visible && !hasPages) return null;
+
+  const handleGoingOpenChange = (nextOpen: boolean) => {
+    if (onGoingOpenChange) {
+      onGoingOpenChange(nextOpen);
+    } else if (nextOpen !== goingOpen) {
+      onToggleGoing?.();
+    }
+  };
+
+  const handlePagesOpenChange = (nextOpen: boolean) => {
+    if (onPagesOpenChange) {
+      onPagesOpenChange(nextOpen);
+    } else if (nextOpen !== pagesOpen) {
+      onTogglePages?.();
+    }
+  };
+
+  return (
+    <div className="composer-chips">
+      {model.visible && (
+        <GoingPopover
+          open={goingOpen}
+          onOpenChange={handleGoingOpenChange}
+          anchorRef={anchorRef}
+          maxHeight={maxHeight}
+          goal={goal}
+          plan={plan}
+          tasks={tasks}
+          worked={worked}
+          workedWhole={workedWhole}
+          workedBytes={workedBytes}
+          embed={embed}
+          onInspectHelper={onInspectHelper ?? (() => {})}
+        />
+      )}
+
+      {hasPages && (
+        <PagesPopover
+          open={pagesOpen}
+          onOpenChange={handlePagesOpenChange}
+          anchorRef={anchorRef}
+          maxHeight={maxHeight}
+          pages={pages}
+          embed={embed}
+        />
+      )}
     </div>
   );
 }
