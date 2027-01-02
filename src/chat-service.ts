@@ -168,6 +168,12 @@ type ResolvedRecord =
   | { kind: "fresh"; begun: string | null }
   | { kind: "none" };
 
+function resolvedConversation(resolved: ResolvedRecord): string | null {
+  if (resolved.kind === "record") return basename(resolved.path);
+  if (resolved.kind === "fresh" && resolved.begun) return basename(resolved.begun);
+  return null;
+}
+
 function pidOf(tab: MuxerTab): number {
   return tab.foreground?.pid ?? 0;
 }
@@ -1712,7 +1718,7 @@ export class ChatService {
       return {
         pane: basePane(false, status),
         from: "record",
-        conversation: resolved.begun ? basename(resolved.begun) : null,
+        conversation: resolvedConversation(resolved),
         fresh: true,
         before: null,
         after: null,
@@ -1960,7 +1966,7 @@ export class ChatService {
           pane: basePane(false, status),
           from: resolved.kind === "fresh" ? "record" : "none",
           ...(resolved.kind === "none" ? { reason: "no_transcript" } : {}),
-          conversation: resolved.kind === "fresh" && resolved.begun ? basename(resolved.begun) : null,
+          conversation: resolvedConversation(resolved),
           fresh: true,
           before: null,
           after: null,
@@ -2516,18 +2522,25 @@ export class ChatService {
       }
     }
 
+    const wantConv = req.conversation?.trim() || undefined;
     let resolvedRecordPath: string | null = null;
+    let actualConv: string | null = null;
     if (agent.records) {
-      const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+      const resolved = await this.#resolveRecord(
+        tab,
+        agent,
+        agent.records,
+        screen,
+        liveTabIds,
+        Boolean(wantConv),
+      );
       if (resolved.kind === "record") {
         resolvedRecordPath = resolved.path;
       }
+      actualConv = resolvedConversation(resolved);
     }
-    if (req.conversation) {
-      const actualConv = resolvedRecordPath ? basename(resolvedRecordPath) : null;
-      if (actualConv !== req.conversation) {
-        throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
-      }
+    if (wantConv && actualConv !== wantConv) {
+      throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
     }
     const workActivity = resolvedRecordPath && agent.records?.work
       ? (await agent.records.work(resolvedRecordPath, false).catch(() => null))?.activity
@@ -3761,12 +3774,7 @@ export class ChatService {
       throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
     }
     const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds, true);
-    const actual =
-      resolved.kind === "record"
-        ? basename(resolved.path)
-        : resolved.kind === "fresh" && resolved.begun
-          ? basename(resolved.begun)
-          : null;
+    const actual = resolvedConversation(resolved);
     if (actual !== want) {
       throw new ChatServiceError(409, "Conversation has changed", { code: "conversation" });
     }

@@ -1203,6 +1203,117 @@ describe("ChatService live agent.runs(screen, recorded) merge and model switchin
     expect(inputs[0]).toEqual({ text: "/model claude-opus-4-6", submit: true });
     expect(inputs[1]).toEqual({ keys: ["Enter"] });
   });
+
+  it("changeModel accepts matching conversation on fresh+begun windows and rejects genuine mismatches with 409", async () => {
+    const root = makeTempDir("tunn-chat-fresh-model-");
+    const begunPath = join(root, "transcript_full.jsonl");
+    let claimMode: "begun" | "empty" = "begun";
+
+    const tab: MuxerTab = {
+      id: "p-fresh",
+      title: "agy",
+      app: "agy",
+      workspace: "ws-1",
+      workspace_label: "dev",
+      cwd: root,
+      cwd_label: "demo",
+      active: true,
+      status: { state: "idle" },
+      foreground: { pid: 4101, name: "agy", argv: ["agy"], cwd: root },
+    };
+
+    const muxer = new MemoryMuxer([tab], {
+      "p-fresh": "Gemini Carbon · medium",
+    });
+    const origSend = muxer.sendInput.bind(muxer);
+    muxer.sendInput = async (id, input) => {
+      const res = await origSend(id, input);
+      if (input.text?.includes("gemini-pro-orchestrator-neon")) {
+        muxer.screens["p-fresh"] = "Switched to Gemini Neon · medium";
+      }
+      return res;
+    };
+
+    const stubAgy: Agent = {
+      id: "agy",
+      name: "Antigravity",
+      runs: (screen) =>
+        screen.includes("Gemini Neon")
+          ? { model: { id: "gemini-pro-orchestrator-neon", name: "Gemini Neon" }, effort: "medium" }
+          : { model: { id: "gemini-4-carbon", name: "Gemini Carbon" }, effort: "medium" },
+      models: {
+        list: async () => [
+          { id: "gemini-4-carbon", name: "Gemini Carbon", efforts: ["low", "medium", "high"], usual: "medium" },
+          { id: "gemini-pro-orchestrator-neon", name: "Gemini Neon", efforts: ["low", "medium", "high"], usual: "medium" },
+        ],
+        change: (to) => ({
+          words: "model" in to ? `/model ${to.model}` : `/effort ${to.effort}`,
+          done: /Switched to/i,
+        }),
+      },
+      records: {
+        of: async () => [],
+        own: async () => (claimMode === "begun" ? ({ begun: begunPath } as unknown as string) : undefined),
+        read: async () => ({ entries: [], before: null, after: "", shown: [] }),
+        mark: async () => "",
+        detail: async () => null,
+        about: async () => null,
+      },
+    };
+
+    const service = new ChatService(muxer, {
+      modelPollMs: 1,
+      modelPollMax: 5,
+      resolveAgent: () => ({ info: { id: "agy", name: "Antigravity" }, agent: stubAgy }),
+    });
+
+    // getPaneChat reports conversation from fresh+begun
+    const chat = await service.getPaneChat("p-fresh");
+    expect(chat.from).toBe("record");
+    expect(chat.entries).toEqual([]);
+    expect(chat.conversation).toBe("transcript_full.jsonl");
+
+    // Matching req.conversation succeeds instead of throwing 409
+    const switched = await service.changeModel("p-fresh", {
+      model: "gemini-pro-orchestrator-neon",
+      conversation: "transcript_full.jsonl",
+    });
+    expect(switched.ok).toBe(true);
+    expect(switched.confirmed).toBe(true);
+    expect(switched.runs?.model).toEqual({
+      id: "gemini-pro-orchestrator-neon",
+      name: "Gemini Neon",
+    });
+
+    // Mismatched req.conversation still rejects with 409 code "conversation"
+    let mismatchErr: unknown;
+    try {
+      await service.changeModel("p-fresh", {
+        model: "gemini-4-carbon",
+        conversation: "other-session.jsonl",
+      });
+    } catch (e) {
+      mismatchErr = e;
+    }
+    expect(mismatchErr).toBeInstanceOf(ChatServiceError);
+    expect((mismatchErr as ChatServiceError).status).toBe(409);
+    expect((mismatchErr as ChatServiceError).code).toBe("conversation");
+
+    // When begun is gone (actual conversation === null), non-empty req.conversation rejects with 409
+    claimMode = "empty";
+    let goneErr: unknown;
+    try {
+      await service.changeModel("p-fresh", {
+        model: "gemini-4-carbon",
+        conversation: "transcript_full.jsonl",
+      });
+    } catch (e) {
+      goneErr = e;
+    }
+    expect(goneErr).toBeInstanceOf(ChatServiceError);
+    expect((goneErr as ChatServiceError).status).toBe(409);
+    expect((goneErr as ChatServiceError).code).toBe("conversation");
+  });
 });
 
 describe("ChatService live agent.suggestion(screen) extraction", () => {

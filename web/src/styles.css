@@ -2881,7 +2881,8 @@ a.entry-picture-frame:hover {
   border: 1px solid var(--hair-strong);
   background: var(--panel);
   box-shadow: var(--shadow-float);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
@@ -3009,6 +3010,7 @@ a.entry-picture-frame:hover {
 }
 
 .model-menu-error {
+  flex-shrink: 0;
   padding: 7px 12px;
   border-top: 1px solid var(--hair);
   font-size: 12px;
@@ -3018,6 +3020,7 @@ a.entry-picture-frame:hover {
 }
 
 .model-menu-note {
+  flex-shrink: 0;
   padding: 6px 12px 8px;
   border-top: 1px solid var(--hair);
   font-size: 11px;

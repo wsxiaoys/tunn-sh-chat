@@ -7,15 +7,37 @@ export interface PendingMessage {
   paneId: string;
   text: string;
   sentAt: number;
+  queuedAt?: number;
   baselineUserCount: number;
   state: PendingMessageState;
   error?: string;
   ignoredEntryIds?: readonly string[];
 }
 
-const DEFAULT_FALLBACK_MS = 30_000;
+export interface ReconcilePendingOptions {
+  fresh?: boolean;
+  conversationChanged?: boolean;
+  fallbackMs?: number;
+  slashFallbackMs?: number;
+}
+
+export const STALE_QUEUED_MS = 30_000;
+export const SLASH_COMMAND_QUEUED_MS = 4_000;
+
 const TAIL_MATCH_WINDOW = 4;
 const CLOCK_SKEW_GRACE_MS = 5_000;
+
+export function isSlashCommandText(text: string): boolean {
+  return text.trimStart().startsWith("/");
+}
+
+export function getPendingExpiryMs(
+  msg: PendingMessage,
+  fallbackMs = STALE_QUEUED_MS,
+  slashFallbackMs = SLASH_COMMAND_QUEUED_MS,
+): number {
+  return isSlashCommandText(msg.text) ? slashFallbackMs : fallbackMs;
+}
 
 let nextLocalId = 1;
 
@@ -51,9 +73,17 @@ export function createPendingMessage(
 export function markPendingQueued(
   list: readonly PendingMessage[],
   id: string,
+  now?: number,
 ): PendingMessage[] {
   return list.map((msg) =>
-    msg.id === id ? { ...msg, state: "queued", error: undefined } : msg,
+    msg.id === id
+      ? {
+          ...msg,
+          state: "queued",
+          error: undefined,
+          ...(now !== undefined ? { queuedAt: now } : {}),
+        }
+      : msg,
   );
 }
 
@@ -80,6 +110,7 @@ export function markPendingRetrying(
           ...msg,
           state: "sending",
           sentAt: now,
+          queuedAt: undefined,
           baselineUserCount,
           error: undefined,
           ignoredEntryIds: undefined,
@@ -103,14 +134,62 @@ export function getPendingForPane(
   return list.filter((msg) => msg.paneId === paneId);
 }
 
+export function getNextPendingExpiryDelay(
+  list: readonly PendingMessage[],
+  now = Date.now(),
+  fallbackMs = STALE_QUEUED_MS,
+  slashFallbackMs = SLASH_COMMAND_QUEUED_MS,
+): number | null {
+  let earliest: number | null = null;
+  for (const msg of list) {
+    if (msg.state !== "queued") continue;
+    const since = msg.queuedAt ?? msg.sentAt;
+    const remaining = Math.max(0, since + getPendingExpiryMs(msg, fallbackMs, slashFallbackMs) - now);
+    if (earliest === null || remaining < earliest) {
+      earliest = remaining;
+    }
+  }
+  return earliest;
+}
+
+export function pruneExpiredPendingMessages(
+  list: readonly PendingMessage[],
+  now = Date.now(),
+  fallbackMs = STALE_QUEUED_MS,
+  slashFallbackMs = SLASH_COMMAND_QUEUED_MS,
+): PendingMessage[] {
+  let changed = false;
+  const next: PendingMessage[] = [];
+  for (const msg of list) {
+    if (msg.state === "queued") {
+      const since = msg.queuedAt ?? msg.sentAt;
+      if (now - since >= getPendingExpiryMs(msg, fallbackMs, slashFallbackMs)) {
+        changed = true;
+        continue;
+      }
+    }
+    next.push(msg);
+  }
+  return changed ? next : [...list];
+}
+
 export function reconcilePendingMessages(
   list: readonly PendingMessage[],
   paneId: string,
   entries: readonly ChatEntry[],
   now = Date.now(),
-  fallbackMs = DEFAULT_FALLBACK_MS,
+  fallbackOrOptions: number | ReconcilePendingOptions = STALE_QUEUED_MS,
 ): PendingMessage[] {
   if (list.length === 0) return [];
+
+  const opts: ReconcilePendingOptions =
+    typeof fallbackOrOptions === "number"
+      ? { fallbackMs: fallbackOrOptions }
+      : fallbackOrOptions;
+  const fallbackMs = opts.fallbackMs ?? STALE_QUEUED_MS;
+  const slashFallbackMs = opts.slashFallbackMs ?? Math.min(fallbackMs, SLASH_COMMAND_QUEUED_MS);
+  const freshEmpty = Boolean(opts.fresh) && entries.length === 0;
+  const conversationChanged = Boolean(opts.conversationChanged);
 
   const userEntries = entries.filter(
     (entry): entry is Extract<ChatEntry, { type: "user" }> => entry.type === "user",
@@ -154,6 +233,16 @@ export function reconcilePendingMessages(
       continue;
     }
 
+    // Delivered slash commands (e.g. /clear, /new) emit no user transcript entry when
+    // they reset the session into a fresh empty snapshot or a new conversation.
+    if (
+      msg.state === "queued" &&
+      isSlashCommandText(msg.text) &&
+      (freshEmpty || conversationChanged)
+    ) {
+      continue;
+    }
+
     // 1. Exact text match in user entries arriving after pre-send baseline
     for (let i = msg.baselineUserCount; i < userEntries.length; i++) {
       if (isTaken(i)) continue;
@@ -193,7 +282,9 @@ export function reconcilePendingMessages(
     }
 
     // 4. Safe fallback expiry if a delivered message was transformed out of user entries
-    if (msg.state === "queued" && now - msg.sentAt >= fallbackMs) {
+    const expiryMs = getPendingExpiryMs(msg, fallbackMs, slashFallbackMs);
+    const queuedSince = msg.queuedAt ?? msg.sentAt;
+    if (msg.state === "queued" && now - queuedSince >= expiryMs) {
       continue;
     }
 
