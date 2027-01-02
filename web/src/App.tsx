@@ -11,7 +11,9 @@ import type {
   ChatEntry,
   ChatResponse,
   ChatTask,
+  ClosePaneResponse,
   CommandsResponse,
+  CreatePaneResponse,
   ModelChangeRequest,
   ModelChangeResponse,
   ModelsResponse,
@@ -31,7 +33,16 @@ import {
   overlayLivePane,
   resolveDesktopPaneAfterList,
 } from "./desktop-panes.ts";
-import { MenuIcon, MoonIcon, PanelLeftIcon, PaperclipIcon, SunIcon } from "./Icons.tsx";
+import {
+  MenuIcon,
+  MoonIcon,
+  PanelLeftIcon,
+  PaperclipIcon,
+  PlusIcon,
+  SpinnerIcon,
+  SunIcon,
+  XIcon,
+} from "./Icons.tsx";
 import {
   advanceTouchGesture,
   blurFocusedComposerInput,
@@ -93,7 +104,16 @@ import {
   type ViewportScrollTarget,
 } from "./scroll-anchor.ts";
 import { createPaneSseController } from "./sse-lifecycle.ts";
+import { NewPaneModal } from "./NewPaneModal.tsx";
 import { SubagentView } from "./SubagentView.tsx";
+import {
+  canManageDesktopTabs,
+  filterOutPanePendingMessages,
+  purgePaneImperativeState,
+  requiresCloseConfirmation,
+  resolveNewPaneId,
+  resolvePostCloseTarget,
+} from "./tab-lifecycle.ts";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatDuration } from "./work-groups.ts";
@@ -399,6 +419,11 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [mainDragging, setMainDragging] = useState(false);
+  const [newPaneOpen, setNewPaneOpen] = useState(false);
+  const [confirmClosePaneId, setConfirmClosePaneId] = useState<string | null>(null);
+  const [closingPaneId, setClosingPaneId] = useState<string | null>(null);
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
+  const [tabManagementUnsupported, setTabManagementUnsupported] = useState(false);
 
   const [panesState, setPanesState] = useState<PanesResponse | null>(null);
   const [chat, setChat] = useState<ChatResponse | null>(null);
@@ -500,6 +525,8 @@ export function App() {
   const panesStateRef = useRef<PanesResponse | null>(panesState);
   panesStateRef.current = panesState;
   const loadPanesRef = useRef<(() => void) | null>(null);
+  const loadPanesSeqRef = useRef(0);
+  const refreshPanesOnlyRef = useRef<(() => Promise<PanesResponse>) | null>(null);
   const prevCommandsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const prevModelsPaneAgentRef = useRef<{ paneId: string; agentId: string | null } | null>(null);
   const loadEarlierAbortRef = useRef<AbortController | null>(null);
@@ -507,6 +534,7 @@ export function App() {
   const mainRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const composerUploadRef = useRef<((files: readonly File[]) => void) | null>(null);
+  const composerFocusRef = useRef<(() => void) | null>(null);
   const mainDragDepthRef = useRef(0);
   const timelineTouchRef = useRef<TouchGestureState | null>(null);
   const timelineMouseDownRef = useRef<{ x: number; y: number; at: number } | null>(null);
@@ -659,10 +687,16 @@ export function App() {
     };
   }, [syncRoute]);
 
-  // Global Escape ergonomics: close drawer or exit SubagentView without clobbering SlashMenu
+  // Global Escape ergonomics: close confirm row, drawer, or SubagentView without clobbering SlashMenu/modals
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (newPaneOpen) return;
+      if (confirmClosePaneId && closingPaneId !== confirmClosePaneId) {
+        e.preventDefault();
+        setConfirmClosePaneId(null);
+        return;
+      }
       if (drawerOpen) {
         e.preventDefault();
         setDrawerOpen(false);
@@ -675,7 +709,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerOpen, activeHelper]);
+  }, [newPaneOpen, confirmClosePaneId, closingPaneId, drawerOpen, activeHelper]);
 
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {
@@ -737,23 +771,65 @@ export function App() {
     [syncRoute],
   );
 
+  const replacePaneRoute = useCallback(
+    (paneId: string | null) => {
+      if (paneId) {
+        if (isHashRoute(window.location.hash)) {
+          const nextHash = buildHashPaneRoute(paneId, window.location.hash);
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${window.location.search}${nextHash}`,
+          );
+        } else {
+          const nextUrl = `/pane/${encodeURIComponent(paneId)}${window.location.search}`;
+          window.history.replaceState(null, "", nextUrl);
+        }
+      } else if (isHashRoute(window.location.hash)) {
+        const nextHash = buildHashRootRoute(window.location.hash);
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}${window.location.search}${nextHash}`,
+        );
+      } else {
+        const nextUrl = `/${window.location.search}`;
+        window.history.replaceState(null, "", nextUrl);
+      }
+      syncRoute();
+    },
+    [syncRoute],
+  );
+
   // Poll pane list (only outside embed mode)
   useEffect(() => {
     if (route.embed) {
       loadPanesRef.current = null;
+      refreshPanesOnlyRef.current = null;
       return;
     }
     let cancelled = false;
-    let loadSeq = 0;
 
-    const loadPanes = async () => {
-      const seq = ++loadSeq;
+    const fetchPanesListOnly = async (): Promise<PanesResponse> => {
+      const seq = ++loadPanesSeqRef.current;
       const data = await fetchPanesWithOfflineFallback(
         fetch,
         () => panesStateRef.current,
       );
-      if (cancelled || seq !== loadSeq) return;
-      setPanesState(data);
+      if (!cancelled && seq === loadPanesSeqRef.current) {
+        panesStateRef.current = data;
+        setPanesState(data);
+        if (!data.sock_connected) {
+          setTabManagementUnsupported(false);
+        }
+      }
+      return data;
+    };
+
+    const loadPanes = async () => {
+      const seqBefore = loadPanesSeqRef.current + 1;
+      const data = await fetchPanesListOnly();
+      if (cancelled || seqBefore !== loadPanesSeqRef.current) return;
 
       const currentPaneId = activePaneIdRef.current;
       const decision = resolveDesktopPaneAfterList(
@@ -768,18 +844,7 @@ export function App() {
         }
         setChatError(null);
         setActiveHelper(null);
-        if (isHashRoute(window.location.hash)) {
-          const nextHash = buildHashPaneRoute(decision.paneId, window.location.hash);
-          window.history.replaceState(
-            null,
-            "",
-            `${window.location.pathname}${window.location.search}${nextHash}`,
-          );
-        } else {
-          const nextUrl = `/pane/${encodeURIComponent(decision.paneId)}${window.location.search}`;
-          window.history.replaceState(null, "", nextUrl);
-        }
-        syncRoute();
+        replacePaneRoute(decision.paneId);
       } else if (decision.action === "clear") {
         if (currentPaneId) {
           chatCache.delete(currentPaneId);
@@ -787,18 +852,7 @@ export function App() {
         setChat(null);
         setChatError(null);
         setActiveHelper(null);
-        if (isHashRoute(window.location.hash)) {
-          const nextHash = buildHashRootRoute(window.location.hash);
-          window.history.replaceState(
-            null,
-            "",
-            `${window.location.pathname}${window.location.search}${nextHash}`,
-          );
-        } else {
-          const nextUrl = `/${window.location.search}`;
-          window.history.replaceState(null, "", nextUrl);
-        }
-        syncRoute();
+        replacePaneRoute(null);
       }
     };
 
@@ -815,6 +869,7 @@ export function App() {
     };
 
     loadPanesRef.current = triggerLoadPanes;
+    refreshPanesOnlyRef.current = fetchPanesListOnly;
     triggerLoadPanes();
     const timer = window.setInterval(triggerLoadPanes, 4_000);
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -822,11 +877,12 @@ export function App() {
     return () => {
       cancelled = true;
       loadPanesRef.current = null;
+      refreshPanesOnlyRef.current = null;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("online", onOnline);
     };
-  }, [route.embed, chatCache, syncRoute]);
+  }, [route.embed, chatCache, replacePaneRoute]);
 
   // Lazily fetch slash commands per active pane + agent (SWR over bounded cache)
   useEffect(() => {
@@ -1842,6 +1898,149 @@ export function App() {
     [groupedPanes],
   );
 
+  const canManageTabs = canManageDesktopTabs({
+    embed: route.embed,
+    panesState,
+    unsupported: tabManagementUnsupported,
+  });
+
+  useEffect(() => {
+    if (!canManageTabs) {
+      setNewPaneOpen(false);
+      setConfirmClosePaneId(null);
+    }
+  }, [canManageTabs]);
+
+  useEffect(() => {
+    if (
+      confirmClosePaneId &&
+      !(panesState?.panes ?? []).some((p) => p.id === confirmClosePaneId)
+    ) {
+      setConfirmClosePaneId(null);
+    }
+  }, [confirmClosePaneId, panesState?.panes]);
+
+  const handleOpenNewPaneModal = useCallback(() => {
+    if (!canManageTabs) return;
+    setDrawerOpen(false);
+    setConfirmClosePaneId(null);
+    setSidebarError(null);
+    setNewPaneOpen(true);
+  }, [canManageTabs]);
+
+  const handlePaneCreated = useCallback(
+    async (res: CreatePaneResponse) => {
+      const previousPaneIds = new Set(
+        (panesStateRef.current?.panes ?? []).map((p) => p.id),
+      );
+      const freshData = refreshPanesOnlyRef.current
+        ? await refreshPanesOnlyRef.current()
+        : await fetchPanesWithOfflineFallback(fetch, () => panesStateRef.current);
+      const targetId = resolveNewPaneId({
+        createdId: res.id,
+        previousPaneIds,
+        nextPanes: freshData.panes,
+      });
+      setNewPaneOpen(false);
+      setSidebarError(null);
+      setConfirmClosePaneId(null);
+      if (targetId) {
+        navigatePane(targetId);
+        window.requestAnimationFrame(() => {
+          composerFocusRef.current?.();
+        });
+      }
+    },
+    [navigatePane],
+  );
+
+  const handleConfirmClosePane = useCallback(
+    async (paneId: string) => {
+      if (closingPaneId) return;
+      const prevOrderedIds = [...orderedPaneIds];
+      const wasActive = activePaneIdRef.current === paneId;
+
+      setClosingPaneId(paneId);
+      setSidebarError(null);
+      try {
+        const res = await fetch(`/api/panes/${encodeURIComponent(paneId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          if (res.status === 501) {
+            setTabManagementUnsupported(true);
+          }
+          setSidebarError(errBody.error ?? `Failed to close tab (${res.status})`);
+          setConfirmClosePaneId(null);
+          return;
+        }
+        const data = (await res.json().catch(() => ({ ok: true, fallback_id: "" }))) as Partial<ClosePaneResponse>;
+
+        purgePaneImperativeState(paneId, {
+          draftsMemory: draftsRef.current,
+          storage: typeof sessionStorage !== "undefined" ? sessionStorage : null,
+          draftStoragePrefix: DRAFT_STORAGE_PREFIX,
+          chatCache,
+          commandsCache,
+          modelsCache,
+        });
+        setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
+        setPendingMessages((prev) => filterOutPanePendingMessages(prev, paneId));
+        setConfirmClosePaneId((prev) => (prev === paneId ? null : prev));
+
+        if (activePaneIdRef.current === paneId) {
+          draftRef.current = "";
+          sendTickGuardRef.current = null;
+          setDraft("");
+          setActiveHelper(null);
+        }
+
+        const freshData = refreshPanesOnlyRef.current
+          ? await refreshPanesOnlyRef.current()
+          : await fetchPanesWithOfflineFallback(fetch, () => panesStateRef.current);
+
+        const nav = resolvePostCloseTarget({
+          closedPaneId: paneId,
+          activePaneId: wasActive ? paneId : activePaneIdRef.current,
+          fallbackId: data.fallback_id ?? "",
+          previousOrderedIds: prevOrderedIds,
+          nextPanes: freshData.panes,
+        });
+        if (nav.action === "select") {
+          setChatError(null);
+          setActiveHelper(null);
+          replacePaneRoute(nav.paneId);
+        } else if (nav.action === "clear") {
+          setChat(null);
+          setChatError(null);
+          setActiveHelper(null);
+          replacePaneRoute(null);
+        }
+      } catch (err) {
+        setSidebarError(err instanceof Error ? err.message : "Failed to close tab");
+        setConfirmClosePaneId(null);
+      } finally {
+        setClosingPaneId((prev) => (prev === paneId ? null : prev));
+      }
+    },
+    [closingPaneId, orderedPaneIds, chatCache, commandsCache, modelsCache, replacePaneRoute],
+  );
+
+  const handleRequestClosePane = useCallback(
+    (pane: PaneSummary) => {
+      if (closingPaneId) return;
+      setSidebarError(null);
+      if (requiresCloseConfirmation(pane.status)) {
+        setConfirmClosePaneId(pane.id);
+        return;
+      }
+      setConfirmClosePaneId(null);
+      void handleConfirmClosePane(pane.id);
+    },
+    [closingPaneId, handleConfirmClosePane],
+  );
+
   const hasBlockedPane = useMemo(() => {
     if (activePane?.status === "blocked") return true;
     return Boolean(
@@ -1865,7 +2064,7 @@ export function App() {
     });
   }, [route.embed, activeDisplay?.title, panesState?.node, hasBlockedPane]);
 
-  // Desktop keyboard shortcuts: Cmd/Ctrl+B (sidebar toggle) and Alt+ArrowUp/Down (pane switching)
+  // Desktop keyboard shortcuts: Cmd/Ctrl+B (sidebar toggle), Alt+N (new tab), Alt+ArrowUp/Down (pane switching)
   useEffect(() => {
     if (route.embed) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1889,9 +2088,24 @@ export function App() {
         !e.ctrlKey &&
         !e.metaKey &&
         !e.shiftKey &&
+        (e.key.toLowerCase() === "n" || e.code === "KeyN")
+      ) {
+        if (!canManageTabs || newPaneOpen || activeHelper) return;
+        if (isEditableElement(resolveElementFromTarget(e.target))) return;
+        if (document.querySelector('[role="dialog"], [role="listbox"]') !== null) return;
+        e.preventDefault();
+        handleOpenNewPaneModal();
+        return;
+      }
+
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
         (e.key === "ArrowUp" || e.key === "ArrowDown")
       ) {
-        if (activeHelper || drawerOpen || orderedPaneIds.length <= 1) return;
+        if (activeHelper || drawerOpen || newPaneOpen || orderedPaneIds.length <= 1) return;
         if (document.querySelector('[role="dialog"], [role="listbox"]') !== null) return;
         const direction = e.key === "ArrowUp" ? -1 : 1;
         const nextId = cycleAdjacentPaneId(orderedPaneIds, route.paneId, direction);
@@ -1903,7 +2117,17 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [route.embed, route.paneId, activeHelper, drawerOpen, orderedPaneIds, navigatePane]);
+  }, [
+    route.embed,
+    route.paneId,
+    canManageTabs,
+    newPaneOpen,
+    activeHelper,
+    drawerOpen,
+    orderedPaneIds,
+    navigatePane,
+    handleOpenNewPaneModal,
+  ]);
 
   // Reset desktop main drop state on pane change, disabled state, or canceled drag
   useEffect(() => {
@@ -2102,16 +2326,43 @@ export function App() {
                 <span className="brand-mark" />
                 <span className="brand-name">{brandLabel}</span>
               </div>
-              <span
-                className={`muxer-label${panesState && !panesState.sock_connected ? " offline" : ""}`}
-              >
-                {panesState
-                  ? panesState.sock_connected
-                    ? panesState.muxer || "connected"
-                    : "offline"
-                  : "…"}
-              </span>
+              <div className="sidebar-header-right">
+                <span
+                  className={`muxer-label${panesState && !panesState.sock_connected ? " offline" : ""}`}
+                >
+                  {panesState
+                    ? panesState.sock_connected
+                      ? panesState.muxer || "connected"
+                      : "offline"
+                    : "…"}
+                </span>
+                {canManageTabs && (
+                  <button
+                    type="button"
+                    className="icon-btn sidebar-new-btn"
+                    aria-label="New tab"
+                    title="New tab (Alt+N)"
+                    onClick={handleOpenNewPaneModal}
+                  >
+                    <PlusIcon size={15} />
+                  </button>
+                )}
+              </div>
             </div>
+
+            {sidebarError && (
+              <div className="sidebar-error" role="alert">
+                <span className="sidebar-error-text">{sidebarError}</span>
+                <button
+                  type="button"
+                  className="sidebar-error-dismiss"
+                  aria-label="Dismiss error"
+                  onClick={() => setSidebarError(null)}
+                >
+                  <XIcon size={12} />
+                </button>
+              </div>
+            )}
 
             <div className="sidebar-list">
               {panesState && !panesState.sock_connected ? (
@@ -2126,22 +2377,82 @@ export function App() {
                     <div className="group-label">{groupName}</div>
                     {items.map(({ pane, display }) => {
                       const selected = pane.id === route.paneId;
+                      const confirmingClose = canManageTabs && confirmClosePaneId === pane.id;
+                      const closing = closingPaneId === pane.id;
                       return (
-                        <button
+                        <div
                           key={pane.id}
-                          type="button"
-                          className={`pane-item${selected ? " selected" : ""}`}
-                          title={formatPaneTooltip(pane, display)}
-                          onClick={() => navigatePane(pane.id)}
+                          className={`pane-row${selected ? " selected" : ""}${confirmingClose ? " confirming-close" : ""}${closing ? " is-closing" : ""}${canManageTabs ? " manageable" : ""}`}
                         >
-                          <span className={`dot dot-${pane.status}`} />
-                          <div className="pane-item-body">
-                            <span className="pane-item-title">{display.title}</span>
-                            {display.sidebarSubtitle && (
-                              <span className="pane-item-sub">{display.sidebarSubtitle}</span>
+                          <div className="pane-row-main">
+                            <button
+                              type="button"
+                              className={`pane-item${selected ? " selected" : ""}`}
+                              title={formatPaneTooltip(pane, display)}
+                              onClick={() => navigatePane(pane.id)}
+                            >
+                              <span className={`dot dot-${pane.status}`} />
+                              <div className="pane-item-body">
+                                <span className="pane-item-title">{display.title}</span>
+                                {display.sidebarSubtitle && (
+                                  <span className="pane-item-sub">{display.sidebarSubtitle}</span>
+                                )}
+                              </div>
+                            </button>
+                            {canManageTabs && !confirmingClose && (
+                              <button
+                                type="button"
+                                className="pane-close-btn"
+                                aria-label={`Close ${display.title}`}
+                                title="Close tab"
+                                disabled={Boolean(closingPaneId)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRequestClosePane(pane);
+                                }}
+                              >
+                                {closing ? <SpinnerIcon size={13} /> : <XIcon size={13} />}
+                              </button>
                             )}
                           </div>
-                        </button>
+                          {confirmingClose && (
+                            <div
+                              className="pane-close-confirm"
+                              role="group"
+                              aria-label={`Confirm closing ${display.title}`}
+                            >
+                              <span className="pane-close-confirm-text">
+                                {pane.status === "blocked"
+                                  ? "Waiting for input — close tab?"
+                                  : "Agent is working — close tab?"}
+                              </span>
+                              <div className="pane-close-confirm-actions">
+                                <button
+                                  type="button"
+                                  className="pane-confirm-btn pane-confirm-danger"
+                                  disabled={Boolean(closingPaneId)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleConfirmClosePane(pane.id);
+                                  }}
+                                >
+                                  {closing ? <SpinnerIcon size={12} /> : "Close anyway"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pane-confirm-btn"
+                                  disabled={Boolean(closingPaneId)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmClosePaneId(null);
+                                  }}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -2345,6 +2656,7 @@ export function App() {
           embed={route.embed}
           tabCount={route.tabCount}
           uploadRef={composerUploadRef}
+          focusRef={composerFocusRef}
           externalDragging={!route.embed && mainDragging && !mainDropDisabled}
           dropManagedExternally={!route.embed}
           onChangeDraft={handleDraftChange}
@@ -2378,6 +2690,18 @@ export function App() {
           />
         )}
       </main>
+
+      {!route.embed && newPaneOpen && canManageTabs && (
+        <NewPaneModal
+          harnesses={panesState?.harnesses ?? []}
+          home={panesState?.home}
+          panes={panesState?.panes ?? []}
+          activePane={activePane}
+          onClose={() => setNewPaneOpen(false)}
+          onCreated={handlePaneCreated}
+          onUnsupported={() => setTabManagementUnsupported(true)}
+        />
+      )}
     </div>
   );
 }

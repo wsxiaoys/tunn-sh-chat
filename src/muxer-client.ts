@@ -29,9 +29,32 @@ export interface MuxerTab {
   foreground?: MuxerForeground;
 }
 
+export interface MuxerHarnessInfo {
+  id: string;
+  label: string;
+}
+
 export interface MuxerTabsResponse {
   muxer: string;
   tabs: MuxerTab[];
+  home?: string;
+  harnesses?: MuxerHarnessInfo[];
+}
+
+export interface MuxerCreateTabRequest {
+  cwd?: string;
+  workspace?: string;
+  harness?: string;
+  prompt?: string;
+}
+
+export interface MuxerCreateTabResponse {
+  id: string;
+}
+
+export interface MuxerCloseTabResponse {
+  ok: boolean;
+  fallback_id?: string;
 }
 
 export interface MuxerScreenResponse {
@@ -203,6 +226,8 @@ export interface MuxerClientLike {
   listTabs(): Promise<MuxerTabsResponse>;
   getScreen(tabId: string, opts?: { ansi?: boolean }): Promise<MuxerScreenResponse>;
   sendInput(tabId: string, req: MuxerInputRequest): Promise<MuxerInputResponse>;
+  createTab?(req: MuxerCreateTabRequest): Promise<MuxerCreateTabResponse>;
+  closeTab?(tabId: string): Promise<MuxerCloseTabResponse>;
   getNodeStatus?(): Promise<MuxerNodeStatus | null>;
 }
 
@@ -240,9 +265,56 @@ export class MuxerClient implements MuxerClientLike {
       );
     }
     const obj = data as Record<string, unknown>;
+    const home = typeof obj["home"] === "string" ? obj["home"] : undefined;
+    let harnesses: MuxerHarnessInfo[] | undefined;
+    if (Array.isArray(obj["harnesses"])) {
+      harnesses = [];
+      for (const item of obj["harnesses"]) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec["id"] === "string" ? rec["id"].trim() : "";
+        if (!id) continue;
+        const label =
+          typeof rec["label"] === "string" && rec["label"].trim()
+            ? rec["label"].trim()
+            : id;
+        harnesses.push({ id, label });
+      }
+    }
     return {
       muxer: typeof obj["muxer"] === "string" ? obj["muxer"] : "",
       tabs: obj["tabs"] as MuxerTab[],
+      ...(home !== undefined ? { home } : {}),
+      ...(harnesses !== undefined ? { harnesses } : {}),
+    };
+  }
+
+  async createTab(req: MuxerCreateTabRequest = {}): Promise<MuxerCreateTabResponse> {
+    const data = await this.#request<unknown>("POST", "/v1/muxer/tabs", req, this.#inputTimeoutMs);
+    if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["id"] !== "string") {
+      throw new MuxerClientError(
+        "invalid_response",
+        "Invalid /v1/muxer/tabs create response payload",
+        this.sockPath,
+      );
+    }
+    return { id: (data as Record<string, unknown>)["id"] as string };
+  }
+
+  async closeTab(tabId: string): Promise<MuxerCloseTabResponse> {
+    const path = `/v1/muxer/tabs/${encodeURIComponent(tabId)}`;
+    const data = await this.#request<unknown>("DELETE", path);
+    if (!data || typeof data !== "object" || typeof (data as Record<string, unknown>)["ok"] !== "boolean") {
+      throw new MuxerClientError(
+        "invalid_response",
+        `Invalid close response for tab ${tabId}`,
+        this.sockPath,
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    return {
+      ok: Boolean(obj["ok"]),
+      ...(typeof obj["fallback_id"] === "string" ? { fallback_id: obj["fallback_id"] } : {}),
     };
   }
 
@@ -300,7 +372,7 @@ export class MuxerClient implements MuxerClientLike {
   }
 
   async #request<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "DELETE",
     path: string,
     body?: unknown,
     timeoutMs: number = this.#timeoutMs,
@@ -342,7 +414,7 @@ export class MuxerClient implements MuxerClientLike {
       const kind: MuxerErrorKind =
         response.status === 404
           ? "not_found"
-          : response.status === 501
+          : response.status === 501 || response.status === 405
             ? "not_implemented"
             : response.status === 400
               ? "bad_request"
