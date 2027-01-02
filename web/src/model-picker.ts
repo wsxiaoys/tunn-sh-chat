@@ -93,3 +93,35 @@ export function formatEffortLabel(effort: string): string {
   if (!words) return trimmed;
   return words.charAt(0).toUpperCase() + words.slice(1).toLowerCase();
 }
+
+/**
+ * Return true when selecting `modelId` is a no-op because it is already the
+ * active model and there is no model switch error waiting to be retried.
+ */
+export function shouldShortCircuitModelSelection(params: {
+  models: readonly ModelChoiceItem[];
+  runs?: ChatRuns;
+  modelError: string | null;
+  modelId: string;
+}): boolean {
+  if (params.modelError) return false;
+  const activeModel = findActiveModel(params.models, params.runs);
+  return activeModel !== null && activeModel.id === params.modelId;
+}
+
+/**
+ * Return true when selecting `effort` is a no-op because `runs?.effort` is
+ * explicitly reported (non-empty) and already matches `effort` case-insensitively,
+ * with no pending `modelError`. Never short-circuits when `runs?.effort` is
+ * absent/empty and merely defaulted from `activeModel.usual`.
+ */
+export function shouldShortCircuitEffortSelection(params: {
+  runs?: ChatRuns;
+  modelError: string | null;
+  effort: string;
+}): boolean {
+  if (params.modelError) return false;
+  const explicitEffort = params.runs?.effort?.trim();
+  if (!explicitEffort) return false;
+  return explicitEffort.toLowerCase() === params.effort.trim().toLowerCase();
+}

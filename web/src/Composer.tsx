@@ -25,7 +25,12 @@ import {
   StopIcon,
   XIcon,
 } from "./Icons.tsx";
-import { findActiveModel, formatEffortLabel } from "./model-picker.ts";
+import {
+  findActiveModel,
+  formatEffortLabel,
+  shouldShortCircuitEffortSelection,
+  shouldShortCircuitModelSelection,
+} from "./model-picker.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import type { PendingMessage } from "./pending-messages.ts";
 import { buildQueueStripModel, type QueueStripRow } from "./queue-strip.ts";
@@ -200,8 +205,154 @@ export function shouldAcceptSuggestionOnTab(params: {
   );
 }
 
+export interface PasteDataTransferLike {
+  readonly types: ArrayLike<string>;
+  getData(format: string): string;
+}
+
+export interface PasteFileLike {
+  readonly name: string;
+  readonly type: string;
+}
+
+const BARE_HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+/**
+ * Prefer native plain-text paste over uploading clipboard files ONLY when all
+ * four conditions hold (e.g., spreadsheet cells or rich text from Excel,
+ * Google Sheets, Numbers, Keynote, or Notion that also include a rendered PNG):
+ * 1. `text/plain` has non-whitespace content
+ * 2. `types` includes `text/html` or `text/rtf` (macOS Finder file copy omits both)
+ * 3. `files` is non-empty and every file is an `image/*`
+ * 4. Trimmed `text/plain` does not match the file name(s) (single or newline-joined)
+ *    and is not a bare `http://` / `https://` URL (browser "Copy Image")
+ */
+export function shouldPreferPlainTextPaste(
+  dataTransfer: PasteDataTransferLike | null | undefined,
+  files: readonly PasteFileLike[],
+): boolean {
+  if (!dataTransfer || files.length === 0) return false;
+
+  const plain = (dataTransfer.getData("text/plain") ?? "").trim();
+  if (plain.length === 0) return false;
+
+  const types = Array.from(dataTransfer.types ?? []);
+  const hasRichText = types.some((t) => {
+    const lower = t.toLowerCase();
+    return lower === "text/html" || lower === "text/rtf";
+  });
+  if (!hasRichText) return false;
+
+  if (!files.every((f) => f.type.toLowerCase().startsWith("image/"))) {
+    return false;
+  }
+
+  if (BARE_HTTP_URL_RE.test(plain)) {
+    return false;
+  }
+
+  const fileNames = files.map((f) => f.name.trim()).filter(Boolean);
+  if (fileNames.length > 0) {
+    if (fileNames.includes(plain)) {
+      return false;
+    }
+    const plainLines = plain
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (
+      plainLines.length === fileNames.length &&
+      plainLines.every((line, idx) => line === fileNames[idx])
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export type ComposerKeyAction =
+  | "ignore"
+  | "prevent-only"
+  | "close-model-picker"
+  | "slash-next"
+  | "slash-prev"
+  | "slash-dismiss"
+  | "slash-tab"
+  | "slash-enter"
+  | "accept-suggestion"
+  | "submit"
+  | "noop";
+
+export function resolveComposerKeyAction(params: {
+  key: string;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  repeat: boolean;
+  isIme: boolean;
+  menuOpen: boolean;
+  modelPickerVisible: boolean;
+  goingPopoverVisible?: boolean;
+  pagesPopoverVisible?: boolean;
+  showSuggestion: boolean;
+  cleanSuggestion: string | null;
+  hasDraft: boolean;
+}): ComposerKeyAction {
+  if (params.isIme) return "ignore";
+
+  if (params.repeat && params.key === "Escape") {
+    return "prevent-only";
+  }
+
+  if (params.repeat && params.key === "Enter" && !params.shiftKey && !params.altKey) {
+    return "prevent-only";
+  }
+
+  if (params.modelPickerVisible && params.key === "Escape") {
+    return "close-model-picker";
+  }
+
+  if (params.menuOpen) {
+    if (params.key === "ArrowDown") return "slash-next";
+    if (params.key === "ArrowUp") return "slash-prev";
+    if (params.key === "Escape") return "slash-dismiss";
+    if (params.key === "Tab") return "slash-tab";
+    if (params.key === "Enter" && !params.shiftKey && !params.altKey) return "slash-enter";
+  }
+
+  if (
+    shouldAcceptSuggestionOnTab({
+      key: params.key,
+      shiftKey: params.shiftKey,
+      ctrlKey: params.ctrlKey,
+      metaKey: params.metaKey,
+      altKey: params.altKey,
+      isIme: params.isIme,
+      showSuggestion: params.showSuggestion,
+      cleanSuggestion: params.cleanSuggestion,
+      hasDraft: params.hasDraft,
+      menuOpen: params.menuOpen,
+      modelPickerVisible: params.modelPickerVisible,
+      goingPopoverVisible: params.goingPopoverVisible,
+      pagesPopoverVisible: params.pagesPopoverVisible,
+    })
+  ) {
+    return "accept-suggestion";
+  }
+
+  if (params.key === "Enter" && !params.shiftKey && !params.altKey) {
+    return "submit";
+  }
+
+  return "noop";
+}
+
 export interface EscapeKeyEventLike {
   readonly key: string;
+  readonly repeat?: boolean;
   readonly isComposing?: boolean;
   readonly defaultPrevented: boolean;
   preventDefault(): void;
@@ -233,6 +384,7 @@ export function attachCaptureEscapeDismiss<E extends EscapeKeyEventLike = Keyboa
       !e.defaultPrevented
     ) {
       e.preventDefault();
+      if (e.repeat) return;
       onDismiss();
     }
   };
@@ -867,6 +1019,9 @@ export function Composer({
       files.push(...Array.from(dt.files));
     }
     if (files.length > 0) {
+      if (shouldPreferPlainTextPaste(dt, files)) {
+        return;
+      }
       e.preventDefault();
       uploadFiles(files);
     }
@@ -985,7 +1140,12 @@ export function Composer({
   };
 
   const handleChooseModel = async (modelId: string) => {
-    if (!onSelectModel || modelBusy) return;
+    if (modelBusy) return;
+    if (shouldShortCircuitModelSelection({ models, runs, modelError, modelId })) {
+      setModelMenuOpen(false);
+      return;
+    }
+    if (!onSelectModel) return;
     const ok = await onSelectModel(modelId);
     if (ok !== false) {
       setModelMenuOpen(false);
@@ -993,7 +1153,12 @@ export function Composer({
   };
 
   const handleChooseEffort = async (effort: string) => {
-    if (!onSelectEffort || modelBusy) return;
+    if (modelBusy) return;
+    if (shouldShortCircuitEffortSelection({ runs, modelError, effort })) {
+      setModelMenuOpen(false);
+      return;
+    }
+    if (!onSelectEffort) return;
     const ok = await onSelectEffort(effort);
     if (ok !== false) {
       setModelMenuOpen(false);
@@ -1004,37 +1169,53 @@ export function Composer({
     const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
     const isIme =
       composingRef.current || native.isComposing || native.keyCode === 229 || e.key === "Process";
-    if (isIme) return;
+    const action = resolveComposerKeyAction({
+      key: e.key,
+      shiftKey: e.shiftKey,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      altKey: e.altKey,
+      repeat: e.repeat,
+      isIme,
+      menuOpen,
+      modelPickerVisible,
+      goingPopoverVisible,
+      pagesPopoverVisible,
+      showSuggestion,
+      cleanSuggestion,
+      hasDraft,
+    });
 
-    if (modelPickerVisible && e.key === "Escape") {
-      e.preventDefault();
-      setModelMenuOpen(false);
-      return;
-    }
-
-    if (menuOpen) {
-      if (e.key === "ArrowDown") {
+    switch (action) {
+      case "ignore":
+      case "noop":
+        return;
+      case "prevent-only":
+        e.preventDefault();
+        return;
+      case "close-model-picker":
+        e.preventDefault();
+        setModelMenuOpen(false);
+        return;
+      case "slash-next":
         e.preventDefault();
         setActiveIndex((prev) => (prev + 1) % slashMatches.length);
         return;
-      }
-      if (e.key === "ArrowUp") {
+      case "slash-prev":
         e.preventDefault();
         setActiveIndex((prev) => (prev - 1 + slashMatches.length) % slashMatches.length);
         return;
-      }
-      if (e.key === "Escape") {
+      case "slash-dismiss":
         e.preventDefault();
         setDismissedDraft(draft);
         return;
-      }
-      if (e.key === "Tab") {
+      case "slash-tab": {
         e.preventDefault();
         const chosen = slashMatches[safeIndex];
         if (chosen) selectSlashCommand(chosen);
         return;
       }
-      if (e.key === "Enter" && !e.shiftKey) {
+      case "slash-enter": {
         e.preventDefault();
         const chosen = slashMatches[safeIndex];
         const chosenPrefix = chosen?.sign ?? "/";
@@ -1050,33 +1231,14 @@ export function Composer({
         }
         return;
       }
-    }
-
-    if (
-      shouldAcceptSuggestionOnTab({
-        key: e.key,
-        shiftKey: e.shiftKey,
-        ctrlKey: e.ctrlKey,
-        metaKey: e.metaKey,
-        altKey: e.altKey,
-        isIme,
-        showSuggestion,
-        cleanSuggestion,
-        hasDraft,
-        menuOpen,
-        modelPickerVisible,
-        goingPopoverVisible,
-        pagesPopoverVisible,
-      })
-    ) {
-      e.preventDefault();
-      handleAcceptSuggestion();
-      return;
-    }
-
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSubmit();
+      case "accept-suggestion":
+        e.preventDefault();
+        handleAcceptSuggestion();
+        return;
+      case "submit":
+        e.preventDefault();
+        handleSubmit();
+        return;
     }
   };
 

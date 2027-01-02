@@ -28,7 +28,8 @@ export function ModelPicker({
 
   const activeModel = findActiveModel(models, runs);
   const efforts = activeModel?.efforts ?? [];
-  const activeEffort = (runs?.effort ?? activeModel?.usual ?? null)?.toLowerCase() ?? null;
+  const activeEffort =
+    (runs?.effort?.trim() || activeModel?.usual?.trim() || null)?.toLowerCase() ?? null;
 
   return (
     <div
