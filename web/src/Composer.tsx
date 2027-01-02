@@ -59,6 +59,7 @@ export function composeMessageWithAttachments(
   return `${body}\n${refs.join(" ")}`;
 }
 
+export const MIN_COMPOSER_HEIGHT_PX = 52;
 export const MAX_COMPOSER_HEIGHT_PX = 192;
 
 export interface TextareaHeightLike {
@@ -75,8 +76,16 @@ export function syncTextareaHeight(ta: TextareaHeightLike, draft: string): void 
     return;
   }
   ta.style.height = "auto";
-  const nextHeight = Math.min(ta.scrollHeight, MAX_COMPOSER_HEIGHT_PX);
-  ta.style.height = nextHeight > 0 ? `${nextHeight}px` : "";
+  const measured = ta.scrollHeight;
+  if (measured <= 0) {
+    ta.style.height = "";
+    return;
+  }
+  const nextHeight = Math.min(
+    Math.max(measured, MIN_COMPOSER_HEIGHT_PX),
+    MAX_COMPOSER_HEIGHT_PX,
+  );
+  ta.style.height = `${nextHeight}px`;
 }
 
 export interface DraftConflictState {

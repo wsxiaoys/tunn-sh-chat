@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { syncViewportHeight, type ViewportStyleTarget } from "../web/src/App.tsx";
 import {
   MAX_COMPOSER_HEIGHT_PX,
+  MIN_COMPOSER_HEIGHT_PX,
   syncTextareaHeight,
   type TextareaHeightLike,
 } from "../web/src/Composer.tsx";
@@ -93,7 +96,33 @@ describe("syncTextareaHeight", () => {
     }
   });
 
-  it("resets height to auto before measuring scrollHeight and applies natural height when <= 192px", () => {
+  it("floors short single-line drafts at MIN_COMPOSER_HEIGHT_PX and avoids height jumps across empty <-> 1-line", () => {
+    expect(MIN_COMPOSER_HEIGHT_PX).toBeGreaterThanOrEqual(48);
+    expect(MIN_COMPOSER_HEIGHT_PX).toBeLessThanOrEqual(56);
+
+    // Even if a browser/engine reports raw single-line scrollHeight below the floor (e.g. 33px or 35px),
+    // syncTextareaHeight clamps up to MIN_COMPOSER_HEIGHT_PX so it matches CSS min-height seamlessly.
+    for (const [draft, rawScrollHeight] of [
+      ["H", 33],
+      ["Hello", 35],
+      ["/", MIN_COMPOSER_HEIGHT_PX],
+    ] as const) {
+      const { ta, heightWrites } = createFakeTextarea({
+        clientWidth: 360,
+        scrollHeight: rawScrollHeight,
+      });
+
+      syncTextareaHeight(ta, draft);
+      expect(heightWrites).toEqual(["auto", `${MIN_COMPOSER_HEIGHT_PX}px`]);
+      expect(ta.style.height).toBe(`${MIN_COMPOSER_HEIGHT_PX}px`);
+
+      // Clearing back to empty drops inline height so CSS min-height keeps the exact same resting height.
+      syncTextareaHeight(ta, "");
+      expect(ta.style.height).toBe("");
+    }
+  });
+
+  it("resets height to auto before measuring scrollHeight and applies natural height when between min and max", () => {
     const observedHeightsDuringMeasure: string[] = [];
     const { ta, heightWrites, getScrollHeightReads } = createFakeTextarea({
       clientWidth: 360,
@@ -137,6 +166,15 @@ describe("syncTextareaHeight", () => {
     });
     syncTextareaHeight(detached.ta, "non-empty");
     expect(detached.ta.style.height).toBe("");
+  });
+
+  it("keeps CSS .composer-card textarea min-height/max-height aligned with JS height constants and 16px mobile font-size", () => {
+    const css = readFileSync(join(import.meta.dir, "../web/src/styles.css"), "utf8");
+    const textareaBlock = css.match(/\.composer-card textarea\s*\{[^}]+\}/)?.[0] ?? "";
+    expect(textareaBlock).toContain(`min-height: ${MIN_COMPOSER_HEIGHT_PX}px;`);
+    expect(textareaBlock).toContain(`max-height: ${MAX_COMPOSER_HEIGHT_PX}px;`);
+    expect(css).toMatch(/@media\s*\(max-width:\s*768px\)[\s\S]*?\.composer-card textarea[\s\S]*?font-size:\s*16px;/);
+    expect(css).toMatch(/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.composer-card textarea[\s\S]*?font-size:\s*16px;/);
   });
 });
 

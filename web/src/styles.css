@@ -3235,9 +3235,9 @@ a.entry-picture-frame:hover {
   outline: none;
   resize: none;
   background: transparent;
-  min-height: 22px;
+  min-height: 52px;
   max-height: 192px;
-  padding: 10px 14px 2px;
+  padding: 12px 14px 4px;
   line-height: 1.46;
   font-size: 14.5px;
   color: var(--text);
