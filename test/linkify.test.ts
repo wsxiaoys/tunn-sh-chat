@@ -5,7 +5,7 @@ import type { ChatEntry, ChatGoal, PendingQuestion } from "../src/types.ts";
 import { LinkedText } from "../web/src/LinkedText.tsx";
 import { addressesIn } from "../web/src/linkify.ts";
 import { Markdown } from "../web/src/Markdown.tsx";
-import { GoalStrip } from "../web/src/MetadataStrips.tsx";
+import { GoingPopover } from "../web/src/Going.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
 import { QuestionBar } from "../web/src/QuestionBar.tsx";
 import { TimelineList } from "../web/src/Timeline.tsx";
@@ -360,21 +360,19 @@ describe("LinkedText and Chat View surface rendering", () => {
     );
   });
 
-  it("renders links in GoalStrip body without nesting inside toggle button", () => {
+  it("renders links in GoingPopover Goal section via LinkedText", () => {
     const goal: ChatGoal = {
       text: "Verify endpoint http://meng-rig.tunn:8765/tasks/T-647 and file:///home/dev/file.ts#L10",
       state: "active",
     };
 
     const html = renderToStaticMarkup(
-      React.createElement(GoalStrip, { goal, embed: false, defaultOpen: true }),
+      React.createElement(GoingPopover, {
+        goal,
+        embed: false,
+        onInspectHelper: () => {},
+      }),
     );
-    const toggleMatch = html.match(
-      /<button[^>]*class="meta-strip-toggle"[^>]*>([\s\S]*?)<\/button>/,
-    );
-    expect(toggleMatch).not.toBeNull();
-    expect(toggleMatch![1]).not.toContain("<a ");
-    expect(toggleMatch![1]).not.toContain("<button");
 
     expect(html).toContain(
       '<a href="http://meng-rig.tunn:8765/tasks/T-647" target="_blank" rel="noopener noreferrer" class="auto-link">http://meng-rig.tunn:8765/tasks/T-647</a>',

@@ -3,13 +3,44 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatPlan } from "../src/types.ts";
 import {
+  buildGoingChipModel,
   classifyPlanStepState,
-  PlanStrip,
-  shouldRenderPlanStrip,
-} from "../web/src/PlanStrip.tsx";
+  GoingChips,
+  GoingPopover,
+  summarizePlan,
+} from "../web/src/Going.tsx";
 
-describe("PlanStrip visibility and rendering", () => {
-  it("hides PlanStrip (returns null) when all steps are done or completed", () => {
+describe("Plan classification and Going integration", () => {
+  it("classifies done, active, and pending step states accurately", () => {
+    expect(classifyPlanStepState("done")).toBe("done");
+    expect(classifyPlanStepState("completed")).toBe("done");
+    expect(classifyPlanStepState(" DONE ")).toBe("done");
+    expect(classifyPlanStepState("now")).toBe("active");
+    expect(classifyPlanStepState("in_progress")).toBe("active");
+    expect(classifyPlanStepState("active")).toBe("active");
+    expect(classifyPlanStepState("open")).toBe("pending");
+    expect(classifyPlanStepState("pending")).toBe("pending");
+  });
+
+  it("hides Going chip when plan is empty or missing", () => {
+    expect(summarizePlan(null).totalCount).toBe(0);
+    expect(summarizePlan(undefined).totalCount).toBe(0);
+    expect(summarizePlan({ steps: [] }).totalCount).toBe(0);
+    expect(buildGoingChipModel({ plan: { steps: [] } }).visible).toBe(false);
+    expect(
+      renderToStaticMarkup(
+        React.createElement(GoingChips, {
+          plan: { steps: [] },
+          goingOpen: false,
+          pagesOpen: false,
+          onToggleGoing: () => {},
+          onTogglePages: () => {},
+        }),
+      ),
+    ).toBe("");
+  });
+
+  it("renders muted Plan chip when all steps are done and active chip when work remains", () => {
     const allDone: ChatPlan = {
       steps: [
         { title: "Inspect code", state: "done" },
@@ -17,19 +48,11 @@ describe("PlanStrip visibility and rendering", () => {
         { title: "Run tests", state: " DONE " },
       ],
     };
+    const doneModel = buildGoingChipModel({ plan: allDone });
+    expect(doneModel.visible).toBe(true);
+    expect(doneModel.tone).toBe("muted");
+    expect(doneModel.plan.allDone).toBe(true);
 
-    expect(shouldRenderPlanStrip(allDone)).toBe(false);
-    expect(renderToStaticMarkup(React.createElement(PlanStrip, { plan: allDone }))).toBe("");
-  });
-
-  it("hides PlanStrip when plan is empty or missing", () => {
-    expect(shouldRenderPlanStrip(null)).toBe(false);
-    expect(shouldRenderPlanStrip(undefined)).toBe(false);
-    expect(shouldRenderPlanStrip({ steps: [] })).toBe(false);
-    expect(renderToStaticMarkup(React.createElement(PlanStrip, { plan: { steps: [] } }))).toBe("");
-  });
-
-  it("renders PlanStrip whenever at least one step is active or pending", () => {
     const inProgress: ChatPlan = {
       steps: [
         { title: "Inspect code", state: "done" },
@@ -37,25 +60,33 @@ describe("PlanStrip visibility and rendering", () => {
         { title: "Verify build", state: "open" },
       ],
     };
+    const activeModel = buildGoingChipModel({ plan: inProgress });
+    expect(activeModel.visible).toBe(true);
+    expect(activeModel.tone).toBe("active");
 
-    expect(classifyPlanStepState("now")).toBe("active");
-    expect(classifyPlanStepState("open")).toBe("pending");
-    expect(shouldRenderPlanStrip(inProgress)).toBe(true);
+    const chipHtml = renderToStaticMarkup(
+      React.createElement(GoingChips, {
+        plan: inProgress,
+        goingOpen: false,
+        pagesOpen: false,
+        onToggleGoing: () => {},
+        onTogglePages: () => {},
+      }),
+    );
+    expect(chipHtml).toContain("going-chip is-active");
+    expect(chipHtml).toContain("Plan </span>1/3");
+    expect(chipHtml).toContain("· Implement fix");
 
-    const html = renderToStaticMarkup(React.createElement(PlanStrip, { plan: inProgress }));
-    expect(html).toContain('class="plan-dock"');
-    expect(html).toContain("Plan · 1/3 done");
-    expect(html).toContain("· Implement fix");
-
-    const pendingOnly: ChatPlan = {
-      steps: [
-        { title: "Step 1", state: "done" },
-        { title: "Step 2", state: "pending" },
-      ],
-    };
-    expect(shouldRenderPlanStrip(pendingOnly)).toBe(true);
-    const pendingHtml = renderToStaticMarkup(React.createElement(PlanStrip, { plan: pendingOnly }));
-    expect(pendingHtml).toContain("Plan · 1/2 done");
-    expect(pendingHtml).toContain("· Step 2");
+    const popoverHtml = renderToStaticMarkup(
+      React.createElement(GoingPopover, {
+        plan: inProgress,
+        onInspectHelper: () => {},
+      }),
+    );
+    expect(popoverHtml).toContain("1/3 done");
+    expect(popoverHtml).toContain("going-plan-bar");
+    expect(popoverHtml).toContain("Inspect code");
+    expect(popoverHtml).toContain("Implement fix");
+    expect(popoverHtml).toContain("Verify build");
   });
 });

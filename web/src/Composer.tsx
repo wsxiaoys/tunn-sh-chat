@@ -1,11 +1,21 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
+  ChatGoal,
+  ChatPage,
+  ChatPlan,
   ChatRuns,
+  ChatTask,
   ModelChoiceItem,
   PaneStatus,
   SlashCommand,
   UploadResponse,
 } from "../../src/types.ts";
+import {
+  buildGoingChipModel,
+  GoingChips,
+  GoingPopover,
+  PagesPopover,
+} from "./Going.tsx";
 import {
   AlertIcon,
   ArrowUpIcon,
@@ -94,6 +104,7 @@ export const MIN_COMPOSER_HEIGHT_PX = 52;
 export const MAX_COMPOSER_HEIGHT_PX = 192;
 export const MODEL_MENU_MAX_HEIGHT_PX = 360;
 export const SLASH_MENU_MAX_HEIGHT_PX = 240;
+export const GOING_POPOVER_MAX_HEIGHT_PX = 420;
 export const POPOVER_MIN_HEIGHT_PX = 120;
 export const POPOVER_TOP_CLEARANCE_PX = 12;
 export const DESKTOP_TOPBAR_FALLBACK_HEIGHT_PX = 48;
@@ -171,6 +182,8 @@ export function shouldAcceptSuggestionOnTab(params: {
   hasDraft: boolean;
   menuOpen: boolean;
   modelPickerVisible: boolean;
+  goingPopoverVisible?: boolean;
+  pagesPopoverVisible?: boolean;
 }): boolean {
   return (
     params.key === "Tab" &&
@@ -183,7 +196,9 @@ export function shouldAcceptSuggestionOnTab(params: {
     Boolean(params.cleanSuggestion) &&
     !params.hasDraft &&
     !params.menuOpen &&
-    !params.modelPickerVisible
+    !params.modelPickerVisible &&
+    !params.goingPopoverVisible &&
+    !params.pagesPopoverVisible
   );
 }
 
@@ -295,9 +310,14 @@ export interface DraftConflictState {
 
 export function Composer({
   paneId,
+  conversation = null,
   draft,
   status,
   runs,
+  goal = null,
+  plan = null,
+  tasks = [],
+  pages = [],
   worked,
   workedWhole,
   suggestion = null,
@@ -340,11 +360,17 @@ export function Composer({
   onSelectModel,
   onSelectEffort,
   onClearModelError,
+  onInspectHelper,
 }: {
   paneId: string | null;
+  conversation?: string | null;
   draft: string;
   status: PaneStatus | null;
   runs?: ChatRuns;
+  goal?: ChatGoal | null;
+  plan?: ChatPlan | null;
+  tasks?: readonly ChatTask[];
+  pages?: readonly ChatPage[];
   worked?: number;
   workedWhole?: boolean;
   suggestion?: string | null;
@@ -387,6 +413,7 @@ export function Composer({
   onSelectModel?: (modelId: string) => Promise<boolean> | void;
   onSelectEffort?: (effort: string) => Promise<boolean> | void;
   onClearModelError?: () => void;
+  onInspectHelper?: (task: ChatTask) => void;
 }) {
   const composerShellRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -394,6 +421,10 @@ export function Composer({
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const goingPopoverRef = useRef<HTMLDivElement | null>(null);
+  const goingTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const pagesPopoverRef = useRef<HTMLDivElement | null>(null);
+  const pagesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
@@ -408,6 +439,8 @@ export function Composer({
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [goingOpen, setGoingOpen] = useState(false);
+  const [pagesOpen, setPagesOpen] = useState(false);
   const [popoverSpaceAbove, setPopoverSpaceAbove] = useState<number | null>(null);
   const [attachmentsByPane, setAttachmentsByPane] = useState<PaneAttachmentsMap>({});
   const [dragging, setDragging] = useState(false);
@@ -449,6 +482,14 @@ export function Composer({
   const hasPayload = hasDraft || hasReadyAttachments;
   const canSend = !inputDisabled && !sending && !hasUploading && hasPayload;
   const hasModels = models.length > 0;
+  const goingChipModel = useMemo(
+    () => buildGoingChipModel({ goal, plan, tasks }),
+    [goal, plan, tasks],
+  );
+  const hasGoing = goingChipModel.visible;
+  const hasPages = pages.length > 0;
+  const goingPopoverVisible = goingOpen && hasGoing;
+  const pagesPopoverVisible = pagesOpen && hasPages;
 
   const commandQuery = useMemo(() => extractCommandQuery(draft, commands), [draft, commands]);
   const slashMatches = useMemo(() => {
@@ -459,6 +500,8 @@ export function Composer({
   const menuOpen =
     !inputDisabled &&
     !modelMenuOpen &&
+    !goingPopoverVisible &&
+    !pagesPopoverVisible &&
     commandQuery !== null &&
     dismissedDraft !== draft &&
     slashMatches.length > 0;
@@ -487,6 +530,8 @@ export function Composer({
     !hasDraft &&
     !menuOpen &&
     !modelMenuOpen &&
+    !goingPopoverVisible &&
+    !pagesPopoverVisible &&
     !isWorking &&
     !showQueueStrip &&
     !cleanReplyTo;
@@ -500,9 +545,28 @@ export function Composer({
   useEffect(() => {
     setDismissedDraft(null);
     setModelMenuOpen(false);
+    setGoingOpen(false);
+    setPagesOpen(false);
     dragDepthRef.current = 0;
     setDragging(false);
   }, [paneId]);
+
+  useEffect(() => {
+    setGoingOpen(false);
+    setPagesOpen(false);
+  }, [conversation]);
+
+  useEffect(() => {
+    if (goingOpen && !hasGoing) {
+      setGoingOpen(false);
+    }
+  }, [goingOpen, hasGoing]);
+
+  useEffect(() => {
+    if (pagesOpen && !hasPages) {
+      setPagesOpen(false);
+    }
+  }, [pagesOpen, hasPages]);
 
   useEffect(() => {
     if (inputDisabled) {
@@ -564,16 +628,62 @@ export function Composer({
     };
   }, [modelPickerVisible]);
 
+  // Escape (capture phase) and outside-click dismiss for GoingPopover
+  useEffect(() => {
+    if (!goingPopoverVisible) return;
+    const detachEscape = attachCaptureEscapeDismiss(
+      window,
+      () => setGoingOpen(false),
+      () => composingRef.current,
+    );
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (goingPopoverRef.current?.contains(target)) return;
+      if (goingTriggerRef.current?.contains(target)) return;
+      setGoingOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      detachEscape();
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [goingPopoverVisible]);
+
+  // Escape (capture phase) and outside-click dismiss for PagesPopover
+  useEffect(() => {
+    if (!pagesPopoverVisible) return;
+    const detachEscape = attachCaptureEscapeDismiss(
+      window,
+      () => setPagesOpen(false),
+      () => composingRef.current,
+    );
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (pagesPopoverRef.current?.contains(target)) return;
+      if (pagesTriggerRef.current?.contains(target)) return;
+      setPagesOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      detachEscape();
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [pagesPopoverVisible]);
+
   // Dismiss open popovers when the page or pooled native WebView is hidden/parked
   useEffect(() => {
-    if (!modelPickerVisible && !menuOpen) return;
+    if (!modelPickerVisible && !menuOpen && !goingPopoverVisible && !pagesPopoverVisible) return;
     return attachPageHideDismiss(document, window, () => {
       if (modelPickerVisible) setModelMenuOpen(false);
+      if (goingPopoverVisible) setGoingOpen(false);
+      if (pagesPopoverVisible) setPagesOpen(false);
       if (menuOpen) setDismissedDraft(draftRef.current);
     });
-  }, [modelPickerVisible, menuOpen]);
+  }, [modelPickerVisible, menuOpen, goingPopoverVisible, pagesPopoverVisible]);
 
-  const popoverOpen = menuOpen || modelPickerVisible;
+  const popoverOpen = menuOpen || modelPickerVisible || goingPopoverVisible || pagesPopoverVisible;
 
   // Measure available space above .composer-shell while SlashMenu or ModelPicker is open
   // so tall multi-line drafts, short desktop windows, or keyboard-open viewports never overlap
@@ -867,12 +977,15 @@ export function Composer({
     if (modelDisabled || !hasModels) return;
     onClearModelError?.();
     const opening = !modelMenuOpen;
-    if (
-      opening &&
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(pointer: coarse)")?.matches
-    ) {
-      textareaRef.current?.blur();
+    if (opening) {
+      setGoingOpen(false);
+      setPagesOpen(false);
+      if (
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(pointer: coarse)")?.matches
+      ) {
+        textareaRef.current?.blur();
+      }
     }
     setModelMenuOpen((prev) => {
       const next = !prev;
@@ -881,6 +994,44 @@ export function Composer({
       }
       return next;
     });
+  };
+
+  const toggleGoingMenu = () => {
+    if (!hasGoing) return;
+    const opening = !goingOpen;
+    if (opening) {
+      setPagesOpen(false);
+      setModelMenuOpen(false);
+      if (commandQuery !== null) {
+        setDismissedDraft(draft);
+      }
+      if (
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(pointer: coarse)")?.matches
+      ) {
+        textareaRef.current?.blur();
+      }
+    }
+    setGoingOpen(opening);
+  };
+
+  const togglePagesMenu = () => {
+    if (!hasPages) return;
+    const opening = !pagesOpen;
+    if (opening) {
+      setGoingOpen(false);
+      setModelMenuOpen(false);
+      if (commandQuery !== null) {
+        setDismissedDraft(draft);
+      }
+      if (
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(pointer: coarse)")?.matches
+      ) {
+        textareaRef.current?.blur();
+      }
+    }
+    setPagesOpen(opening);
   };
 
   const handleChooseModel = async (modelId: string) => {
@@ -908,6 +1059,13 @@ export function Composer({
     if (modelPickerVisible && e.key === "Escape") {
       e.preventDefault();
       setModelMenuOpen(false);
+      return;
+    }
+
+    if ((goingPopoverVisible || pagesPopoverVisible) && e.key === "Escape") {
+      e.preventDefault();
+      setGoingOpen(false);
+      setPagesOpen(false);
       return;
     }
 
@@ -964,6 +1122,8 @@ export function Composer({
         hasDraft,
         menuOpen,
         modelPickerVisible,
+        goingPopoverVisible,
+        pagesPopoverVisible,
       })
     ) {
       e.preventDefault();
@@ -1011,6 +1171,10 @@ export function Composer({
     popoverSpaceAbove !== null
       ? computePopoverMaxHeight(popoverSpaceAbove, MODEL_MENU_MAX_HEIGHT_PX)
       : undefined;
+  const goingPopoverMaxHeight =
+    popoverSpaceAbove !== null
+      ? computePopoverMaxHeight(popoverSpaceAbove, GOING_POPOVER_MAX_HEIGHT_PX)
+      : undefined;
 
   return (
     <div className="composer-dock">
@@ -1037,6 +1201,33 @@ export function Composer({
             error={modelError}
             onSelectModel={(id) => void handleChooseModel(id)}
             onSelectEffort={(effort) => void handleChooseEffort(effort)}
+          />
+        )}
+
+        {goingPopoverVisible && (
+          <GoingPopover
+            popoverRef={goingPopoverRef}
+            maxHeight={goingPopoverMaxHeight}
+            goal={goal}
+            plan={plan}
+            tasks={tasks}
+            worked={worked}
+            workedWhole={workedWhole}
+            embed={embed}
+            onClose={() => setGoingOpen(false)}
+            onInspectHelper={(task) => {
+              setGoingOpen(false);
+              onInspectHelper?.(task);
+            }}
+          />
+        )}
+
+        {pagesPopoverVisible && (
+          <PagesPopover
+            popoverRef={pagesPopoverRef}
+            maxHeight={goingPopoverMaxHeight}
+            pages={pages}
+            embed={embed}
           />
         )}
 
@@ -1240,8 +1431,13 @@ export function Composer({
             onPaste={handlePaste}
             onChange={(e) => {
               setDismissedDraft(null);
-              if (modelMenuOpen && extractCommandQuery(e.target.value, commands) !== null) {
+              if (
+                (modelMenuOpen || goingOpen || pagesOpen) &&
+                extractCommandQuery(e.target.value, commands) !== null
+              ) {
                 setModelMenuOpen(false);
+                setGoingOpen(false);
+                setPagesOpen(false);
               }
               onChangeDraft(e.target.value);
             }}
@@ -1353,6 +1549,19 @@ export function Composer({
                 </>
               )}
             </div>
+
+            <GoingChips
+              goal={goal}
+              plan={plan}
+              tasks={tasks}
+              pages={pages}
+              goingOpen={goingPopoverVisible}
+              pagesOpen={pagesPopoverVisible}
+              goingTriggerRef={goingTriggerRef}
+              pagesTriggerRef={pagesTriggerRef}
+              onToggleGoing={toggleGoingMenu}
+              onTogglePages={togglePagesMenu}
+            />
 
             <div className="composer-actions">
               <button

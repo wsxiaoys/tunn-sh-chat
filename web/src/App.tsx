@@ -76,8 +76,6 @@ import {
   SLASH_COMMAND_QUEUED_MS,
   STALE_QUEUED_MS,
 } from "./pending-messages.ts";
-import { GoalStrip, PagesStrip } from "./MetadataStrips.tsx";
-import { PlanStrip } from "./PlanStrip.tsx";
 import { QuestionBar } from "./QuestionBar.tsx";
 import { TimelineFloatBar } from "./RefreshPill.tsx";
 import {
@@ -115,7 +113,6 @@ import {
   resolvePostCloseTarget,
   shouldIgnorePaneSseError,
 } from "./tab-lifecycle.ts";
-import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatDuration } from "./work-groups.ts";
 
@@ -631,7 +628,7 @@ export function App() {
   }, [sidebarCollapsed, route.embed]);
 
   // Anchor .timeline scroll position whenever clientHeight changes (keyboard open/close,
-  // composer growth, PlanStrip/TasksStrip/QuestionBar mount/unmount, window resize).
+  // composer growth, QuestionBar mount/unmount, window resize).
   useEffect(() => {
     const el = timelineRef.current;
     if (!el) return;
@@ -2250,11 +2247,6 @@ export function App() {
     }
   };
 
-  const visibleStripTasks = useMemo(
-    () => (chat?.tasks ? filterVisibleStripTasks(chat.tasks) : []),
-    [chat?.tasks],
-  );
-
   const daemonOffline = Boolean(panesState && !panesState.sock_connected);
   const showLoadingPlaceholder = useDelayedLoadingPlaceholder({
     paneId: route.paneId,
@@ -2635,33 +2627,6 @@ export function App() {
           />
         </div>
 
-        {chat?.goal && (
-          <GoalStrip
-            key={`goal:${route.paneId ?? "none"}`}
-            goal={chat.goal}
-            embed={route.embed}
-          />
-        )}
-
-        {chat?.pages && chat.pages.length > 0 && (
-          <PagesStrip key={`pages:${route.paneId ?? "none"}`} pages={chat.pages} embed={route.embed} />
-        )}
-
-        {chat?.plan && chat.plan.steps.length > 0 && (
-          <PlanStrip key={`plan:${route.paneId ?? "none"}`} plan={chat.plan} />
-        )}
-
-        {visibleStripTasks.length > 0 && (
-          <TasksStrip
-            key={`tasks:${route.paneId ?? "none"}`}
-            tasks={visibleStripTasks}
-            onInspectHelper={(task) => {
-              blurFocusedComposerInput(document.activeElement);
-              setActiveHelper(task);
-            }}
-          />
-        )}
-
         {chat?.question && (
           <QuestionBar
             key={`question:${route.paneId ?? "none"}`}
@@ -2684,9 +2649,14 @@ export function App() {
 
         <Composer
           paneId={route.paneId}
+          conversation={chat?.conversation ?? null}
           draft={draft}
           status={activePane?.status ?? null}
           runs={chat?.runs}
+          goal={chat?.goal ?? null}
+          plan={chat?.plan ?? null}
+          tasks={chat?.tasks ?? []}
+          pages={chat?.pages ?? []}
           worked={chat?.worked}
           workedWhole={chat?.worked_whole}
           suggestion={chat?.suggestion ?? null}
@@ -2729,6 +2699,10 @@ export function App() {
           onSelectModel={(model) => handleChangeModel({ model })}
           onSelectEffort={(effort) => handleChangeModel({ effort })}
           onClearModelError={() => setModelError(null)}
+          onInspectHelper={(task) => {
+            blurFocusedComposerInput(document.activeElement);
+            setActiveHelper(task);
+          }}
         />
 
         {!route.embed && mainDragging && !mainDropDisabled && (

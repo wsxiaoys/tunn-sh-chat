@@ -4,8 +4,8 @@ import { join } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatTask } from "../src/types.ts";
+import { GoingChips, GoingPopover, partitionTasks } from "../web/src/Going.tsx";
 import { resolveLiveSubagentTask, SubagentView } from "../web/src/SubagentView.tsx";
-import { filterVisibleStripTasks, TasksStrip } from "../web/src/TasksStrip.tsx";
 
 const NOW = Date.now();
 
@@ -17,146 +17,69 @@ function makeTask(overrides: Partial<ChatTask> & Pick<ChatTask, "id" | "title" |
   };
 }
 
-describe("filterVisibleStripTasks", () => {
-  it("excludes every non-running task including finished, failed, cancelled, lost, and unknown subagents", () => {
-    const tasks: ChatTask[] = [
-      makeTask({ id: "t1", title: "bun test", state: "cancelled", kind: "command" }),
-      makeTask({ id: "t2", title: "watch logs", state: "lost", kind: "monitor" }),
-      makeTask({ id: "t3", title: "cargo build", state: "done", kind: "command" }),
-      makeTask({ id: "t4", title: "deploy pipeline", state: "failed", kind: "workflow" }),
-      makeTask({ id: "t5", title: "legacy job", state: "unknown", kind: "command" }),
-      makeTask({ id: "t6", title: "non-talking helper", state: "done", kind: "helper" }),
-      makeTask({ id: "t7", title: "done helper", state: "done", kind: "helper", talks: true }),
-      makeTask({ id: "t8", title: "failed helper", state: "failed", kind: "helper", talks: true }),
-      makeTask({ id: "t9", title: "unknown helper", state: "unknown", kind: "helper", talks: true }),
-      makeTask({ id: "t10", title: "aborted helper", state: "cancelled", kind: "helper", talks: true }),
-      makeTask({ id: "t11", title: "orphaned helper", state: "lost", kind: "helper", talks: true }),
-    ];
-
-    expect(filterVisibleStripTasks(tasks)).toEqual([]);
-  });
-
-  it("keeps only actively running tasks when paired with finished or failed tasks and subagents", () => {
+describe("partitionTasks & Going background task presentation", () => {
+  it("separates running tasks from finished/failed/cancelled/lost tasks without dropping completed subagents", () => {
     const runningCmd = makeTask({
       id: "run-1",
       title: "bun run compile",
       state: "runs",
       kind: "command",
     });
-    const tasks: ChatTask[] = [
-      makeTask({ id: "c1", title: "old build", state: "cancelled", kind: "command" }),
-      makeTask({ id: "h1", title: "Audit auth flow", state: "done", kind: "helper", talks: true }),
-      runningCmd,
-      makeTask({ id: "h2", title: "Check migrations", state: "failed", kind: "helper", talks: true }),
-      makeTask({ id: "d1", title: "typecheck", state: "done", kind: "command" }),
-      makeTask({ id: "l1", title: "stale watch", state: "lost", kind: "monitor" }),
-    ];
+    const doneHelper = makeTask({
+      id: "h1",
+      title: "Audit auth flow",
+      state: "done",
+      kind: "helper",
+      talks: true,
+    });
+    const failedHelper = makeTask({
+      id: "h2",
+      title: "Check migrations",
+      state: "failed",
+      kind: "helper",
+      talks: true,
+    });
+    const cancelledCmd = makeTask({ id: "c1", title: "old build", state: "cancelled", kind: "command" });
+    const lostMon = makeTask({ id: "l1", title: "stale watch", state: "lost", kind: "monitor" });
 
-    expect(filterVisibleStripTasks(tasks)).toEqual([runningCmd]);
-  });
-
-  it("keeps running tasks of every kind (command, monitor, workflow, helper)", () => {
-    const running: ChatTask[] = [
-      makeTask({ id: "r1", title: "dev server", state: "runs", kind: "command" }),
-      makeTask({ id: "r2", title: "watch ci", state: "runs", kind: "monitor" }),
-      makeTask({ id: "r3", title: "release flow", state: "runs", kind: "workflow" }),
-      makeTask({ id: "r4", title: "researcher", state: "runs", kind: "helper", talks: true }),
-    ];
-
-    expect(filterVisibleStripTasks(running)).toEqual(running);
-  });
-
-  it("preserves order among running tasks without mutating the input array", () => {
-    const doneSub = makeTask({ id: "h1", title: "First helper", state: "done", kind: "helper", talks: true });
-    const runCmd = makeTask({ id: "r1", title: "Running test", state: "runs", kind: "command" });
-    const failedSub = makeTask({ id: "h2", title: "Second helper", state: "failed", kind: "helper", talks: true });
-    const runSub = makeTask({ id: "r2", title: "Active helper", state: "runs", kind: "helper", talks: true });
-    const cancelledCmd = makeTask({ id: "c1", title: "Cancelled", state: "cancelled", kind: "command" });
-
-    const input = [doneSub, cancelledCmd, runCmd, failedSub, runSub];
+    const input = [cancelledCmd, doneHelper, runningCmd, failedHelper, lostMon];
     const snapshot = [...input];
+    const { running, ended, failedCount } = partitionTasks(input);
 
-    expect(filterVisibleStripTasks(input)).toEqual([runCmd, runSub]);
+    expect(running).toEqual([runningCmd]);
+    expect(ended).toEqual([cancelledCmd, doneHelper, failedHelper, lostMon]);
+    expect(failedCount).toBe(2);
     expect(input).toEqual(snapshot);
   });
-});
 
-describe("TasksStrip SSR rendering", () => {
-  it("renders empty markup (0px footprint) when no tasks are running, even with finished subagents", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(TasksStrip, {
-        tasks: [
-          makeTask({ id: "c1", title: "Cancelled job", state: "cancelled", kind: "command" }),
-          makeTask({ id: "l1", title: "Lost monitor", state: "lost", kind: "monitor" }),
-          makeTask({ id: "d1", title: "Completed build", state: "done", kind: "command" }),
-          makeTask({ id: "f1", title: "Failed lint", state: "failed", kind: "command" }),
-          makeTask({ id: "h1", title: "Codebase Explorer", state: "done", kind: "helper", talks: true }),
-          makeTask({ id: "h2", title: "Migration Runner", state: "failed", kind: "helper", talks: true }),
-          makeTask({ id: "h3", title: "Draft Summary", state: "unknown", kind: "helper", talks: true }),
-          makeTask({ id: "hc", title: "Cancelled subagent", state: "cancelled", kind: "helper", talks: true }),
-        ],
+  it("keeps finished subagents accessible via muted Background chip and auto-expanded ended list", () => {
+    const tasks = [
+      makeTask({ id: "h1", title: "Codebase Explorer", state: "done", kind: "helper", talks: true }),
+      makeTask({ id: "h2", title: "Migration Runner", state: "failed", kind: "helper", talks: true }),
+    ];
+
+    const chipHtml = renderToStaticMarkup(
+      React.createElement(GoingChips, {
+        tasks,
+        goingOpen: false,
+        pagesOpen: false,
+        onToggleGoing: () => {},
+        onTogglePages: () => {},
+      }),
+    );
+    expect(chipHtml).toContain('class="going-chip"');
+    expect(chipHtml).toContain("Background");
+
+    const popoverHtml = renderToStaticMarkup(
+      React.createElement(GoingPopover, {
+        tasks,
         onInspectHelper: () => {},
       }),
     );
-
-    expect(html).toBe("");
-    expect(html).not.toContain("tasks-dock");
-    expect(html).not.toContain("tasks-strip");
-  });
-
-  it("renders active background task summary with preview and elapsed timer when one task runs", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(TasksStrip, {
-        tasks: [
-          makeTask({ id: "h1", title: "Done subagent", state: "done", kind: "helper", talks: true }),
-          makeTask({ id: "c1", title: "Old cancelled cmd", state: "cancelled", kind: "command" }),
-          makeTask({ id: "d1", title: "Old done cmd", state: "done", kind: "command" }),
-          makeTask({ id: "r1", title: "bun test --watch", state: "runs", kind: "command" }),
-        ],
-        onInspectHelper: () => {},
-      }),
-    );
-
-    expect(html).toContain('class="tasks-dock"');
-    expect(html).toContain('class="tasks-strip running"');
-    expect(html).toContain('class="dot dot-behind"');
-    expect(html).toContain("1 background task");
-    expect(html).toContain("· bun test --watch");
-    expect(html).toContain('class="tasks-strip-elapsed"');
-    expect(html).not.toContain("tasks-done-dot");
-    expect(html).not.toContain("tasks-strip-icon");
-    expect(html).not.toContain("tasks-strip-err");
-    expect(html).not.toContain("subagent");
-  });
-
-  it("renders plural background tasks count and lists only running items when expanded", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(TasksStrip, {
-        tasks: [
-          makeTask({ id: "h1", title: "Finished Inspector", state: "done", kind: "helper", talks: true }),
-          makeTask({ id: "h2", title: "Failed Inspector", state: "failed", kind: "helper", talks: true }),
-          makeTask({ id: "c1", title: "Cancelled Noise", state: "cancelled", kind: "command" }),
-          makeTask({ id: "d1", title: "Finished Shell", state: "done", kind: "command" }),
-          makeTask({ id: "r1", title: "Running Build", state: "runs", kind: "command" }),
-          makeTask({ id: "r2", title: "Running Reviewer", state: "runs", kind: "helper", talks: true }),
-        ],
-        onInspectHelper: () => {},
-        defaultOpen: true,
-      }),
-    );
-
-    expect(html).toContain("2 background tasks");
-    expect(html).not.toContain("tasks-strip-preview");
-    expect(html).not.toContain("Finished Inspector");
-    expect(html).not.toContain("Failed Inspector");
-    expect(html).not.toContain("Cancelled Noise");
-    expect(html).not.toContain("Finished Shell");
-
-    const buildPos = html.indexOf("Running Build");
-    const reviewerPos = html.indexOf("Running Reviewer");
-    expect(buildPos).toBeGreaterThan(-1);
-    expect(reviewerPos).toBeGreaterThan(buildPos);
-    expect(html).toContain('aria-label="Inspect subagent Running Reviewer"');
+    expect(popoverHtml).toContain("No tasks running");
+    expect(popoverHtml).toContain('aria-expanded="true"');
+    expect(popoverHtml).toContain('aria-label="Inspect subagent Codebase Explorer"');
+    expect(popoverHtml).toContain('aria-label="Inspect subagent Migration Runner"');
   });
 });
 
@@ -312,14 +235,14 @@ describe("SubagentView SSR rendering", () => {
   });
 });
 
-describe("styles.css and App.tsx tasks strip & modal contract", () => {
+describe("styles.css and App.tsx Going & SubagentView modal contract", () => {
   const css = readFileSync(join(import.meta.dir, "..", "web", "src", "styles.css"), "utf8");
   const appSource = readFileSync(join(import.meta.dir, "..", "web", "src", "App.tsx"), "utf8");
 
-  it("removes obsolete non-running tasks strip styles and defines unified modal overlay styles", () => {
-    expect(css).not.toContain(".tasks-done-dot");
-    expect(css).not.toContain(".tasks-strip-icon");
-    expect(css).not.toContain(".tasks-strip-err");
+  it("removes legacy tasks strip styles and defines unified modal overlay & Going styles", () => {
+    expect(css).not.toContain(".tasks-dock");
+    expect(css).not.toContain(".tasks-strip");
+    expect(css).toContain(".going-popover");
     expect(css).toContain(".subagent-modal-backdrop");
     expect(css).toContain(".subagent-modal");
     expect(css).toContain(".subagent-close-btn");
@@ -327,9 +250,8 @@ describe("styles.css and App.tsx tasks strip & modal contract", () => {
     expect(css).toContain("env(safe-area-inset-bottom)");
   });
 
-  it("gates TasksStrip on filterVisibleStripTasks and mounts SubagentView as overlay in both modes", () => {
-    expect(appSource).toContain("filterVisibleStripTasks");
-    expect(appSource).toContain("visibleStripTasks.length > 0");
+  it("passes all chat.tasks into Composer and mounts SubagentView as overlay in both modes", () => {
+    expect(appSource).toContain("tasks={chat?.tasks ?? []}");
     expect(appSource).toContain("currentHelperTask && route.paneId && (");
     expect(appSource).toContain("embed={route.embed}");
   });

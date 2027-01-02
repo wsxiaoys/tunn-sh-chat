@@ -589,16 +589,20 @@ describe("Defect 4: per-pane attachments persistence and pane-scoped UI keys", (
     expect("pane-A" in map).toBe(false);
   });
 
-  it("scopes TimelineList block keys by paneId and conversation, and App keys strips/TimelineList/QuestionBar by route.paneId", () => {
+  it("scopes TimelineList block keys by paneId and conversation, keys TimelineList/QuestionBar by route.paneId, and resets Going/Pages popovers on paneId or conversation change", () => {
     const appSrc = readFileSync(join(import.meta.dir, "../web/src/App.tsx"), "utf8");
+    const composerSrc = readFileSync(join(import.meta.dir, "../web/src/Composer.tsx"), "utf8");
     const timelineSrc = readFileSync(join(import.meta.dir, "../web/src/Timeline.tsx"), "utf8");
 
     expect(appSrc).toMatch(/<TimelineList\s+key=\{route\.paneId \?\? "none"\}/);
-    expect(appSrc).toMatch(/<GoalStrip\s+key=\{`goal:\$\{route\.paneId \?\? "none"\}`\}/);
-    expect(appSrc).toMatch(/<PagesStrip\s+key=\{`pages:\$\{route\.paneId \?\? "none"\}`\}/);
-    expect(appSrc).toMatch(/<PlanStrip\s+key=\{`plan:\$\{route\.paneId \?\? "none"\}`\}/);
-    expect(appSrc).toMatch(/<TasksStrip\s+key=\{`tasks:\$\{route\.paneId \?\? "none"\}`\}/);
     expect(appSrc).toMatch(/<QuestionBar\s+key=\{`question:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toContain("conversation={chat?.conversation ?? null}");
+    expect(appSrc).toContain("goal={chat?.goal ?? null}");
+    expect(appSrc).toContain("plan={chat?.plan ?? null}");
+    expect(appSrc).toContain("tasks={chat?.tasks ?? []}");
+    expect(appSrc).toContain("pages={chat?.pages ?? []}");
+    expect(composerSrc).toMatch(/setGoingOpen\(false\);[\s\S]*?setPagesOpen\(false\);[\s\S]*?\}, \[paneId\]\);/);
+    expect(composerSrc).toMatch(/setGoingOpen\(false\);[\s\S]*?setPagesOpen\(false\);[\s\S]*?\}, \[conversation\]\);/);
     expect(timelineSrc).toContain('const scopedKey = `${paneId ?? ""}:${conversation ?? ""}:${block.key}`;');
   });
 });
