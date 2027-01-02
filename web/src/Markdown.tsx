@@ -452,26 +452,45 @@ function renderBlocks(
       }
       case "table": {
         const tbl = token as Tokens.Table;
+        const alignOf = (
+          cellAlign: "left" | "center" | "right" | null | undefined,
+          colIdx: number,
+        ): "left" | "center" | "right" | undefined => {
+          const raw = cellAlign ?? tbl.align?.[colIdx] ?? null;
+          return raw === "left" || raw === "center" || raw === "right" ? raw : undefined;
+        };
         return (
           <div key={key} className="md-table-wrap">
             <table>
               <thead>
                 <tr>
-                  {tbl.header.map((cell, ci) => (
-                    <th key={`${key}-h-${ci}`}>
-                      {renderInline(cell.tokens, `${key}-h-${ci}`, embed)}
-                    </th>
-                  ))}
+                  {tbl.header.map((cell, ci) => {
+                    const align = alignOf(cell.align, ci);
+                    return (
+                      <th
+                        key={`${key}-h-${ci}`}
+                        style={align ? { textAlign: align } : undefined}
+                      >
+                        {renderInline(cell.tokens, `${key}-h-${ci}`, embed)}
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
               <tbody>
                 {tbl.rows.map((row, ri) => (
                   <tr key={`${key}-r-${ri}`}>
-                    {row.map((cell, ci) => (
-                      <td key={`${key}-c-${ri}-${ci}`}>
-                        {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`, embed)}
-                      </td>
-                    ))}
+                    {row.map((cell, ci) => {
+                      const align = alignOf(cell.align, ci);
+                      return (
+                        <td
+                          key={`${key}-c-${ri}-${ci}`}
+                          style={align ? { textAlign: align } : undefined}
+                        >
+                          {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`, embed)}
+                        </td>
+                      );
+                    })}
                   </tr>
                 ))}
               </tbody>

@@ -1057,7 +1057,54 @@ function buildUnifiedDiff(oldStr: string, newStr: string): string {
   return out.join("\n");
 }
 
-function formatToolDetail(detail: Detail | null, cwd = ""): ToolDetail | undefined {
+const EDIT_PAIR_KEYS: readonly (readonly [string, string])[] = [
+  ["old_string", "new_string"],
+  ["old_str", "new_str"],
+  ["Target", "Replacement"],
+  ["oldText", "newText"],
+];
+
+function firstNonEmptyString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.length > 0) return val;
+  }
+  return undefined;
+}
+
+function extractEditPair(obj: Record<string, unknown>): [string, string] | null {
+  for (const [oldKey, newKey] of EDIT_PAIR_KEYS) {
+    const oldVal = obj[oldKey];
+    const newVal = obj[newKey];
+    if (typeof oldVal === "string" && typeof newVal === "string") {
+      return [oldVal, newVal];
+    }
+  }
+  return null;
+}
+
+function extractMultiEditDiff(given: Record<string, unknown>): string | undefined {
+  for (const rawEdits of [given["Edits"], given["edits"]]) {
+    if (!Array.isArray(rawEdits) || rawEdits.length === 0) continue;
+    const hunks: string[] = [];
+    for (const item of rawEdits) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const pair = extractEditPair(item as Record<string, unknown>);
+      if (!pair) continue;
+      hunks.push(buildUnifiedDiff(pair[0], pair[1]));
+    }
+    if (hunks.length === 1) return hunks[0];
+    if (hunks.length > 1) {
+      return hunks.map((hunk, i) => `@@ edit ${i + 1} @@\n${hunk}`).join("\n");
+    }
+  }
+  return undefined;
+}
+
+export function formatToolDetail(detail: Detail | null, cwd = ""): ToolDetail | undefined {
   if (!detail) return undefined;
   const given = detail.given ?? {};
   const result: ToolDetail = {};
@@ -1071,30 +1118,35 @@ function formatToolDetail(detail: Detail | null, cwd = ""): ToolDetail | undefin
         : undefined;
   if (command) result.command = command;
 
-  const path =
-    typeof given["file_path"] === "string"
-      ? given["file_path"]
-      : typeof given["path"] === "string"
-        ? given["path"]
-        : typeof given["filename"] === "string"
-          ? given["filename"]
-          : undefined;
+  const path = firstNonEmptyString(given, ["file_path", "path", "filename", "filePath", "Path"]);
   if (path) result.path = path;
 
   let diffText: string | undefined;
-  if (typeof given["old_string"] === "string" && typeof given["new_string"] === "string") {
-    diffText = buildUnifiedDiff(given["old_string"], given["new_string"]);
-  } else if (typeof given["old_str"] === "string" && typeof given["new_str"] === "string") {
-    diffText = buildUnifiedDiff(given["old_str"], given["new_str"]);
-  } else if (typeof given["patch"] === "string") {
-    diffText = given["patch"];
-  } else if (typeof given["diff"] === "string") {
-    diffText = given["diff"];
-  } else if (typeof given["content"] === "string" && path) {
-    diffText = given["content"]
-      .split(/\r?\n/)
-      .map((line) => `+ ${line}`)
-      .join("\n");
+  const singlePair = extractEditPair(given);
+  if (singlePair) {
+    diffText = buildUnifiedDiff(singlePair[0], singlePair[1]);
+  } else {
+    const multiDiff = extractMultiEditDiff(given);
+    if (multiDiff) {
+      diffText = multiDiff;
+    } else if (typeof given["patch"] === "string" && given["patch"].length > 0) {
+      diffText = given["patch"];
+    } else if (typeof given["diff"] === "string" && given["diff"].length > 0) {
+      diffText = given["diff"];
+    } else {
+      const writeContent =
+        typeof given["content"] === "string"
+          ? given["content"]
+          : typeof given["Content"] === "string"
+            ? given["Content"]
+            : undefined;
+      if (writeContent !== undefined && path) {
+        diffText = writeContent
+          .split(/\r?\n/)
+          .map((line) => `+ ${line}`)
+          .join("\n");
+      }
+    }
   }
 
   if (diffText) {

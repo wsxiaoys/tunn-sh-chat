@@ -185,7 +185,13 @@ button, input, textarea {
 .code-block pre,
 .md-table-wrap,
 .tool-output,
-.diff-view {
+.diff-view,
+.new-pane-body,
+.question-card,
+.question-cmd,
+.question-plan-md,
+.pages-list,
+.note-output-pre {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
@@ -199,7 +205,13 @@ button, input, textarea {
 .code-block pre:hover,
 .md-table-wrap:hover,
 .tool-output:hover,
-.diff-view:hover {
+.diff-view:hover,
+.new-pane-body:hover,
+.question-card:hover,
+.question-cmd:hover,
+.question-plan-md:hover,
+.pages-list:hover,
+.note-output-pre:hover {
   scrollbar-color: var(--line) transparent;
 }
 
@@ -212,7 +224,13 @@ button, input, textarea {
 .code-block pre::-webkit-scrollbar,
 .md-table-wrap::-webkit-scrollbar,
 .tool-output::-webkit-scrollbar,
-.diff-view::-webkit-scrollbar {
+.diff-view::-webkit-scrollbar,
+.new-pane-body::-webkit-scrollbar,
+.question-card::-webkit-scrollbar,
+.question-cmd::-webkit-scrollbar,
+.question-plan-md::-webkit-scrollbar,
+.pages-list::-webkit-scrollbar,
+.note-output-pre::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
@@ -226,7 +244,13 @@ button, input, textarea {
 .code-block pre::-webkit-scrollbar-track,
 .md-table-wrap::-webkit-scrollbar-track,
 .tool-output::-webkit-scrollbar-track,
-.diff-view::-webkit-scrollbar-track {
+.diff-view::-webkit-scrollbar-track,
+.new-pane-body::-webkit-scrollbar-track,
+.question-card::-webkit-scrollbar-track,
+.question-cmd::-webkit-scrollbar-track,
+.question-plan-md::-webkit-scrollbar-track,
+.pages-list::-webkit-scrollbar-track,
+.note-output-pre::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -239,7 +263,13 @@ button, input, textarea {
 .code-block pre::-webkit-scrollbar-thumb,
 .md-table-wrap::-webkit-scrollbar-thumb,
 .tool-output::-webkit-scrollbar-thumb,
-.diff-view::-webkit-scrollbar-thumb {
+.diff-view::-webkit-scrollbar-thumb,
+.new-pane-body::-webkit-scrollbar-thumb,
+.question-card::-webkit-scrollbar-thumb,
+.question-cmd::-webkit-scrollbar-thumb,
+.question-plan-md::-webkit-scrollbar-thumb,
+.pages-list::-webkit-scrollbar-thumb,
+.note-output-pre::-webkit-scrollbar-thumb {
   background: transparent;
   border-radius: 999px;
 }
@@ -253,7 +283,13 @@ button, input, textarea {
 .code-block pre:hover::-webkit-scrollbar-thumb,
 .md-table-wrap:hover::-webkit-scrollbar-thumb,
 .tool-output:hover::-webkit-scrollbar-thumb,
-.diff-view:hover::-webkit-scrollbar-thumb {
+.diff-view:hover::-webkit-scrollbar-thumb,
+.new-pane-body:hover::-webkit-scrollbar-thumb,
+.question-card:hover::-webkit-scrollbar-thumb,
+.question-cmd:hover::-webkit-scrollbar-thumb,
+.question-plan-md:hover::-webkit-scrollbar-thumb,
+.pages-list:hover::-webkit-scrollbar-thumb,
+.note-output-pre:hover::-webkit-scrollbar-thumb {
   background: var(--line);
 }
 
@@ -654,6 +690,7 @@ button, input, textarea {
 }
 
 .new-pane-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -676,6 +713,7 @@ button, input, textarea {
 }
 
 .new-pane-body {
+  min-height: 0;
   padding: 16px 18px 18px;
   display: flex;
   flex-direction: column;
@@ -835,6 +873,7 @@ button, input, textarea {
 }
 
 .new-pane-footer {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: flex-end;
