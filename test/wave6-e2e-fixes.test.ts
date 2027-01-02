@@ -595,7 +595,7 @@ describe("Defect 4: per-pane attachments persistence and pane-scoped UI keys", (
     const timelineSrc = readFileSync(join(import.meta.dir, "../web/src/Timeline.tsx"), "utf8");
 
     expect(appSrc).toMatch(/<TimelineList\s+key=\{route\.paneId \?\? "none"\}/);
-    expect(appSrc).toMatch(/<QuestionBar\s+key=\{`question:\$\{route\.paneId \?\? "none"\}`\}/);
+    expect(appSrc).toMatch(/<QuestionBar\s+key=\{`question:\$\{route\.paneId \?\? "none"\}:\$\{chat\?\.conversation \?\? ""\}`\}/);
     expect(appSrc).toContain("conversation={chat?.conversation ?? null}");
     expect(appSrc).toContain("goal={chat?.goal ?? null}");
     expect(appSrc).toContain("plan={chat?.plan ?? null}");

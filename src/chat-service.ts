@@ -817,7 +817,7 @@ function readTurnSeconds(
 ): number | null {
   if (!screen || !agent?.turn) return null;
   try {
-    return agent.turn(screen).seconds;
+    return agent.turn(normalizeScreenForAgent(agent, screen)).seconds;
   } catch {
     return null;
   }
@@ -3255,6 +3255,7 @@ export class ChatService {
       throw new ChatServiceError(404, `Subagent transcript unreadable for task: ${cleanTaskId}`);
     }
 
+    const recordInTurn = await this.#readRecordInTurn(tab, agent, recordPath, workData);
     const matchingTask = workData.tasks?.find((t) => t.id === cleanTaskId);
     const pane = this.#buildPaneSummary(
       tab,
@@ -3262,7 +3263,9 @@ export class ChatService {
       agent,
       true,
       deriveStatus(tab, agent, {
+        screen,
         workActivity: workData.activity,
+        recordInTurn,
         sentAt: this.#sentAtByTab.get(tab.id),
         nowMs: this.#now().getTime(),
       }),
@@ -3472,10 +3475,17 @@ export class ChatService {
     const workActivity = resolvedRecordPath && agent.records?.work
       ? (await agent.records.work(resolvedRecordPath, false).catch(() => null))?.activity
       : undefined;
+    const recordInTurn = await this.#readRecordInTurn(
+      tab,
+      agent,
+      resolvedRecordPath,
+      { activity: workActivity },
+    );
     const status = deriveStatus(tab, agent, {
       screen,
       hasQuestion,
       workActivity,
+      recordInTurn,
       sentAt: this.#sentAtByTab.get(tab.id),
       nowMs: this.#now().getTime(),
     });
@@ -3591,7 +3601,7 @@ export class ChatService {
       if (typed.press) {
         let press = null;
         try {
-          press = typed.press(latestScreen);
+          press = typed.press(normalizeScreenForAgent(agent, latestScreen));
         } catch {
           press = null;
         }
@@ -3803,7 +3813,25 @@ export class ChatService {
     }
 
     // 3. Working-turn queueing vs direct non-blocking reply (`replyTo`, `queueKey`, `queuesWords`)
-    const workActivity = await this.#cachedWorkActivity(tab, agent);
+    let workActivity = await this.#cachedWorkActivity(tab, agent);
+    let recordInTurn = await this.#cachedRecordInTurn(tab, agent, workActivity);
+    if (
+      workActivity === undefined &&
+      recordInTurn === undefined &&
+      agent?.records?.inTurn &&
+      normalizeStatus(tab.status?.state) === "working" &&
+      !matchesCachedTab(this.#cache.get(tab.id), agent.id, tab)
+    ) {
+      const resolved = await this.#resolveRecord(tab, agent, agent.records, screen, liveTabIds);
+      if (resolved.kind === "record") {
+        workActivity = agent.records.work
+          ? (await agent.records.work(resolved.path, false).catch(() => null))?.activity
+          : undefined;
+        recordInTurn = await this.#readRecordInTurn(tab, agent, resolved.path, {
+          activity: workActivity,
+        });
+      }
+    }
     const hasQuestion = Boolean(
       agent?.question &&
         screen &&
@@ -3820,6 +3848,7 @@ export class ChatService {
       screen,
       hasQuestion,
       workActivity,
+      recordInTurn,
       sentAt: this.#sentAtByTab.get(tab.id),
       nowMs: this.#now().getTime(),
     });
@@ -3827,7 +3856,7 @@ export class ChatService {
     let replyingToPrompt = false;
     if (agent?.replyTo && screen) {
       try {
-        replyingToPrompt = Boolean(agent.replyTo(screen));
+        replyingToPrompt = Boolean(agent.replyTo(normalizeScreenForAgent(agent, screen)));
       } catch {
         replyingToPrompt = false;
       }
@@ -4107,7 +4136,7 @@ export class ChatService {
       for (let step = 0; step < MAX_PRESS_STEPS; step++) {
         let pickRes: ReturnType<NonNullable<Agent["picks"]>> = null;
         try {
-          pickRes = agent.picks(currentScreen, skillPick.name, skillPick.others);
+          pickRes = agent.picks(normalizeScreenForAgent(agent, currentScreen), skillPick.name, skillPick.others);
         } catch {
           pickRes = null;
         }
@@ -4140,7 +4169,7 @@ export class ChatService {
     if (slashMatch && effectiveCmdName && agent?.takes) {
       let taken: number | null = null;
       try {
-        taken = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+        taken = agent.takes(normalizeScreenForAgent(agent, currentScreen), effectiveCmdName, !hasSlashArgs);
       } catch {
         taken = null;
       }
@@ -4157,7 +4186,7 @@ export class ChatService {
         await this.#sleep(30);
         try {
           currentScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
-          taken = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+          taken = agent.takes(normalizeScreenForAgent(agent, currentScreen), effectiveCmdName, !hasSlashArgs);
         } catch {
           taken = null;
         }
@@ -4193,7 +4222,7 @@ export class ChatService {
         }
         let stillOpen: number | null = null;
         try {
-          stillOpen = agent.takes(currentScreen, effectiveCmdName, !hasSlashArgs);
+          stillOpen = agent.takes(normalizeScreenForAgent(agent, currentScreen), effectiveCmdName, !hasSlashArgs);
         } catch {
           stillOpen = null;
         }
@@ -4214,7 +4243,7 @@ export class ChatService {
     } else if (trailingSlashAnywhere && agent?.takes) {
       let openCount: number | null = null;
       try {
-        openCount = agent.takes(currentScreen, trailingSlashAnywhere[1]!, true);
+        openCount = agent.takes(normalizeScreenForAgent(agent, currentScreen), trailingSlashAnywhere[1]!, true);
       } catch {
         openCount = null;
       }
@@ -4297,9 +4326,10 @@ export class ChatService {
       }
     }
 
+    const normScreen = normalizeScreenForAgent(agent, screen);
     let keySpec: string | null = null;
     try {
-      keySpec = agent.readsNow(screen, calls);
+      keySpec = agent.readsNow(normScreen, calls);
     } catch {
       keySpec = null;
     }
@@ -4308,7 +4338,7 @@ export class ChatService {
       const screenWaiting = agent.waiting
         ? (() => {
             try {
-              return agent.waiting!(screen);
+              return agent.waiting!(normScreen);
             } catch {
               return [];
             }
@@ -4317,7 +4347,7 @@ export class ChatService {
       const screenQueued = agent.queued
         ? (() => {
             try {
-              return agent.queued!(normalizeScreenForAgent(agent, screen));
+              return agent.queued!(normScreen);
             } catch {
               return 0;
             }
@@ -4790,28 +4820,29 @@ export class ChatService {
   ): ScreenMeta {
     const meta: ScreenMeta = {};
     const plainScreen = screen ? Bun.stripANSI(screen) : "";
+    const normScreen = screen ? normalizeScreenForAgent(agent, screen) : "";
 
     let screenWaiting: string[] = [];
-    if (screen && agent?.waiting) {
+    if (normScreen && agent?.waiting) {
       try {
-        const w = agent.waiting(screen);
+        const w = agent.waiting(normScreen);
         if (Array.isArray(w)) screenWaiting = w.filter((s) => typeof s === "string" && s.trim().length > 0);
       } catch {
         screenWaiting = [];
       }
     }
-    if (screen && agent?.id === "agy" && screenWaiting.length === 0) {
+    if (normScreen && agent?.id === "agy" && screenWaiting.length === 0) {
       try {
-        screenWaiting = readAgyQueuedMessages(normalizeScreenForAgent(agent, screen));
+        screenWaiting = readAgyQueuedMessages(normScreen);
       } catch {
         screenWaiting = [];
       }
     }
 
     let screenQueued = 0;
-    if (screen && agent?.queued) {
+    if (normScreen && agent?.queued) {
       try {
-        const n = agent.queued(normalizeScreenForAgent(agent, screen));
+        const n = agent.queued(normScreen);
         if (typeof n === "number" && Number.isFinite(n) && n > 0) screenQueued = Math.floor(n);
       } catch {
         screenQueued = 0;
@@ -4837,9 +4868,9 @@ export class ChatService {
       }
     }
 
-    if (screen && agent?.readsNow) {
+    if (normScreen && agent?.readsNow) {
       try {
-        const keySpec = agent.readsNow(screen, workData.calls ?? []);
+        const keySpec = agent.readsNow(normScreen, workData.calls ?? []);
         if (typeof keySpec === "string" && keySpec.trim().length > 0) {
           meta.now = true;
         }
@@ -4859,9 +4890,9 @@ export class ChatService {
       }
     }
 
-    if (screen && agent?.replyTo) {
+    if (normScreen && agent?.replyTo) {
       try {
-        const prompt = agent.replyTo(screen);
+        const prompt = agent.replyTo(normScreen);
         if (typeof prompt === "string" && prompt.trim().length > 0) {
           meta.reply_to = prompt.trim();
         }
@@ -5374,11 +5405,6 @@ export class ChatService {
         this.#lastInterruptAtByTab.delete(tabId);
       }
     }
-    for (const tabId of this.#tabInputLocks.keys()) {
-      if (!liveById.has(tabId)) {
-        this.#tabInputLocks.delete(tabId);
-      }
-    }
     for (const tabId of this.#confirmedModelByTab.keys()) {
       if (!liveById.has(tabId)) {
         this.#confirmedModelByTab.delete(tabId);
@@ -5473,7 +5499,7 @@ export class ChatService {
     if (agent.turn && screen) {
       let turnInfo: ReturnType<NonNullable<Agent["turn"]>> | null = null;
       try {
-        turnInfo = agent.turn(screen);
+        turnInfo = agent.turn(normalizeScreenForAgent(agent, screen));
       } catch {
         turnInfo = null;
       }
@@ -5481,7 +5507,7 @@ export class ChatService {
         const initialStop = agent.stop
           ? (() => {
               try {
-                return agent.stop!(screen);
+                return agent.stop!(normalizeScreenForAgent(agent, screen));
               } catch {
                 return null;
               }
@@ -5497,7 +5523,7 @@ export class ChatService {
           }
           // If closing the overlay uncovered an already-stopped turn, do not send another Esc
           try {
-            const afterTurn = agent.turn(screen);
+            const afterTurn = agent.turn(normalizeScreenForAgent(agent, screen));
             if (afterTurn.seconds === null && afterTurn.stops > turnInfo.stops) {
               return;
             }
@@ -5511,7 +5537,7 @@ export class ChatService {
     let stopSpec: string | null = "esc";
     if (agent.stop) {
       try {
-        stopSpec = agent.stop(screen);
+        stopSpec = agent.stop(normalizeScreenForAgent(agent, screen));
       } catch {
         stopSpec = null;
       }
@@ -5780,7 +5806,7 @@ export class ChatService {
               if (nextScreen) {
                 let moreKey: string | null | undefined;
                 try {
-                  moreKey = agent.asksMore(nextScreen, selectedLabel);
+                  moreKey = agent.asksMore(normalizeScreenForAgent(agent, nextScreen), selectedLabel);
                 } catch {
                   moreKey = undefined;
                 }
