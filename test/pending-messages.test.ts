@@ -308,4 +308,98 @@ describe("pending-messages lifecycle and reconciliation", () => {
     expect(afterNormalExpiry.map((m) => m.id)).toEqual(["p-sending", "p-failed"]);
     expect(getNextPendingExpiryDelay(afterNormalExpiry, 40_200)).toBeNull();
   });
+
+  it("reconciles both queued messages when coalesced into a single merged user transcript entry (Step 3b)", () => {
+    const initial: ChatEntry[] = [userEntry("u1", "Start session", 1_000)];
+    const p1 = createPendingMessage("pane-1", "Check unit tests", initial, 2_000, "p1");
+    const p2 = createPendingMessage("pane-1", "Also check build output", initial, 2_100, "p2");
+    const queued = markPendingQueued(markPendingQueued([p1, p2], "p1", 2_050), "p2", 2_150);
+
+    // Agent coalesces both queued prompts into a single user transcript entry
+    const merged: ChatEntry[] = [
+      ...initial,
+      userEntry("u2", "Check unit tests\nAlso check build output", 2_400),
+      { type: "text", id: "a1", at: 2_800, text: "Done checking both." },
+    ];
+    expect(reconcilePendingMessages(queued, "pane-1", merged, 3_000)).toEqual([]);
+  });
+
+  it("reconciles merged-turn pending messages across ticks and with null timestamps without clearing older or failed messages", () => {
+    const initial: ChatEntry[] = [
+      userEntry("u1", "Say hello to everyone in the repo", 1_000),
+      userEntry("u2", "Unrelated earlier note about build", null),
+    ];
+
+    // 1. Must NOT clear a new pending message whose text is a substring of an older pre-send entry
+    const freshShort = markPendingQueued(
+      [createPendingMessage("pane-1", "hello", initial, 10_000, "p-hello")],
+      "p-hello",
+      10_050,
+    );
+    expect(reconcilePendingMessages(freshShort, "pane-1", initial, 10_500).map((m) => m.id)).toEqual([
+      "p-hello",
+    ]);
+
+    const freshNullAt = markPendingQueued(
+      [createPendingMessage("pane-1", "about build", initial, 10_000, "p-null")],
+      "p-null",
+      10_050,
+    );
+    expect(
+      reconcilePendingMessages(freshNullAt, "pane-1", initial, 10_500).map((m) => m.id),
+    ).toEqual(["p-null"]);
+
+    // 2. Failed pending messages stay strict even when their text appears as a substring of a merged turn
+    const p1 = markPendingQueued(
+      [createPendingMessage("pane-1", "First item", initial, 10_000, "p1")],
+      "p1",
+      10_050,
+    )[0]!;
+    const pFailed = markPendingFailed(
+      [createPendingMessage("pane-1", "Second item", initial, 10_100, "p-fail")],
+      "p-fail",
+      "409 conflict",
+    )[0]!;
+    const mergedWithFailed: ChatEntry[] = [
+      ...initial,
+      userEntry("u3", "First item\nSecond item", 10_300),
+    ];
+    const afterFailed = reconcilePendingMessages([p1, pFailed], "pane-1", mergedWithFailed, 10_500);
+    expect(afterFailed.map((m) => m.id)).toEqual(["p-fail"]);
+    expect(afterFailed[0]?.state).toBe("failed");
+
+    // 3. Merged turn with null timestamp reconciles both queued messages
+    const pA = markPendingQueued(
+      [createPendingMessage("pane-1", "Alpha step", initial, 10_000, "pA")],
+      "pA",
+      10_050,
+    )[0]!;
+    const pB = markPendingQueued(
+      [createPendingMessage("pane-1", "Beta step", initial, 10_100, "pB")],
+      "pB",
+      10_150,
+    )[0]!;
+    const mergedNullAt: ChatEntry[] = [
+      ...initial,
+      userEntry("u4", "Alpha step\nBeta step", null),
+    ];
+    expect(reconcilePendingMessages([pA, pB], "pane-1", mergedNullAt, 10_500)).toEqual([]);
+
+    // 4. Two identical queued messages coalesced into "continue\ncontinue" both reconcile
+    const dup1 = markPendingQueued(
+      [createPendingMessage("pane-1", "continue", initial, 10_000, "d1")],
+      "d1",
+      10_050,
+    )[0]!;
+    const dup2 = markPendingQueued(
+      [createPendingMessage("pane-1", "continue", initial, 10_100, "d2")],
+      "d2",
+      10_150,
+    )[0]!;
+    const mergedDups: ChatEntry[] = [
+      ...initial,
+      userEntry("u5", "continue\ncontinue", 10_300),
+    ];
+    expect(reconcilePendingMessages([dup1, dup2], "pane-1", mergedDups, 10_500)).toEqual([]);
+  });
 });

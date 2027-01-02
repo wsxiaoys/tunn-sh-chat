@@ -275,9 +275,32 @@ export function reconcilePendingMessages(
       }
     }
 
+    // 3b. Merged-turn match: when an agent coalesces two queued prompts into a single
+    //     combined user transcript entry, the first pending message consumes that entry;
+    //     reconcile remaining non-failed messages contained inside a strictly longer
+    //     recent user entry while respecting baseline/timestamp bounds.
+    if (matchedIndex === -1 && want.length > 0) {
+      const scanStart = Math.min(msg.baselineUserCount, tailStart);
+      for (let i = scanStart; i < userEntries.length; i++) {
+        const entry = userEntries[i]!;
+        const timeOk =
+          entry.at !== null
+            ? entry.at >= msg.sentAt - CLOCK_SKEW_GRACE_MS
+            : consumed.has(i) || (ignored !== null && ignored.has(entry.id));
+        if (i < msg.baselineUserCount && !timeOk) continue;
+        const entryNorm = normalizeText(entry.text);
+        if (entryNorm.length > want.length && entryNorm.includes(want)) {
+          matchedIndex = i;
+          break;
+        }
+      }
+    }
+
     if (matchedIndex !== -1) {
-      consumed.add(matchedIndex);
-      consumedIds.push(userEntries[matchedIndex]!.id);
+      if (!consumed.has(matchedIndex)) {
+        consumed.add(matchedIndex);
+        consumedIds.push(userEntries[matchedIndex]!.id);
+      }
       continue;
     }
 

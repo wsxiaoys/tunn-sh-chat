@@ -380,23 +380,30 @@ const StandaloneEntry = React.memo(
 
 function PendingUserMessage({
   message,
+  isDraftConflict = false,
   onRetry,
   onDismiss,
 }: {
   message: PendingMessage;
+  isDraftConflict?: boolean;
   onRetry?: (id: string) => void;
   onDismiss?: (id: string) => void;
 }) {
+  const conflictOwned = isDraftConflict && message.state === "failed";
+  const visualState = conflictOwned ? "conflict" : message.state;
   return (
-    <div className={`msg-user-row pending state-${message.state}`}>
+    <div className={`msg-user-row pending state-${visualState}`}>
       <div className="msg-user-pending-wrap">
-        <div className={`msg-user pending-${message.state}`}>
+        <div className={`msg-user pending-${visualState}`}>
           <div className="msg-user-text">{message.text}</div>
         </div>
         <div className="pending-meta" role="status" aria-live="polite">
           {message.state === "sending" && <span className="pending-status">Sending…</span>}
           {message.state === "queued" && <span className="pending-status sent">Sent</span>}
-          {message.state === "failed" && (
+          {conflictOwned && (
+            <span className="pending-status">Waiting for terminal draft</span>
+          )}
+          {message.state === "failed" && !conflictOwned && (
             <>
               <span className="pending-error-text">
                 {message.error || "Failed to send"}
@@ -467,6 +474,7 @@ export function TimelineList({
   embed = false,
   scrollContainerRef,
   pendingMessages = [],
+  draftConflictPendingId = null,
   onRetryPending,
   onDismissPending,
   hasMoreBefore = false,
@@ -487,6 +495,7 @@ export function TimelineList({
   embed?: boolean;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
   pendingMessages?: readonly PendingMessage[];
+  draftConflictPendingId?: string | null;
   onRetryPending?: (id: string) => void;
   onDismissPending?: (id: string) => void;
   hasMoreBefore?: boolean;
@@ -646,10 +655,11 @@ export function TimelineList({
         </div>
       ) : null}
 
-      {visible.map((block) =>
-        block.kind === "work" ? (
+      {visible.map((block) => {
+        const scopedKey = `${paneId ?? ""}:${conversation ?? ""}:${block.key}`;
+        return block.kind === "work" ? (
           <WorkGroup
-            key={block.key}
+            key={scopedKey}
             entries={block.entries}
             active={block.active}
             cwd={cwd}
@@ -660,7 +670,7 @@ export function TimelineList({
           />
         ) : (
           <StandaloneEntry
-            key={block.key}
+            key={scopedKey}
             entry={block.entry}
             cwd={cwd}
             paneId={paneId}
@@ -670,8 +680,8 @@ export function TimelineList({
             nowMs={nowMs}
             nowTick={nowTick}
           />
-        ),
-      )}
+        );
+      })}
 
       {showLiveRecap && cleanRecap && (
         <div className="note-recap">
@@ -684,6 +694,7 @@ export function TimelineList({
         <PendingUserMessage
           key={msg.id}
           message={msg}
+          isDraftConflict={Boolean(draftConflictPendingId && msg.id === draftConflictPendingId)}
           onRetry={onRetryPending}
           onDismiss={onDismissPending}
         />

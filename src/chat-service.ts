@@ -1293,19 +1293,156 @@ function mergeRecordedRuns(prev?: ChatRuns, delta?: ChatRuns): ChatRuns | undefi
   });
 }
 
-function mergeLiveRuns(
+const AGY_EFFORT_LEVELS = new Set([
+  "none",
+  "minimal",
+  "extra-low",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+const AGY_FOOTER_RULE_RE = /^─{8,}$/;
+const AGY_FOOTER_KEYS_RE = /^ *(?:Keyboard: |↑\/↓ Navigate\b|enter Submit\b)/;
+const AGY_FOOTER_HINTS = [
+  "? for shortcuts",
+  "esc to cancel",
+  "Press up to edit queued messages",
+];
+const MODELS_WARM_RETRY_MS = 15_000;
+
+function isAgyFooterHint(words = ""): boolean {
+  const begins = words.replace(/(?:…|\.{3})$/, "");
+  return begins.length > 6 && AGY_FOOTER_HINTS.some((hint) => hint.startsWith(begins));
+}
+
+function extractAgyFooterRight(screen: string): string | null {
+  if (!screen) return null;
+  const normalized = normalizeAgyDialogHints(screen);
+  const lines = Bun.stripANSI(normalized)
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd());
+  const over = lines.findLastIndex(
+    (line) => AGY_FOOTER_RULE_RE.test(line) || AGY_FOOTER_KEYS_RE.test(line),
+  );
+  if (over < 0) return null;
+  const below = lines.slice(over + 1).filter((line) => line.trim().length > 0);
+  if (below.length === 0 || below.length > 3) return null;
+  const rows = below.map((line) => line.split(/ {2,}/));
+  const matchedRow =
+    rows.findLast((parts) => isAgyFooterHint(parts.find(Boolean))) ??
+    rows.slice(0, 1).find(([left]) => left === "");
+  const right = matchedRow?.at(-1)?.trim() ?? null;
+  return right && right.length > 0 ? right : null;
+}
+
+export function readAgyNoEffortFooterModel(
+  screen: string,
+  models: readonly ModelChoiceItem[],
+): { model: { id: string; name: string }; effort: null } | null {
+  if (!screen || models.length === 0) return null;
+  const right = extractAgyFooterRight(screen);
+  if (!right) return null;
+  const stripped = right.replace(/^[a-z][a-z-]* · /, "").trim();
+  if (!stripped) return null;
+
+  const sorted = [...models].sort((a, b) => b.name.length - a.name.length);
+  for (const candidate of sorted) {
+    const name = candidate.name.trim();
+    if (!name) continue;
+    if (stripped === name) {
+      return { model: { id: candidate.id, name: candidate.name }, effort: null };
+    }
+    if (stripped.startsWith(`${name} · `)) {
+      const after = stripped.slice(name.length + 3).trim();
+      const nextToken = after.split(/[ ·]/, 1)[0]?.toLowerCase() ?? "";
+      if (AGY_EFFORT_LEVELS.has(nextToken)) {
+        return null;
+      }
+      return { model: { id: candidate.id, name: candidate.name }, effort: null };
+    }
+    if (stripped.startsWith(`${name} `)) {
+      return { model: { id: candidate.id, name: candidate.name }, effort: null };
+    }
+  }
+  return null;
+}
+
+function readLiveScreenRunsOnly(agent: Agent | undefined, normScreen: string): Runs | undefined {
+  if (!agent?.runs || !normScreen) return undefined;
+  try {
+    return agent.runs(normScreen, {} as Runs);
+  } catch {
+    return undefined;
+  }
+}
+
+function modelRunsKey(runs?: ChatRuns): string | null {
+  if (!runs?.model) return null;
+  return `${runs.model.id.toLowerCase()}|${runs.model.name.toLowerCase()}|${(runs.effort ?? "").toLowerCase()}`;
+}
+
+function sameModelChoice(
+  a: ChatRuns | undefined,
+  b: { model: { id: string; name: string }; effort: string | null },
+  models?: readonly ModelChoiceItem[],
+): boolean {
+  if (!a?.model) return false;
+  const aListed = models && models.length > 0 ? listedAs(models, a as Runs) : undefined;
+  const bListed =
+    models && models.length > 0
+      ? listedAs(models, { model: b.model, effort: b.effort } as Runs)
+      : undefined;
+  const sameModel =
+    aListed && bListed
+      ? aListed.id === bListed.id
+      : a.model.id.toLowerCase() === b.model.id.toLowerCase() ||
+        a.model.name.toLowerCase() === b.model.name.toLowerCase();
+  const sameEffort = (a.effort ?? null) === (b.effort ?? null);
+  return sameModel && sameEffort;
+}
+
+export function mergeLiveRuns(
   agent: Agent | undefined,
   screen: string,
   recorded?: ChatRuns,
+  models?: readonly ModelChoiceItem[],
 ): ChatRuns | undefined {
   if (!agent?.runs || !screen) {
     return extractRuns(recorded);
   }
+  const normScreen = normalizeScreenForAgent(agent, screen);
   let live: Runs | undefined;
-  try {
-    live = agent.runs(normalizeScreenForAgent(agent, screen), (recorded ?? {}) as Runs);
-  } catch {
-    return extractRuns(recorded);
+  if (agent.id === "agy") {
+    const screenOnly = readLiveScreenRunsOnly(agent, normScreen);
+    if (screenOnly?.model) {
+      live = screenOnly;
+    } else {
+      const noEffort =
+        models && models.length > 0
+          ? readAgyNoEffortFooterModel(normScreen, models)
+          : null;
+      if (noEffort) {
+        live = {
+          ...(screenOnly ?? {}),
+          model: noEffort.model,
+          effort: null,
+        };
+      } else {
+        try {
+          live = agent.runs(normScreen, (recorded ?? {}) as Runs);
+        } catch {
+          return extractRuns(recorded);
+        }
+      }
+    }
+  } else {
+    try {
+      live = agent.runs(normScreen, (recorded ?? {}) as Runs);
+    } catch {
+      return extractRuns(recorded);
+    }
   }
   if (!live || typeof live !== "object") {
     return extractRuns(recorded);
@@ -1493,6 +1630,19 @@ export class ChatService {
   readonly #sentAtByTab = new Map<string, number>();
   readonly #lastInterruptAtByTab = new Map<string, number>();
   readonly #recordMeta = new Map<string, CachedRecordMeta>();
+  readonly #tabInputLocks = new Map<string, Promise<unknown>>();
+  readonly #modelsCache = new Map<string, ModelChoiceItem[]>();
+  readonly #modelsWarmInFlight = new Map<string, Promise<ModelChoiceItem[] | null>>();
+  readonly #modelsWarmFailedAt = new Map<string, number>();
+  readonly #confirmedModelByTab = new Map<
+    string,
+    {
+      conversation: string | null;
+      model: { id: string; name: string };
+      effort: string | null;
+      baselineRecordedKey: string | null;
+    }
+  >();
 
   constructor(muxer: MuxerClientLike, options: ChatServiceOptions = {}) {
     this.#muxer = muxer;
@@ -1657,7 +1807,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       return {
         pane: basePane(false, status),
         from: "none",
@@ -1685,7 +1835,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       return {
         pane: basePane(false, status),
         from: "none",
@@ -1714,11 +1864,12 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const freshConv = resolvedConversation(resolved);
+      const liveRuns = await this.#resolveRuns(tab.id, freshConv, agent, screen, undefined);
       return {
         pane: basePane(false, status),
         from: "record",
-        conversation: resolvedConversation(resolved),
+        conversation: freshConv,
         fresh: true,
         before: null,
         after: null,
@@ -1741,7 +1892,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       return {
         pane: basePane(false, status),
         from: "none",
@@ -1792,7 +1943,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       return {
         pane: basePane(false, status),
         from: "none",
@@ -1847,7 +1998,7 @@ export class ChatService {
       nowMs,
     });
     const suggestion = extractSuggestion(agent, screen, status);
-    const mergedRuns = mergeLiveRuns(agent, screen, recordedRuns);
+    const mergedRuns = await this.#resolveRuns(tab.id, conversation, agent, screen, recordedRuns);
 
     return {
       pane: basePane(true, status),
@@ -1918,7 +2069,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       const reason = !info
         ? "no_agent"
         : isRemoteTab(agent, tab)
@@ -1960,13 +2111,14 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const freshConv = resolvedConversation(resolved);
+      const liveRuns = await this.#resolveRuns(tab.id, freshConv, agent, screen, undefined);
       return {
         chat: {
           pane: basePane(false, status),
           from: resolved.kind === "fresh" ? "record" : "none",
           ...(resolved.kind === "none" ? { reason: "no_transcript" } : {}),
-          conversation: resolvedConversation(resolved),
+          conversation: freshConv,
           fresh: true,
           before: null,
           after: null,
@@ -2020,7 +2172,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const mergedRuns = mergeLiveRuns(agent, screen, cachedMeta.runs);
+      const mergedRuns = await this.#resolveRuns(tab.id, conversation, agent, screen, cachedMeta.runs);
       return {
         chat: {
           pane: basePane(true, status),
@@ -2077,7 +2229,7 @@ export class ChatService {
         nowMs,
       });
       const suggestion = extractSuggestion(agent, screen, status);
-      const liveRuns = mergeLiveRuns(agent, screen, undefined);
+      const liveRuns = await this.#resolveRuns(tab.id, null, agent, screen, undefined);
       return {
         chat: {
           pane: basePane(false, status),
@@ -2139,7 +2291,7 @@ export class ChatService {
       nowMs,
     });
     const suggestion = extractSuggestion(agent, screen, status);
-    const mergedRuns = mergeLiveRuns(agent, screen, recordedRuns);
+    const mergedRuns = await this.#resolveRuns(tab.id, conversation, agent, screen, recordedRuns);
 
     return {
       chat: {
@@ -2456,9 +2608,15 @@ export class ChatService {
       listed = null;
     }
 
+    const normalizedModels = Array.isArray(listed) ? listed : [];
+    if (normalizedModels.length > 0) {
+      this.#modelsCache.set(agent.id, normalizedModels);
+      this.#modelsWarmFailedAt.delete(agent.id);
+    }
+
     return {
       supported: true,
-      models: Array.isArray(listed) ? listed : [],
+      models: normalizedModels,
       ...(agent.models.keeps ? { keeps: true } : {}),
     };
   }
@@ -2476,6 +2634,7 @@ export class ChatService {
       throw new ChatServiceError(400, "Provide exactly one of `model` or `effort`.");
     }
 
+    return this.#withTabInputLock(tabId, async () => {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
@@ -2559,6 +2718,33 @@ export class ChatService {
       );
     }
 
+    if (agent.input && screen.trim().length > 0) {
+      let inputState: "empty" | "draft" | null = null;
+      try {
+        inputState = agent.input(normalizeScreenForAgent(agent, screen));
+      } catch {
+        inputState = null;
+      }
+      if (inputState === "draft") {
+        const existingDraft = this.#readDraftText(agent, screen);
+        throw new ChatServiceError(
+          409,
+          "Cannot switch model while unsent draft text is in the terminal prompt.",
+          {
+            code: "draft",
+            ...(existingDraft ? { draft: existingDraft } : {}),
+          },
+        );
+      }
+      if (inputState === null) {
+        throw new ChatServiceError(
+          409,
+          "Terminal prompt is not ready to switch model or effort.",
+          { code: "no_input" },
+        );
+      }
+    }
+
     let models: ModelChoiceItem[] | null = null;
     try {
       models = await agent.models.list();
@@ -2568,6 +2754,8 @@ export class ChatService {
     if (!models || models.length === 0) {
       throw new ChatServiceError(502, "Model list is currently unavailable for this agent.");
     }
+    this.#modelsCache.set(agent.id, models);
+    this.#modelsWarmFailedAt.delete(agent.id);
 
     // Resolve current runs from active transcript merged with live screen readout
     let recordedRuns: ChatRuns | undefined;
@@ -2575,7 +2763,7 @@ export class ChatService {
       const stretch = await agent.records.read(resolvedRecordPath).catch(() => null);
       recordedRuns = extractRuns(stretch?.runs);
     }
-    const currentRuns = mergeLiveRuns(agent, screen, recordedRuns);
+    const currentRuns = await this.#resolveRuns(tabId, actualConv, agent, screen, recordedRuns);
 
     let chosenModel: ModelChoiceItem | undefined;
     if (requestedModel) {
@@ -2684,13 +2872,22 @@ export class ChatService {
         };
       }
     }
-    const nextRuns = mergeLiveRuns(agent, latestScreen, baseRuns);
+    const nextRuns = mergeLiveRuns(agent, latestScreen, baseRuns, models);
+    if (confirmed && nextRuns?.model) {
+      this.#confirmedModelByTab.set(tabId, {
+        conversation: actualConv,
+        model: nextRuns.model,
+        effort: nextRuns.effort ?? null,
+        baselineRecordedKey: modelRunsKey(recordedRuns),
+      });
+    }
 
     return {
       ok: true,
       confirmed,
       ...(nextRuns ? { runs: nextRuns } : {}),
     };
+    });
   }
 
   async uploadFile(tabId: string, rawName: string, data: Uint8Array): Promise<UploadResponse> {
@@ -2750,6 +2947,7 @@ export class ChatService {
       throw new ChatServiceError(400, "Message text cannot be empty");
     }
 
+    return this.#withTabInputLock(tabId, async () => {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
@@ -3199,9 +3397,11 @@ export class ChatService {
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    });
   }
 
   async readNow(tabId: string, req: ReadNowRequest = {}): Promise<ReadNowResponse> {
+    return this.#withTabInputLock(tabId, async () => {
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
@@ -3284,9 +3484,11 @@ export class ChatService {
 
     await this.#sendKeySpec(tabId, keySpec);
     return { ok: true, triggered: true };
+    });
   }
 
   async sendAction(tabId: string, action: ActionRequest): Promise<ActionResponse> {
+    return this.#withTabInputLock(tabId, async () => {
     if (action.interrupt) {
       await this.#interruptTab(tabId, action.conversation);
       return { ok: true };
@@ -3356,6 +3558,121 @@ export class ChatService {
     } catch (error) {
       throw this.#mapMuxerError(error);
     }
+    });
+  }
+
+  async #withTabInputLock<T>(tabId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#tabInputLocks.get(tabId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate, () => gate);
+    this.#tabInputLocks.set(tabId, tail);
+
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#tabInputLocks.get(tabId) === tail) {
+        this.#tabInputLocks.delete(tabId);
+      }
+    }
+  }
+
+  async #getModelsForRuns(
+    agent: Agent | undefined,
+    screen: string,
+  ): Promise<readonly ModelChoiceItem[]> {
+    if (!agent?.models) return [];
+    const cached = this.#modelsCache.get(agent.id);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+    if (agent.id !== "agy" || screen.trim().length === 0) {
+      return [];
+    }
+    // Only opportunistically warm when agy screen did not already yield `name · level`
+    const normScreen = normalizeScreenForAgent(agent, screen);
+    if (readLiveScreenRunsOnly(agent, normScreen)?.model) {
+      return [];
+    }
+    const nowMs = this.#now().getTime();
+    const failedAt = this.#modelsWarmFailedAt.get(agent.id);
+    if (failedAt !== undefined && nowMs - failedAt < MODELS_WARM_RETRY_MS) {
+      return [];
+    }
+    let inflight = this.#modelsWarmInFlight.get(agent.id);
+    if (!inflight) {
+      inflight = Promise.resolve()
+        .then(() => agent.models!.list())
+        .catch(() => null)
+        .finally(() => {
+          this.#modelsWarmInFlight.delete(agent.id);
+        });
+      this.#modelsWarmInFlight.set(agent.id, inflight);
+    }
+    const listed = await inflight;
+    if (Array.isArray(listed) && listed.length > 0) {
+      this.#modelsCache.set(agent.id, listed);
+      this.#modelsWarmFailedAt.delete(agent.id);
+      return listed;
+    }
+    this.#modelsWarmFailedAt.set(agent.id, this.#now().getTime());
+    return [];
+  }
+
+  async #resolveRuns(
+    tabId: string,
+    conversation: string | null,
+    agent: Agent | undefined,
+    screen: string,
+    recordedRuns?: ChatRuns,
+  ): Promise<ChatRuns | undefined> {
+    const models = await this.#getModelsForRuns(agent, screen);
+    const merged = mergeLiveRuns(agent, screen, recordedRuns, models);
+    const saved = this.#confirmedModelByTab.get(tabId);
+    if (!saved) return merged;
+
+    if (saved.conversation !== conversation) {
+      this.#confirmedModelByTab.delete(tabId);
+      return merged;
+    }
+
+    let hasLiveScreenModel = false;
+    if (agent?.runs && screen) {
+      const normScreen = normalizeScreenForAgent(agent, screen);
+      const screenOnly = readLiveScreenRunsOnly(agent, normScreen);
+      hasLiveScreenModel =
+        Boolean(screenOnly?.model) ||
+        (agent.id === "agy" &&
+          models.length > 0 &&
+          readAgyNoEffortFooterModel(normScreen, models) !== null);
+    }
+
+    if (hasLiveScreenModel) {
+      if (!sameModelChoice(merged, saved, models)) {
+        this.#confirmedModelByTab.delete(tabId);
+      }
+      return merged;
+    }
+
+    const recKey = modelRunsKey(recordedRuns);
+    if (
+      recKey !== null &&
+      recKey !== saved.baselineRecordedKey &&
+      !sameModelChoice(recordedRuns, saved, models)
+    ) {
+      this.#confirmedModelByTab.delete(tabId);
+      return merged;
+    }
+
+    return extractRuns({
+      ...(merged ?? {}),
+      model: saved.model,
+      effort: saved.effort,
+    });
   }
 
   #buildPaneSummary(
@@ -4026,11 +4343,22 @@ export class ChatService {
       const liveTab = liveById.get(tabId);
       if (!liveTab || cached.cwd !== liveTab.cwd || cached.pid !== pidOf(liveTab)) {
         this.#cache.delete(tabId);
+        this.#confirmedModelByTab.delete(tabId);
       }
     }
     for (const tabId of this.#lastInterruptAtByTab.keys()) {
       if (!liveById.has(tabId)) {
         this.#lastInterruptAtByTab.delete(tabId);
+      }
+    }
+    for (const tabId of this.#tabInputLocks.keys()) {
+      if (!liveById.has(tabId)) {
+        this.#tabInputLocks.delete(tabId);
+      }
+    }
+    for (const tabId of this.#confirmedModelByTab.keys()) {
+      if (!liveById.has(tabId)) {
+        this.#confirmedModelByTab.delete(tabId);
       }
     }
     return new Set(liveById.keys());
