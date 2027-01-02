@@ -879,6 +879,10 @@ button, input, textarea {
   border-color: color-mix(in srgb, var(--blocked) 34%, var(--bubble-line));
 }
 
+.msg-user.pending-conflict {
+  opacity: 0.86;
+}
+
 .pending-meta {
   display: inline-flex;
   align-items: center;

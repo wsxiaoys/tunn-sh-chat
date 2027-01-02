@@ -114,6 +114,28 @@ export function paneAgentCacheKey(
   return `${paneId}:${agentId ?? ""}`;
 }
 
+export function resolveDismissDraftConflict(params: {
+  conflict: DraftConflictState | null;
+  pendingMessages: readonly PendingMessage[];
+  currentDraft: string;
+}): {
+  nextPending: PendingMessage[];
+  restoredDraft: string | null;
+} {
+  const { conflict, pendingMessages, currentDraft } = params;
+  if (!conflict) {
+    return { nextPending: [...pendingMessages], restoredDraft: null };
+  }
+  const nextPending = conflict.pendingId
+    ? dismissPendingMessage(pendingMessages, conflict.pendingId)
+    : [...pendingMessages];
+  const restoredDraft =
+    currentDraft.trim().length === 0 && conflict.text.length > 0
+      ? conflict.text
+      : null;
+  return { nextPending, restoredDraft };
+}
+
 function parseRoute(): ParsedRoute {
   return parseRouteFromLocation({
     pathname: window.location.pathname,
@@ -292,6 +314,9 @@ export function App() {
   const [draft, setDraft] = useState(() =>
     route.paneId ? readStoredDraft(route.paneId, draftsRef.current) : "",
   );
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const sendTickGuardRef = useRef<{ paneId: string; text: string } | null>(null);
   const [activeHelper, setActiveHelper] = useState<ChatTask | null>(null);
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
   const [actionBusyPaneId, setActionBusyPaneId] = useState<string | null>(null);
@@ -335,7 +360,10 @@ export function App() {
     setModelError(null);
     setShowJump(false);
     setHasNewOutput(false);
-    setDraft(nextId ? readStoredDraft(nextId, draftsRef.current) : "");
+    const nextDraft = nextId ? readStoredDraft(nextId, draftsRef.current) : "";
+    draftRef.current = nextDraft;
+    sendTickGuardRef.current = null;
+    setDraft(nextDraft);
   }
 
   const modelBusy = Boolean(route.paneId) && modelBusyPaneId === route.paneId;
@@ -513,8 +541,14 @@ export function App() {
     }
   }, [route.paneId, chatCache]);
 
+  useLayoutEffect(() => {
+    sendTickGuardRef.current = null;
+  }, [draft, route.paneId, pendingMessages]);
+
   const handleDraftChange = useCallback(
     (next: string) => {
+      draftRef.current = next;
+      sendTickGuardRef.current = null;
       setDraft(next);
       setActionError(null);
       if (route.paneId) {
@@ -1239,15 +1273,24 @@ export function App() {
   );
 
   const handleSend = (overrideText?: string) => {
-    if (!route.paneId) return;
-    const text = (overrideText ?? draft).trim();
-    if (!text) return;
-
     const paneId = route.paneId;
+    if (!paneId) return;
+    const text = (overrideText ?? draftRef.current).trim();
+    if (!text) return;
+    if (
+      sendTickGuardRef.current &&
+      sendTickGuardRef.current.paneId === paneId &&
+      sendTickGuardRef.current.text === text
+    ) {
+      return;
+    }
+    sendTickGuardRef.current = { paneId, text };
+
     const entries = chat?.pane.id === paneId ? chat.entries : [];
     const conversation = chat?.pane.id === paneId ? chat.conversation : null;
     const pending = createPendingMessage(paneId, text, entries);
 
+    draftRef.current = "";
     setDraft("");
     writeStoredDraft(paneId, "", draftsRef.current);
     setActionError(null);
@@ -1311,6 +1354,22 @@ export function App() {
     setDraftConflict((prev) => (prev?.pendingId === pendingId ? null : prev));
     setPendingMessages((prev) => dismissPendingMessage(prev, pendingId));
   }, []);
+
+  const handleDismissDraftConflict = useCallback(() => {
+    const conflict = draftConflict;
+    if (!conflict) return;
+    setDraftConflict(null);
+    if (conflict.pendingId) {
+      setPendingMessages((prev) => dismissPendingMessage(prev, conflict.pendingId!));
+    }
+    const paneId = route.paneId;
+    if (paneId && draftRef.current.trim().length === 0 && conflict.text.length > 0) {
+      draftRef.current = conflict.text;
+      sendTickGuardRef.current = null;
+      setDraft(conflict.text);
+      writeStoredDraft(paneId, conflict.text, draftsRef.current);
+    }
+  }, [draftConflict, route.paneId]);
 
   const handleReadNow = useCallback(async () => {
     const targetPaneId = route.paneId;
@@ -1709,6 +1768,7 @@ export function App() {
               >
                 {hasTimelineContent ? (
                   <TimelineList
+                    key={route.paneId ?? "none"}
                     entries={chat?.entries ?? []}
                     status={activePane?.status ?? "idle"}
                     statusMsg={activePane?.status_msg}
@@ -1718,6 +1778,7 @@ export function App() {
                     embed={route.embed}
                     scrollContainerRef={timelineRef}
                     pendingMessages={activePending}
+                    draftConflictPendingId={draftConflict?.pendingId ?? null}
                     onRetryPending={handleRetryPending}
                     onDismissPending={handleDismissPending}
                     hasMoreBefore={Boolean(chat?.before)}
@@ -1742,16 +1803,19 @@ export function App() {
               />
             </div>
 
-            {chat?.goal && <GoalStrip goal={chat.goal} />}
+            {chat?.goal && <GoalStrip key={route.paneId ?? "none"} goal={chat.goal} />}
 
             {chat?.pages && chat.pages.length > 0 && (
-              <PagesStrip pages={chat.pages} embed={route.embed} />
+              <PagesStrip key={route.paneId ?? "none"} pages={chat.pages} embed={route.embed} />
             )}
 
-            {chat?.plan && chat.plan.steps.length > 0 && <PlanStrip plan={chat.plan} />}
+            {chat?.plan && chat.plan.steps.length > 0 && (
+              <PlanStrip key={route.paneId ?? "none"} plan={chat.plan} />
+            )}
 
             {visibleStripTasks.length > 0 && (
               <TasksStrip
+                key={route.paneId ?? "none"}
                 tasks={visibleStripTasks}
                 onInspectHelper={(task) => {
                   blurFocusedComposerInput(document.activeElement);
@@ -1762,6 +1826,7 @@ export function App() {
 
             {chat?.question && (
               <QuestionBar
+                key={route.paneId ?? "none"}
                 question={chat.question}
                 busy={actionBusy}
                 embed={route.embed}
@@ -1812,7 +1877,7 @@ export function App() {
               onInterrupt={() => void handleAction({ interrupt: true })}
               onReadNow={() => void handleReadNow()}
               onOverrideDraft={handleOverrideDraft}
-              onDismissDraftConflict={() => setDraftConflict(null)}
+              onDismissDraftConflict={handleDismissDraftConflict}
               onSelectModel={(model) => handleChangeModel({ model })}
               onSelectEffort={(effort) => handleChangeModel({ effort })}
               onClearModelError={() => setModelError(null)}

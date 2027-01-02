@@ -1110,7 +1110,19 @@ describe("ChatService live agent.runs(screen, recorded) merge and model switchin
       },
       async getScreen(tabId) {
         if (tabId === "p-idle") {
-          if (screenStep === 0) return { id: tabId, ansi: true, screen: "▝▜██▀  Sonnet 4.6 with medium effort · Pro" };
+          if (screenStep === 0) {
+            return {
+              id: tabId,
+              ansi: true,
+              screen: [
+                "▝▜██▀  Sonnet 4.6 with medium effort · Pro",
+                "────────────────────────────────────────────────────────────────────────────────",
+                "❯ ",
+                "────────────────────────────────────────────────────────────────────────────────",
+                "  ? for shortcuts",
+              ].join("\n"),
+            };
+          }
           if (screenStep === 1) return { id: tabId, ansi: true, screen: confirmScreen };
           return { id: tabId, ansi: true, screen: doneScreen };
         }

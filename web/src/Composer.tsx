@@ -23,13 +23,42 @@ import { extractCommandQuery, filterSlashCommands } from "./slash-commands.ts";
 import { SlashMenu } from "./SlashMenu.tsx";
 import { formatDuration, formatTokens } from "./work-groups.ts";
 
-interface ComposerAttachment {
+export interface ComposerAttachment {
   id: string;
   name: string;
   status: "uploading" | "ready" | "error";
   reference?: string;
   size?: number;
   error?: string;
+}
+
+export type PaneAttachmentsMap = Readonly<Record<string, readonly ComposerAttachment[]>>;
+
+const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = [];
+
+export function getPaneAttachments(
+  map: PaneAttachmentsMap,
+  paneId: string | null,
+): readonly ComposerAttachment[] {
+  if (!paneId) return EMPTY_ATTACHMENTS;
+  return map[paneId] ?? EMPTY_ATTACHMENTS;
+}
+
+export function updatePaneAttachmentsMap(
+  prev: PaneAttachmentsMap,
+  paneId: string,
+  updater: (current: readonly ComposerAttachment[]) => ComposerAttachment[],
+): PaneAttachmentsMap {
+  const current = prev[paneId] ?? EMPTY_ATTACHMENTS;
+  const next = updater(current);
+  if (next === current) return prev;
+  if (next.length === 0) {
+    if (!(paneId in prev)) return prev;
+    const copy = { ...prev };
+    delete copy[paneId];
+    return copy;
+  }
+  return { ...prev, [paneId]: next };
 }
 
 const MIME_EXTENSIONS: Record<string, string> = {
@@ -205,6 +234,8 @@ export function Composer({
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
+  const mountedRef = useRef(true);
+  const submittedThisTickRef = useRef(false);
   const paneIdRef = useRef<string | null>(paneId);
   paneIdRef.current = paneId;
   const draftRef = useRef(draft);
@@ -214,8 +245,28 @@ export function Composer({
   const [dismissedDraft, setDismissedDraft] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [popoverSpaceAbove, setPopoverSpaceAbove] = useState<number | null>(null);
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [attachmentsByPane, setAttachmentsByPane] = useState<PaneAttachmentsMap>({});
   const [dragging, setDragging] = useState(false);
+
+  const attachments = getPaneAttachments(attachmentsByPane, paneId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    submittedThisTickRef.current = false;
+  }, [draft, attachments, paneId]);
+
+  const updatePaneAttachments = (
+    targetPaneId: string,
+    updater: (prev: readonly ComposerAttachment[]) => ComposerAttachment[],
+  ) => {
+    setAttachmentsByPane((prev) => updatePaneAttachmentsMap(prev, targetPaneId, updater));
+  };
 
   const isWorking = status === "working";
   const hasDraft = draft.trim().length > 0;
@@ -266,7 +317,6 @@ export function Composer({
   useEffect(() => {
     setDismissedDraft(null);
     setModelMenuOpen(false);
-    setAttachments([]);
     dragDepthRef.current = 0;
     setDragging(false);
   }, [paneId]);
@@ -393,7 +443,7 @@ export function Composer({
     for (const file of files) {
       const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const name = inferAttachmentName(file);
-      setAttachments((prev) => [...prev, { id, name, status: "uploading" }]);
+      updatePaneAttachments(targetPaneId, (prev) => [...prev, { id, name, status: "uploading" }]);
 
       void (async () => {
         try {
@@ -407,10 +457,10 @@ export function Composer({
               body: file,
             },
           );
-          if (paneIdRef.current !== targetPaneId) return;
+          if (!mountedRef.current) return;
           if (!res.ok) {
             const err = (await res.json().catch(() => ({}))) as { error?: string };
-            setAttachments((prev) =>
+            updatePaneAttachments(targetPaneId, (prev) =>
               prev.map((item) =>
                 item.id === id
                   ? {
@@ -424,8 +474,8 @@ export function Composer({
             return;
           }
           const data = (await res.json()) as UploadResponse;
-          if (paneIdRef.current !== targetPaneId) return;
-          setAttachments((prev) =>
+          if (!mountedRef.current) return;
+          updatePaneAttachments(targetPaneId, (prev) =>
             prev.map((item) =>
               item.id === id
                 ? {
@@ -439,9 +489,9 @@ export function Composer({
             ),
           );
         } catch (error) {
-          if (paneIdRef.current !== targetPaneId) return;
+          if (!mountedRef.current) return;
           const message = error instanceof Error ? error.message : "Upload failed";
-          setAttachments((prev) =>
+          updatePaneAttachments(targetPaneId, (prev) =>
             prev.map((item) =>
               item.id === id ? { ...item, status: "error", error: message } : item,
             ),
@@ -452,14 +502,17 @@ export function Composer({
   };
 
   const removeAttachment = (id: string) => {
-    setAttachments((prev) => prev.filter((item) => item.id !== id));
+    const targetPaneId = paneIdRef.current;
+    if (!targetPaneId) return;
+    updatePaneAttachments(targetPaneId, (prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleSubmit = () => {
-    if (!canSend) return;
+    if (!canSend || !paneId || submittedThisTickRef.current) return;
     const composed = composeMessageWithAttachments(draft, readyReferences);
     if (!composed) return;
-    setAttachments([]);
+    submittedThisTickRef.current = true;
+    updatePaneAttachments(paneId, () => []);
     onSend(composed);
   };
 
