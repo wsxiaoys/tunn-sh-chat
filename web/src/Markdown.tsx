@@ -1,5 +1,5 @@
-import { marked, type Token, type Tokens } from "marked";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import type { Token, Tokens } from "marked";
+import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "./copy.ts";
 import {
   CautionIcon,
@@ -11,8 +11,11 @@ import {
   WarningIcon,
 } from "./Icons.tsx";
 import { FileLinkChip, LinkedText } from "./LinkedText.tsx";
-import { parseFileUriForCopy, resolveMarkdownHref } from "./linkify.ts";
+import { parseFileUriForCopy, parseLocalPathForCopy, resolveMarkdownHref } from "./linkify.ts";
 import { type MarkdownAlertKind, parseBlockquoteAlert } from "./markdown-alerts.ts";
+import { fence } from "./ovis/fence.ts";
+import { Grows } from "./ovis/left-open.ts";
+import { tokensOf } from "./ovis/lexer.ts";
 
 export { parseFileUriForCopy, resolveMarkdownHref };
 
@@ -184,10 +187,14 @@ function CodeBlock({
     }, 1600);
   };
 
+  const { language, title } = fence(lang);
+  const heading =
+    language && title ? `${language} · ${title}` : title || language || "code";
+
   return (
     <div className="code-block">
       <div className="code-block-head">
-        <span>{lang || "code"}</span>
+        <span>{heading}</span>
         <button
           type="button"
           className={`copy-btn${copied ? " copied" : ""}`}
@@ -276,9 +283,8 @@ function renderInline(
           );
         }
         const isBareGfmAutolink =
-          link.raw === link.text &&
-          (Boolean((link as { autolink?: boolean }).autolink) || link.raw === link.href);
-        if (isBareGfmAutolink && BARE_AUTOLINK_SCHEME_RE.test(link.raw)) {
+          link.raw === link.text && BARE_AUTOLINK_SCHEME_RE.test(link.raw);
+        if (isBareGfmAutolink) {
           const nextToken = tokens[idx + 1];
           const nextRaw =
             nextToken && nextToken.type === "text" ? (nextToken as Tokens.Text).raw : "";
@@ -296,7 +302,7 @@ function renderInline(
           );
         }
         if (!embed) {
-          const copyPath = parseFileUriForCopy(link.href);
+          const copyPath = parseFileUriForCopy(link.href) ?? parseLocalPathForCopy(link.href);
           if (copyPath) {
             return (
               <FileLinkChip key={key} copyPath={copyPath}>
@@ -457,6 +463,12 @@ function renderBlocks(
       }
       case "hr":
         return <hr key={key} />;
+      case "unread":
+        return (
+          <p key={key} style={{ whiteSpace: "pre-wrap" }}>
+            {token.raw.trimEnd()}
+          </p>
+        );
       default:
         return "raw" in token && token.raw.trim() ? <p key={key}>{token.raw}</p> : null;
     }
@@ -466,10 +478,14 @@ function renderBlocks(
 export const Markdown = React.memo(function Markdown({
   text,
   embed = false,
+  streaming,
 }: {
   text: string;
   embed?: boolean;
+  streaming?: boolean;
 }) {
-  const tokens = useMemo(() => marked.lexer(text, { gfm: true, breaks: false }), [text]);
+  const grows = useContext(Grows);
+  const isGrowing = streaming ?? grows;
+  const tokens = useMemo(() => tokensOf(text, isGrowing), [text, isGrowing]);
   return <div className="md">{renderBlocks(tokens, "md", embed)}</div>;
 });
