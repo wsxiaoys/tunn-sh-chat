@@ -65,6 +65,20 @@ const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
 const DEFAULT_POST_SUBMIT_SETTLE_STEP_MS = 40;
 const DEFAULT_POST_SUBMIT_SETTLE_MAX_MS = 600;
+const DEFAULT_POST_SUBMIT_SETTLE_MAX_CAP_MS = 6_000;
+
+export function computePostSubmitSettleMaxMs(
+  preparedTextLength: number,
+  explicitMaxMs?: number,
+): number {
+  if (explicitMaxMs !== undefined) {
+    return Math.max(0, explicitMaxMs);
+  }
+  return Math.min(
+    DEFAULT_POST_SUBMIT_SETTLE_MAX_CAP_MS,
+    Math.max(DEFAULT_POST_SUBMIT_SETTLE_MAX_MS, 600 + preparedTextLength * 4),
+  );
+}
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_UPLOAD_BASENAME = 120;
 const MAX_UPLOAD_COLLISION_ATTEMPTS = 100;
@@ -1905,7 +1919,7 @@ export class ChatService {
   readonly #modelPollMs: number;
   readonly #modelPollMax: number;
   readonly #postSubmitSettleStepMs: number;
-  readonly #postSubmitSettleMaxMs: number;
+  readonly #postSubmitSettleMaxMs: number | undefined;
   readonly #uploadRootDir: string;
   readonly #now: () => Date;
   readonly #sleep: (ms: number) => Promise<void>;
@@ -1936,8 +1950,7 @@ export class ChatService {
     this.#modelPollMax = options.modelPollMax ?? DEFAULT_MODEL_POLL_MAX;
     this.#postSubmitSettleStepMs =
       options.postSubmitSettleStepMs ?? DEFAULT_POST_SUBMIT_SETTLE_STEP_MS;
-    this.#postSubmitSettleMaxMs =
-      options.postSubmitSettleMaxMs ?? DEFAULT_POST_SUBMIT_SETTLE_MAX_MS;
+    this.#postSubmitSettleMaxMs = options.postSubmitSettleMaxMs;
     this.#uploadRootDir = resolveUploadRootDir(options.uploadRootDir);
     this.#now = options.now ?? (() => new Date());
     this.#sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
@@ -3935,7 +3948,10 @@ export class ChatService {
     agent: Agent,
     preparedText: string,
   ): Promise<void> {
-    const maxMs = Math.max(0, this.#postSubmitSettleMaxMs);
+    const maxMs = computePostSubmitSettleMaxMs(
+      preparedText.length,
+      this.#postSubmitSettleMaxMs,
+    );
     if (maxMs === 0) return;
     const stepMs = Math.max(1, this.#postSubmitSettleStepMs);
     const maxPolls = Math.ceil(maxMs / stepMs);
@@ -3958,16 +3974,19 @@ export class ChatService {
 
       if (pollScreen.trim().length > 0) {
         const normScreen = normalizeScreenForAgent(agent, pollScreen);
+        let inputChecked = false;
         if (agent.input) {
           try {
-            if (agent.input(normScreen) !== "draft") {
+            const inputState = agent.input(normScreen);
+            inputChecked = true;
+            if (inputState !== "draft") {
               return;
             }
           } catch {
             // ignore transient parse error
           }
         }
-        if (agent.typed) {
+        if (!inputChecked && agent.typed) {
           try {
             const shown = agent.typed(normScreen);
             if (shown !== null && !matchesPastedText(shown, preparedText)) {

@@ -160,6 +160,15 @@ export function clearPaneDraftConflictByPendingId(
   return next ?? map;
 }
 
+export function reconcileDraftConflictsOnSnapshot(
+  map: DraftConflictsByPane,
+  paneId: string,
+  options: { conversationChanged: boolean; freshEmpty: boolean },
+): DraftConflictsByPane {
+  if (!options.conversationChanged && !options.freshEmpty) return map;
+  return setPaneDraftConflict(map, paneId, null);
+}
+
 export function resolveDismissDraftConflict(params: {
   conflict: DraftConflictState | null;
   pendingMessages: readonly PendingMessage[];
@@ -830,9 +839,18 @@ export function App() {
 
       const conversationChanged =
         existing !== null && existing.conversation !== merged.conversation;
+      const freshEmpty = Boolean(incoming.fresh) && merged.entries.length === 0;
       if (conversationChanged) {
         setWriting(null);
         setLoadEarlierError(null);
+      }
+      if (conversationChanged || freshEmpty) {
+        setDraftConflictsByPane((prevConflicts) =>
+          reconcileDraftConflictsOnSnapshot(prevConflicts, currentPaneId, {
+            conversationChanged,
+            freshEmpty,
+          }),
+        );
       }
 
       chatCache.set(currentPaneId, merged);
