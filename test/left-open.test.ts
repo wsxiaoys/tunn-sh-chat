@@ -16,9 +16,18 @@ describe("left-open utilities (ported from ovis)", () => {
   });
 
   it("knows a long text again by a few signs, and another one as another, also of the same length", () => {
-    const file = (changed = -1): string =>
-      Array.from({ length: 5_000 }, (_, i) => `const line_${i} = ${i === changed ? "8" : "7"};`).join("\n");
-    const names = new Set(Array.from({ length: 5_000 }, (_, i) => hashOf(file(i % 50 === 0 ? i : -1))));
+    const baseLines = Array.from({ length: 5_000 }, (_, i) => `const line_${i} = 7;`);
+    const baseFile = baseLines.join("\n");
+    const file = (changed = -1): string => {
+      if (changed < 0) return baseFile;
+      const lines = baseLines.slice();
+      lines[changed] = `const line_${changed} = 8;`;
+      return lines.join("\n");
+    };
+    const names = new Set<string>([hashOf(file(-1)), hashOf(baseFile)]);
+    for (let i = 0; i < 5_000; i += 50) {
+      names.add(hashOf(file(i)));
+    }
     expect(names.size).toBe(101);
     expect(hashOf(file(3)).length).toBeLessThan(30);
   });
