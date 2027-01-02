@@ -111,7 +111,9 @@ import {
   requiresCloseConfirmation,
   resolveNewPaneId,
   resolvePostCloseTarget,
+  resolveWorkspaceNewTabTarget,
   shouldIgnorePaneSseError,
+  type WorkspaceNewTabTarget,
 } from "./tab-lifecycle.ts";
 import { TimelineList } from "./Timeline.tsx";
 import { formatDuration } from "./work-groups.ts";
@@ -391,6 +393,35 @@ export function syncViewportHeight(
   root.style.setProperty("--app-top", `${top}px`);
 }
 
+export function SidebarGroupHeader({
+  groupName,
+  canManageTabs,
+  onNewTab,
+}: {
+  groupName: string;
+  canManageTabs: boolean;
+  onNewTab: () => void;
+}) {
+  return (
+    <div className="group-header">
+      <div className="group-label" title={groupName}>
+        {groupName}
+      </div>
+      {canManageTabs && (
+        <button
+          type="button"
+          className="group-new-btn"
+          aria-label={`New tab in ${groupName}`}
+          title={`New tab in ${groupName}`}
+          onClick={onNewTab}
+        >
+          <PlusIcon size={13} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function App() {
   const chatCacheRef = useRef<BoundedLruCache<string, ChatResponse> | null>(null);
   if (chatCacheRef.current === null) {
@@ -418,6 +449,7 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [mainDragging, setMainDragging] = useState(false);
   const [newPaneOpen, setNewPaneOpen] = useState(false);
+  const [newPaneTarget, setNewPaneTarget] = useState<WorkspaceNewTabTarget | null>(null);
   const [confirmClosePaneId, setConfirmClosePaneId] = useState<string | null>(null);
   const [closingPaneId, setClosingPaneId] = useState<string | null>(null);
   const [sidebarError, setSidebarError] = useState<string | null>(null);
@@ -1960,6 +1992,7 @@ export function App() {
   useEffect(() => {
     if (!canManageTabs) {
       setNewPaneOpen(false);
+      setNewPaneTarget(null);
       setConfirmClosePaneId(null);
     }
   }, [canManageTabs]);
@@ -1973,14 +2006,33 @@ export function App() {
     }
   }, [confirmClosePaneId, panesState?.panes]);
 
+  const handleCloseNewPaneModal = useCallback(() => {
+    setNewPaneOpen(false);
+    setNewPaneTarget(null);
+  }, []);
+
   const handleOpenNewPaneModal = useCallback(() => {
     if (!canManageTabs) return;
     setDrawerOpen(false);
     setActiveHelper(null);
     setConfirmClosePaneId(null);
     setSidebarError(null);
+    setNewPaneTarget(null);
     setNewPaneOpen(true);
   }, [canManageTabs]);
+
+  const handleOpenWorkspaceNewPaneModal = useCallback(
+    (target: WorkspaceNewTabTarget) => {
+      if (!canManageTabs) return;
+      setDrawerOpen(false);
+      setActiveHelper(null);
+      setConfirmClosePaneId(null);
+      setSidebarError(null);
+      setNewPaneTarget(target);
+      setNewPaneOpen(true);
+    },
+    [canManageTabs],
+  );
 
   const handlePaneCreated = useCallback(
     async (res: CreatePaneResponse, previousPaneIds?: ReadonlySet<string>) => {
@@ -1996,6 +2048,7 @@ export function App() {
         nextPanes: freshData.panes,
       });
       setNewPaneOpen(false);
+      setNewPaneTarget(null);
       setSidebarError(null);
       setConfirmClosePaneId(null);
       if (targetId) {
@@ -2418,7 +2471,19 @@ export function App() {
               ) : (
                 groupedPanes.map(([groupName, items]) => (
                   <div key={groupName} className="group">
-                    <div className="group-label">{groupName}</div>
+                    <SidebarGroupHeader
+                      groupName={groupName}
+                      canManageTabs={canManageTabs}
+                      onNewTab={() =>
+                        handleOpenWorkspaceNewPaneModal(
+                          resolveWorkspaceNewTabTarget(
+                            groupName,
+                            items.map((item) => item.pane),
+                            route.paneId,
+                          ),
+                        )
+                      }
+                    />
                     {items.map(({ pane, display }) => {
                       const selected = pane.id === route.paneId;
                       const confirmingClose = canManageTabs && confirmClosePaneId === pane.id;
@@ -2728,11 +2793,17 @@ export function App() {
 
       {!route.embed && newPaneOpen && canManageTabs && (
         <NewPaneModal
+          key={
+            newPaneTarget
+              ? `ws:${newPaneTarget.workspace}:${newPaneTarget.workspaceLabel}:${newPaneTarget.referencePane?.id ?? ""}`
+              : "default"
+          }
           harnesses={panesState?.harnesses ?? []}
           home={panesState?.home}
           panes={panesState?.panes ?? []}
           activePane={activePane}
-          onClose={() => setNewPaneOpen(false)}
+          targetWorkspace={newPaneTarget}
+          onClose={handleCloseNewPaneModal}
           onCreated={handlePaneCreated}
           onUnsupported={() => setTabManagementUnsupported(true)}
         />

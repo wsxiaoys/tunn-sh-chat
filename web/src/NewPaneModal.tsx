@@ -1,16 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
-  CreatePaneRequest,
   CreatePaneResponse,
   HarnessInfo,
   PaneSummary,
 } from "../../src/types.ts";
 import { SpinnerIcon, XIcon } from "./Icons.tsx";
 import {
+  buildCreatePaneRequest,
   collectRecentDirectories,
   expandTildePath,
   formatTildePath,
   resolveDefaultHarnessId,
+  type WorkspaceNewTabTarget,
 } from "./tab-lifecycle.ts";
 
 export interface NewPaneModalProps {
@@ -18,6 +19,7 @@ export interface NewPaneModalProps {
   home?: string;
   panes: readonly PaneSummary[];
   activePane: PaneSummary | null;
+  targetWorkspace?: WorkspaceNewTabTarget | null;
   onClose: () => void;
   onCreated: (
     res: CreatePaneResponse,
@@ -31,6 +33,7 @@ export function NewPaneModal({
   home,
   panes,
   activePane,
+  targetWorkspace,
   onClose,
   onCreated,
   onUnsupported,
@@ -39,15 +42,18 @@ export function NewPaneModal({
   const cwdInputId = useId();
   const promptInputId = useId();
 
+  const referencePane = targetWorkspace?.referencePane ?? activePane;
+  const workspaceLabel = targetWorkspace?.workspaceLabel?.trim() || "";
+
   const defaultHarness = useMemo(
-    () => resolveDefaultHarnessId(harnesses, activePane),
+    () => resolveDefaultHarnessId(harnesses, referencePane),
     // Initialize defaults once from props at open time
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   const initialCwd = useMemo(() => {
-    if (activePane?.cwd?.trim()) {
-      return formatTildePath(activePane.cwd, home);
+    if (referencePane?.cwd?.trim()) {
+      return formatTildePath(referencePane.cwd, home);
     }
     return home ? "~" : "";
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -64,8 +70,8 @@ export function NewPaneModal({
   const backdropBlockedRef = useRef(false);
 
   const recentDirs = useMemo(
-    () => collectRecentDirectories(panes, home, activePane?.id ?? null),
-    [panes, home, activePane?.id],
+    () => collectRecentDirectories(panes, home, referencePane?.id ?? null),
+    [panes, home, referencePane?.id],
   );
 
   const isPlainShell = harness === "";
@@ -94,16 +100,14 @@ export function NewPaneModal({
     e?.preventDefault();
     if (submitting) return;
 
-    const cleanCwd = expandTildePath(cwdInput, home);
-    const cleanPrompt = isPlainShell ? "" : prompt.trim();
-    const workspace = activePane?.workspace?.trim() || "";
-
-    const body: CreatePaneRequest = {
-      ...(cleanCwd ? { cwd: cleanCwd } : {}),
-      ...(workspace ? { workspace } : {}),
-      ...(harness ? { harness } : {}),
-      ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
-    };
+    const body = buildCreatePaneRequest({
+      cwdInput,
+      home,
+      harness,
+      prompt,
+      activePane,
+      targetWorkspace,
+    });
 
     const previousPaneIds = new Set(panes.map((p) => p.id));
 
@@ -163,9 +167,21 @@ export function NewPaneModal({
         onKeyDown={handleModalKeyDown}
       >
         <div className="new-pane-header">
-          <h2 id={titleId} className="new-pane-title">
-            New tab
-          </h2>
+          <div className="new-pane-heading">
+            <h2 id={titleId} className="new-pane-title">
+              New tab
+            </h2>
+            {workspaceLabel && (
+              <>
+                <span className="new-pane-header-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="new-pane-workspace" title={workspaceLabel}>
+                  {workspaceLabel}
+                </span>
+              </>
+            )}
+          </div>
           <button
             type="button"
             className="icon-btn new-pane-close-btn"
