@@ -10,6 +10,7 @@ import {
   ToolCategoryIcon,
   XIcon,
 } from "./Icons.tsx";
+import { LinkedText } from "./LinkedText.tsx";
 import { formatToolSummary } from "./work-groups.ts";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
@@ -79,6 +80,7 @@ interface ToolRowProps {
   helperId?: string | null;
   embed?: boolean;
   compact?: boolean;
+  defaultOpen?: boolean;
 }
 
 function areToolPropsEqual(prev: ToolRowProps, next: ToolRowProps): boolean {
@@ -119,8 +121,9 @@ export const ToolRow = React.memo(function ToolRow({
   conversation,
   helperId,
   embed = false,
+  defaultOpen = false,
 }: ToolRowProps) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [fetchedDetail, setFetchedDetail] = useState<ToolDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -308,7 +311,9 @@ export const ToolRow = React.memo(function ToolRow({
           )}
           {detail?.command ? (
             <div className="tool-body-top">
-              <div className="tool-cmd">$ {detail.command}</div>
+              <div className="tool-cmd">
+                $ <LinkedText text={detail.command} embed={embed} />
+              </div>
               {copyableText && (
                 <button
                   type="button"
@@ -341,9 +346,15 @@ export const ToolRow = React.memo(function ToolRow({
           ) : null}
           {detail?.diff && <DiffBlock diff={detail.diff} />}
           {!detail?.diff && detail?.args_preview && (
-            <pre className="tool-output">{detail.args_preview}</pre>
+            <pre className="tool-output">
+              <LinkedText text={detail.args_preview} embed={embed} />
+            </pre>
           )}
-          {detail?.output && <pre className="tool-output">{detail.output}</pre>}
+          {detail?.output && (
+            <pre className="tool-output">
+              <LinkedText text={detail.output} embed={embed} />
+            </pre>
+          )}
           {detail?.goesOn && (
             <div className="tool-live-note">
               <SpinnerIcon size={11} className="work-spinner-icon" />

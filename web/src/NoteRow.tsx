@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
 import { AlertIcon, CheckIcon, ChevronIcon, MinusIcon, XIcon } from "./Icons.tsx";
+import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { formatFullTimestamp } from "./time-format.ts";
 import { formatTokens } from "./work-groups.ts";
@@ -113,7 +114,7 @@ function TaskNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean 
   );
 }
 
-function LimitNote({ entry }: { entry: NoteEntry }) {
+function LimitNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   const reset = formatResetTime(entry.limit?.opens ?? null);
   const body = entry.text.trim();
 
@@ -128,12 +129,16 @@ function LimitNote({ entry }: { entry: NoteEntry }) {
           </span>
         )}
       </div>
-      {body && <div className="note-limit-body">{body}</div>}
+      {body && (
+        <div className="note-limit-body">
+          <LinkedText text={body} embed={embed} />
+        </div>
+      )}
     </div>
   );
 }
 
-function FailedNote({ entry }: { entry: NoteEntry }) {
+function FailedNote({ entry, embed = false }: { entry: NoteEntry; embed?: boolean }) {
   const lines = entry.text.split(/\r?\n/);
   const expandable = lines.length > 3 || entry.text.length > 260;
   const [open, setOpen] = useState(false);
@@ -157,7 +162,11 @@ function FailedNote({ entry }: { entry: NoteEntry }) {
           </button>
         )}
       </div>
-      {(!expandable || open) && <div className="note-error-body">{entry.text}</div>}
+      {(!expandable || open) && (
+        <div className="note-error-body">
+          <LinkedText text={entry.text} embed={embed} />
+        </div>
+      )}
     </div>
   );
 }
@@ -173,10 +182,10 @@ export function NoteRow({ entry, embed = false }: { entry: NoteEntry; embed?: bo
     return <TaskNote entry={entry} embed={embed} />;
   }
   if (entry.limit) {
-    return <LimitNote entry={entry} />;
+    return <LimitNote entry={entry} embed={embed} />;
   }
   if (entry.failed) {
-    return <FailedNote entry={entry} />;
+    return <FailedNote entry={entry} embed={embed} />;
   }
   if (!entry.text.trim()) return null;
 
@@ -193,7 +202,9 @@ export function NoteRow({ entry, embed = false }: { entry: NoteEntry; embed?: bo
     return (
       <div className="note-output-card">
         {entry.title && <div className="note-meta-title">{entry.title}</div>}
-        <pre className="note-output-pre">{entry.text}</pre>
+        <pre className="note-output-pre">
+          <LinkedText text={entry.text} embed={embed} />
+        </pre>
       </div>
     );
   }

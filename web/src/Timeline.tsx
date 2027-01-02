@@ -3,6 +3,7 @@ import type { ChatEntry, PaneStatus } from "../../src/types.ts";
 import { copyText as copyToClipboard } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
+import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { NoteRow } from "./NoteRow.tsx";
 import type { PendingMessage } from "./pending-messages.ts";
@@ -142,7 +143,9 @@ function UserMessage({
       <div className="msg-user-col">
         <div className="msg-user">
           {text.length > 0 && (
-            <div className={`msg-user-text${clampable && !expanded ? " clamped" : ""}`}>{text}</div>
+            <div className={`msg-user-text${clampable && !expanded ? " clamped" : ""}`}>
+              <LinkedText text={text} embed={embed} />
+            </div>
           )}
           {clampable && (
             <button
@@ -380,11 +383,13 @@ const StandaloneEntry = React.memo(
 
 function PendingUserMessage({
   message,
+  embed = false,
   isDraftConflict = false,
   onRetry,
   onDismiss,
 }: {
   message: PendingMessage;
+  embed?: boolean;
   isDraftConflict?: boolean;
   onRetry?: (id: string) => void;
   onDismiss?: (id: string) => void;
@@ -395,7 +400,9 @@ function PendingUserMessage({
     <div className={`msg-user-row pending state-${visualState}`}>
       <div className="msg-user-pending-wrap">
         <div className={`msg-user pending-${visualState}`}>
-          <div className="msg-user-text">{message.text}</div>
+          <div className="msg-user-text">
+            <LinkedText text={message.text} embed={embed} />
+          </div>
         </div>
         <div className="pending-meta" role="status" aria-live="polite">
           {message.state === "sending" && <span className="pending-status">Sending…</span>}
@@ -694,6 +701,7 @@ export function TimelineList({
         <PendingUserMessage
           key={msg.id}
           message={msg}
+          embed={embed}
           isDraftConflict={Boolean(draftConflictPendingId && msg.id === draftConflictPendingId)}
           onRetry={onRetryPending}
           onDismiss={onDismissPending}

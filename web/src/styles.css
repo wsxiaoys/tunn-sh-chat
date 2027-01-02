@@ -1937,10 +1937,43 @@ a.entry-picture-frame:hover {
   text-decoration: underline;
 }
 
+.auto-link,
+.md a.auto-link {
+  color: var(--link);
+  font: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--link) 38%, transparent);
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  overflow-wrap: anywhere;
+  transition: text-decoration-color 110ms ease;
+}
+
+.auto-link:hover,
+.md a.auto-link:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--link);
+}
+
+.auto-link:focus-visible,
+.md a.auto-link:focus-visible {
+  outline: 2px solid var(--line-strong);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+.code-block pre .auto-link,
+.code-block pre .md-file-link {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
 .md-file-link {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
+  max-width: 100%;
   padding: 0 4.5px;
   margin: 0 -1px;
   border: none;
@@ -1953,6 +1986,11 @@ a.entry-picture-frame:hover {
   vertical-align: baseline;
   text-align: left;
   transition: background 110ms ease, color 110ms ease;
+}
+
+.md-file-link-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .md-file-link:hover {
