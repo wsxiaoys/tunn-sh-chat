@@ -593,11 +593,19 @@ describe("T-647 Fix 3 & 4: EntryPictures key reset, SubagentView lifecycle, and 
     expect(appSrc).toContain("key={`${route.paneId}:${currentHelperTask.id}`}");
   });
 
-  it("App resets loadingEarlier on SSE cleanup, conversationChanged, and handleLoadEarlier finally; and resets scroll/jump state on conversationChanged || freshEmpty", () => {
+  it("ChatReader & App reset loadingEarlier on pane switch/dispose, conversationChanged, and loadEarlier finally; and reset scroll/jump state on conversationChanged || freshEmpty", () => {
     const appSrc = readFileSync(
       join(import.meta.dir, "..", "web", "src", "App.tsx"),
       "utf8",
     );
+    const readerSrc = readFileSync(
+      join(import.meta.dir, "..", "web", "src", "chat-reader.ts"),
+      "utf8",
+    );
+
+    // App subscribes to ChatReader via useSyncExternalStore
+    expect(appSrc).toContain("useSyncExternalStore(reader.subscribe, reader.getSnapshot)");
+    expect(appSrc).toContain("reader.loadEarlier();");
 
     // Scroll/jump reset happens on conversationChanged || freshEmpty before hasConversationAdvanced
     const convBlockIdx = appSrc.indexOf("if (conversationChanged || freshEmpty) {");
@@ -610,21 +618,22 @@ describe("T-647 Fix 3 & 4: EntryPictures key reset, SubagentView lifecycle, and 
     expect(resetSlice).toContain("setShowJump(false);");
     expect(resetSlice).toContain("setHasNewOutput(false);");
 
-    // conversationChanged aborts loadEarlier and resets loadingEarlier
+    // App clears activeHelper on conversationChanged
     const convChangedMatch = appSrc.match(/if \(conversationChanged\) \{[\s\S]*?\}/);
-    expect(convChangedMatch?.[0]).toContain("loadEarlierAbortRef.current?.abort();");
-    expect(convChangedMatch?.[0]).toContain("setLoadingEarlier(false);");
     expect(convChangedMatch?.[0]).toContain("setActiveHelper(null);");
 
-    // SSE cleanup aborts loadEarlier and resets loadingEarlier
-    const cleanupMatch = appSrc.match(/return \(\) => \{\s*closed = true;[\s\S]*?sseController\.dispose\(\);\s*\};/);
-    expect(cleanupMatch?.[0]).toContain("loadEarlierAbortRef.current?.abort();");
-    expect(cleanupMatch?.[0]).toContain("setLoadingEarlier(false);");
+    // ChatReader aborts loadEarlier and resets loadingEarlier on conversationChanged || freshEmpty, selectPane, refresh, and dispose
+    const readerResetMatch = readerSrc.match(/if \(conversationChanged \|\| freshEmpty\) \{[\s\S]*?\n    \}/);
+    expect(readerResetMatch?.[0]).toContain("abortLoadEarlier();");
 
-    // handleLoadEarlier clears ref and resets loadingEarlier in finally
-    const handleMatch = appSrc.match(/const handleLoadEarlier = useCallback\([\s\S]*?\[route\.paneId, chat, loadingEarlier, chatCache\]\);/);
-    expect(handleMatch?.[0]).toContain("} finally {");
-    expect(handleMatch?.[0]).toContain("if (loadEarlierAbortRef.current === controller) {");
-    expect(handleMatch?.[0]).toContain("setLoadingEarlier(false);");
+    const abortHelperMatch = readerSrc.match(/const abortLoadEarlier = \(\) => \{[\s\S]*?\};/);
+    expect(abortHelperMatch?.[0]).toContain("ctrl.abort();");
+    expect(abortHelperMatch?.[0]).toContain("loadingEarlier = false;");
+
+    // loadEarlier resets controller and loadingEarlier in finally
+    const loadEarlierMatch = readerSrc.match(/loadEarlier\(\): void \{[\s\S]*?\n    \},/);
+    expect(loadEarlierMatch?.[0]).toContain("} finally {");
+    expect(loadEarlierMatch?.[0]).toContain("if (loadEarlierController === controller) {");
+    expect(loadEarlierMatch?.[0]).toContain("loadingEarlier = false;");
   });
 });
