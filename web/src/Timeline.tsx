@@ -17,7 +17,8 @@ import {
   type TimelineScrollAnchorState,
 } from "./scroll-anchor.ts";
 import { formatFullTimestamp, formatRelativeTime } from "./time-format.ts";
-import { WorkGroup } from "./WorkGroup.tsx";
+import { useVisibleClock } from "./visible-clock.ts";
+import { syncCollapseScrollRestore, WorkGroup } from "./WorkGroup.tsx";
 import {
   formatDisplayPath,
   formatDuration,
@@ -147,9 +148,19 @@ function UserMessage({
 }) {
   const clampable = shouldClampUserText(text);
   const [expanded, setExpanded] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const prevExpandedRef = useRef(false);
+
+  useEffect(() => {
+    prevExpandedRef.current = syncCollapseScrollRestore(
+      prevExpandedRef.current,
+      expanded,
+      rootRef.current,
+    );
+  }, [expanded]);
 
   return (
-    <div className="msg-user-row">
+    <div className="msg-user-row" ref={rootRef}>
       <div className="msg-user-col">
         <div className="msg-user">
           {text.length > 0 && (
@@ -323,7 +334,6 @@ const StandaloneEntry = React.memo(
     helperId?: string | null;
     embed?: boolean;
     nowMs: number;
-    nowTick: number;
   }) {
     switch (entry.type) {
       case "user":
@@ -372,7 +382,7 @@ const StandaloneEntry = React.memo(
     prev.conversation === next.conversation &&
     prev.helperId === next.helperId &&
     prev.embed === next.embed &&
-    prev.nowTick === next.nowTick &&
+    prev.nowMs === next.nowMs &&
     areEntriesEqual(prev.entry, next.entry),
 );
 
@@ -440,25 +450,42 @@ function PendingUserMessage({
   );
 }
 
+export interface WorkingStartState {
+  paneId: string | null | undefined;
+  startedAt: number | null;
+}
+
+export function deriveWorkingStart(
+  prev: WorkingStartState,
+  paneId: string | null | undefined,
+  showWorkingRow: boolean,
+  latestPendingSentAt: number | null,
+  nowMs: number,
+): WorkingStartState {
+  if (!showWorkingRow) {
+    if (prev.paneId === paneId && prev.startedAt === null) return prev;
+    return { paneId, startedAt: null };
+  }
+  if (prev.paneId === paneId && prev.startedAt !== null) {
+    return prev;
+  }
+  return { paneId, startedAt: latestPendingSentAt ?? nowMs };
+}
+
 function WorkingIndicator({
   statusMsg,
   startedAt,
 }: {
   statusMsg?: string;
-  startedAt: number;
+  startedAt: number | null;
 }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [startedAt]);
+  const nowMs = useVisibleClock(1_000, true);
 
   const cleanMsg = statusMsg?.trim();
   const label =
     cleanMsg && !/^working\.{0,3}$/i.test(cleanMsg) ? cleanMsg : "Thinking…";
-  const elapsedSec = Math.max(0, Math.round((nowMs - startedAt) / 1_000));
+  const elapsedSec =
+    startedAt === null ? 0 : Math.max(0, Math.round((nowMs - startedAt) / 1_000));
 
   return (
     <div className="working-row" role="status" aria-live="polite">
@@ -517,7 +544,7 @@ export function TimelineList({
   recap?: string | null;
 }) {
   const [visibleCount, setVisibleCount] = useState(TIMELINE_WINDOW_SIZE);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useVisibleClock(30_000);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const workKeyMapRef = useRef<Map<string, string>>(new Map());
   const scrollAnchorRef = useRef<{
@@ -531,12 +558,6 @@ export function TimelineList({
     anchorEl: HTMLElement | null;
     prevRelTop: number | null;
   } | null>(null);
-  const workingStartRef = useRef<number>(Date.now());
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   // Reset window size and key map when switching panes or conversations
   useEffect(() => {
@@ -666,18 +687,22 @@ export function TimelineList({
 
   // Keep a stable working start timestamp while working stays active,
   // and reset immediately when switching panes so elapsed time never leaks across panes.
-  const prevPaneIdRef = useRef<string | null | undefined>(paneId);
-  const prevWorkingRef = useRef(false);
-  if (prevPaneIdRef.current !== paneId) {
-    prevPaneIdRef.current = paneId;
-    prevWorkingRef.current = false;
-    workingStartRef.current = Date.now();
-  }
-  if (showWorkingRow && !prevWorkingRef.current) {
-    const latestPending = pendingMessages.at(-1);
-    workingStartRef.current = latestPending?.sentAt ?? Date.now();
-  }
-  prevWorkingRef.current = showWorkingRow;
+  const latestPendingSentAt = pendingMessages.at(-1)?.sentAt ?? null;
+  const [workingStart, setWorkingStart] = useState<WorkingStartState>(() => ({
+    paneId,
+    startedAt: showWorkingRow ? (latestPendingSentAt ?? Date.now()) : null,
+  }));
+
+  useEffect(() => {
+    setWorkingStart((prev) =>
+      deriveWorkingStart(prev, paneId, showWorkingRow, latestPendingSentAt, Date.now()),
+    );
+  }, [paneId, showWorkingRow, latestPendingSentAt]);
+
+  const activeWorkingStartedAt =
+    workingStart.paneId === paneId && workingStart.startedAt !== null
+      ? workingStart.startedAt
+      : latestPendingSentAt;
 
   const cleanRecap = recap?.trim() || null;
   const lastEntry = entries.at(-1);
@@ -687,7 +712,6 @@ export function TimelineList({
 
   const parentCwd = useLinkCwd();
   const effectiveCwd = cwd?.trim() || parentCwd;
-  const nowTick = Math.floor(nowMs / 30_000);
 
   return (
     <LinkCwdProvider cwd={effectiveCwd}>
@@ -747,7 +771,6 @@ export function TimelineList({
             helperId={helperId}
             embed={embed}
             nowMs={nowMs}
-            nowTick={nowTick}
           />
         );
       })}
@@ -791,8 +814,9 @@ export function TimelineList({
 
       {showWorkingRow && (
         <WorkingIndicator
+          key={paneId ?? ""}
           statusMsg={statusMsg}
-          startedAt={workingStartRef.current}
+          startedAt={activeWorkingStartedAt}
         />
       )}
     </div>
