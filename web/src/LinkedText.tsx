@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "./copy.ts";
 import { CheckIcon } from "./Icons.tsx";
-import { addressesIn, resolveMarkdownHref } from "./linkify.ts";
+import { resolveMarkdownHref, tokenizeLinkedText } from "./linkify.ts";
 
 export function FileLinkChip({
   copyPath,
@@ -56,78 +56,71 @@ export function FileLinkChip({
 export const LinkedText = React.memo(function LinkedText({
   text,
   embed = false,
+  cut = false,
 }: {
   text: string;
   embed?: boolean;
+  cut?: boolean;
 }) {
-  const matches = useMemo(() => addressesIn(text), [text]);
-  if (matches.length === 0) {
+  const segments = useMemo(() => tokenizeLinkedText(text, cut), [text, cut]);
+  if (segments.length === 0) {
+    return <>{text}</>;
+  }
+  if (segments.length === 1 && segments[0]!.kind === "text") {
     return <>{text}</>;
   }
 
-  const parts: React.ReactNode[] = [];
-  let cursor = 0;
+  return (
+    <>
+      {segments.map((seg, i) => {
+        if (seg.kind === "text") {
+          return <React.Fragment key={`t-${i}`}>{seg.raw}</React.Fragment>;
+        }
 
-  for (let i = 0; i < matches.length; i++) {
-    const m = matches[i]!;
-    if (m.start > cursor) {
-      parts.push(
-        <React.Fragment key={`t-${i}`}>{text.slice(cursor, m.start)}</React.Fragment>,
-      );
-    }
+        if (seg.kind === "file") {
+          if (embed) {
+            const safeHref = resolveMarkdownHref(seg.href, true);
+            if (safeHref) {
+              return (
+                <a
+                  key={`f-${i}`}
+                  href={safeHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="auto-link"
+                >
+                  {seg.raw}
+                </a>
+              );
+            }
+            return <React.Fragment key={`f-${i}`}>{seg.raw}</React.Fragment>;
+          }
+          if (seg.copyPath) {
+            return (
+              <FileLinkChip key={`f-${i}`} copyPath={seg.copyPath}>
+                {seg.raw}
+              </FileLinkChip>
+            );
+          }
+          return <React.Fragment key={`f-${i}`}>{seg.raw}</React.Fragment>;
+        }
 
-    if (m.kind === "file") {
-      if (embed) {
-        const safeHref = resolveMarkdownHref(m.href, true);
+        const safeHref = resolveMarkdownHref(seg.href, embed);
         if (safeHref) {
-          parts.push(
+          return (
             <a
-              key={`f-${i}`}
+              key={`l-${i}`}
               href={safeHref}
               target="_blank"
               rel="noopener noreferrer"
               className="auto-link"
             >
-              {m.raw}
-            </a>,
+              {seg.raw}
+            </a>
           );
-        } else {
-          parts.push(<React.Fragment key={`f-${i}`}>{m.raw}</React.Fragment>);
         }
-      } else if (m.copyPath) {
-        parts.push(
-          <FileLinkChip key={`f-${i}`} copyPath={m.copyPath}>
-            {m.raw}
-          </FileLinkChip>,
-        );
-      } else {
-        parts.push(<React.Fragment key={`f-${i}`}>{m.raw}</React.Fragment>);
-      }
-    } else {
-      const safeHref = resolveMarkdownHref(m.href, embed);
-      if (safeHref) {
-        parts.push(
-          <a
-            key={`l-${i}`}
-            href={safeHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="auto-link"
-          >
-            {m.raw}
-          </a>,
-        );
-      } else {
-        parts.push(<React.Fragment key={`p-${i}`}>{m.raw}</React.Fragment>);
-      }
-    }
-
-    cursor = m.end;
-  }
-
-  if (cursor < text.length) {
-    parts.push(<React.Fragment key="t-end">{text.slice(cursor)}</React.Fragment>);
-  }
-
-  return <>{parts}</>;
+        return <React.Fragment key={`p-${i}`}>{seg.raw}</React.Fragment>;
+      })}
+    </>
+  );
 });

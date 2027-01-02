@@ -1,11 +1,12 @@
 # Third-Party Notices
 
-This repository includes vendored runtime source files from third-party open-source projects.
+This repository includes vendored runtime source files and adapted pure parsing modules from third-party open-source projects.
 
-## ovis-sh/ovis (`vendor/ovis/packages/agents/` and `vendor/ovis/packages/wire/`)
+## ovis-sh/ovis (`vendor/ovis/packages/agents/`, `vendor/ovis/packages/wire/`, and `web/src/ovis/`)
 
 - **Upstream repository**: https://github.com/ovis-sh/ovis
-- **Synced metadata**: See `vendor/ovis/UPSTREAM.json`
+- **Synced runtime metadata**: See `vendor/ovis/UPSTREAM.json`
+- **Adapted pure frontend modules (`web/src/ovis/`)**: Pinned upstream path and commit SHA recorded in each file header (`address.ts`, `kind-names.ts`, `paths.ts`, `fence.ts`, `pairs.ts`, `rules.ts`, `lexer.ts`, `left-open.ts`)
 - **License**: MIT License (copy preserved in `vendor/ovis/LICENSE`)
 
 ```text

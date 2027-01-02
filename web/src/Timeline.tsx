@@ -6,6 +6,7 @@ import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { Grows } from "./ovis/left-open.ts";
 import { NoteRow } from "./NoteRow.tsx";
 import type { PendingMessage } from "./pending-messages.ts";
 import { formatFullTimestamp, formatRelativeTime } from "./time-format.ts";
@@ -700,7 +701,9 @@ export function TimelineList({
 
       {hasStreaming && streamingText && (
         <div className="msg-assistant msg-streaming" aria-live="polite">
-          <Markdown text={streamingText} embed={embed} />
+          <Grows.Provider value={true}>
+            <Markdown text={streamingText} embed={embed} />
+          </Grows.Provider>
           <div className="msg-streaming-foot">
             <span className="streaming-dot" aria-hidden="true" />
             <span>Writing…</span>

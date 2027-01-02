@@ -38,14 +38,17 @@ export function parseBlockquoteAlert(tokens: readonly Token[]): ParsedMarkdownAl
   const remainder = leadText.text.slice(match[0].length);
 
   const nextInline: Token[] = [];
+  let inlineStart = 1;
   if (remainder.length > 0) {
     nextInline.push({
       ...leadText,
       text: remainder,
       raw: remainder,
     });
+  } else if (inlineTokens[1]?.type === "br") {
+    inlineStart = 2;
   }
-  for (let i = 1; i < inlineTokens.length; i++) {
+  for (let i = inlineStart; i < inlineTokens.length; i++) {
     nextInline.push(inlineTokens[i]!);
   }
 
