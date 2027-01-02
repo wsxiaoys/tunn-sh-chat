@@ -234,6 +234,7 @@ export interface SseSink {
 
 export interface PaneWatcherHub {
   attachSubscriber(tabId: string, sink: SseSink, signal: AbortSignal): () => void;
+  disposeWatcherForTab(tabId: string): void;
   activeWatcherCount(): number;
   stopAll(): void;
 }
@@ -269,6 +270,13 @@ export function createPaneWatcherHub(
     clearInterval(watcher.timer);
     clearInterval(watcher.keepalive);
     stopTellsFor(watcher);
+  }
+
+  function disposeWatcherForTab(tabId: string): void {
+    const watcher = watchers.get(tabId);
+    if (!watcher) return;
+    watchers.delete(tabId);
+    disposeWatcher(watcher);
   }
 
   function removeSubscriber(
@@ -507,6 +515,24 @@ export function createPaneWatcherHub(
       if (watchers.get(tabId) !== watcher || watcher.subscribers.size === 0) return;
       const msg = error instanceof Error ? error.message : String(error);
       const status = error instanceof ChatServiceError ? error.status : 500;
+      if (status === 404) {
+        stopTellsFor(watcher);
+        watcher.recordPath = null;
+        watcher.after = null;
+        watcher.mark = null;
+        watcher.fileStamp = null;
+        watcher.lastSnapshot = null;
+        watcher.lastMetaFingerprint = null;
+        watcher.agentId = null;
+        watcher.writesFn = null;
+        watcher.writesRecordPath = null;
+        watcher.writesWritten = null;
+        watcher.writesPart = null;
+        watcher.writesAnchorAfter = null;
+        watcher.compacts = false;
+        watcher.lastWriting = null;
+        watcher.lastWritingFingerprint = null;
+      }
       const errFp = `error:${status}:${msg}`;
       if (errFp !== watcher.lastErrorFingerprint) {
         watcher.lastErrorFingerprint = errFp;
@@ -627,6 +653,7 @@ export function createPaneWatcherHub(
 
   return {
     attachSubscriber,
+    disposeWatcherForTab,
     activeWatcherCount() {
       return watchers.size;
     },
@@ -712,7 +739,9 @@ export function startServer(options: ServerOptions = {}): RunningServer {
         } catch {
           return jsonResponse({ error: "Invalid pane id encoding" }, 400);
         }
-        return jsonResponse(await service.closePane(tabId));
+        const closed = await service.closePane(tabId);
+        hub.disposeWatcherForTab(tabId);
+        return jsonResponse(closed);
       }
 
       const taskChatMatch = /^\/api\/panes\/([^/]+)\/tasks\/([^/]+)\/chat$/.exec(pathname);

@@ -221,10 +221,11 @@ export interface PurgePaneStateTargets {
   chatCache: Pick<BoundedLruCache<string, unknown>, "delete">;
   commandsCache: Pick<BoundedLruCache<string, unknown>, "keys" | "delete">;
   modelsCache: Pick<BoundedLruCache<string, unknown>, "keys" | "delete">;
+  clearAttachments?: ((paneId: string) => void) | null;
 }
 
 /**
- * Purges imperative client-side caches and persisted draft storage for a closed pane.
+ * Purges imperative client-side caches, attachments, and persisted draft storage for a closed pane.
  */
 export function purgePaneImperativeState(
   paneId: string,
@@ -249,6 +250,19 @@ export function purgePaneImperativeState(
       targets.modelsCache.delete(key);
     }
   }
+  targets.clearAttachments?.(paneId);
+}
+
+/**
+ * Returns true when an SSE 404 error corresponds to the pane currently being
+ * intentionally closed by the user, preventing a transient error flash before navigation.
+ */
+export function shouldIgnorePaneSseError(params: {
+  status?: number;
+  paneId: string;
+  closingPaneId: string | null;
+}): boolean {
+  return params.status === 404 && params.closingPaneId === params.paneId;
 }
 
 export function filterOutPanePendingMessages(

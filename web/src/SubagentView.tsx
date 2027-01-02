@@ -23,6 +23,10 @@ export function resolveLiveSubagentTask(
   return fetchedTask;
 }
 
+export function shouldStopSubagentPolling(status: number): boolean {
+  return status === 404;
+}
+
 export function SubagentView({
   paneId,
   task,
@@ -63,8 +67,18 @@ export function SubagentView({
 
   useEffect(() => {
     let cancelled = false;
+    let terminalNotFound = false;
+    let timer: number | null = null;
+
+    const stopPolling = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
 
     const load = async () => {
+      if (cancelled || terminalNotFound) return;
       try {
         const res = await fetch(
           `/api/panes/${encodeURIComponent(paneId)}/chat?helper=${encodeURIComponent(task.id)}`,
@@ -72,6 +86,10 @@ export function SubagentView({
         if (!res.ok) {
           const body = (await res.json().catch(() => ({}))) as { error?: string };
           if (!cancelled) {
+            if (shouldStopSubagentPolling(res.status)) {
+              terminalNotFound = true;
+              stopPolling();
+            }
             setError(body.error ?? `Unable to load subagent (${res.status})`);
             setLoading(false);
           }
@@ -102,17 +120,14 @@ export function SubagentView({
       }
     };
 
-    void load();
-    if (!isRunning) {
-      return () => {
-        cancelled = true;
-      };
+    if (isRunning) {
+      timer = window.setInterval(() => void load(), 2_000);
     }
+    void load();
 
-    const timer = window.setInterval(() => void load(), 2_000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [paneId, task.id, isRunning]);
 

@@ -19,7 +19,10 @@ export interface NewPaneModalProps {
   panes: readonly PaneSummary[];
   activePane: PaneSummary | null;
   onClose: () => void;
-  onCreated: (res: CreatePaneResponse) => Promise<void> | void;
+  onCreated: (
+    res: CreatePaneResponse,
+    previousPaneIds: ReadonlySet<string>,
+  ) => Promise<void> | void;
   onUnsupported: () => void;
 }
 
@@ -102,6 +105,8 @@ export function NewPaneModal({
       ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
     };
 
+    const previousPaneIds = new Set(panes.map((p) => p.id));
+
     setSubmitting(true);
     setError(null);
     try {
@@ -120,7 +125,7 @@ export function NewPaneModal({
         return;
       }
       const data = (await res.json()) as CreatePaneResponse;
-      await onCreated(data);
+      await onCreated(data, previousPaneIds);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create tab");
       setSubmitting(false);

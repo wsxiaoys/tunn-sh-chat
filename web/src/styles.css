@@ -3171,7 +3171,7 @@ a.entry-picture-frame:hover {
 .subagent-modal-body {
   flex: 1;
   min-height: 0;
-  padding: 18px 24px 20px;
+  padding: 18px 24px 20px calc(24px + var(--scrollbar-gutter, 0px));
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 }
