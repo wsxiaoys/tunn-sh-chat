@@ -14,14 +14,14 @@ import {
   classifyPlanStepState,
   formatPageDisplayUrl,
   GoingChips,
-  GoingPopover,
+  GoingPopoverContent,
   isTaskRunning,
-  PagesPopover,
+  PagesPopoverContent,
   partitionTasks,
   shouldDefaultEndedOpen,
   summarizePlan,
 } from "../web/src/Going.tsx";
-import { resolveLiveSubagentTask, SubagentView } from "../web/src/SubagentView.tsx";
+import { resolveLiveSubagentTask, SubagentViewContent } from "../web/src/SubagentView.tsx";
 
 const NOW = 1_750_000_100_000;
 
@@ -342,8 +342,7 @@ describe("GoingChips & buildGoingChipModel", () => {
 describe("GoingPopover SSR rendering", () => {
   it("renders Goal (with clickable links), Plan (progress bar & steps), Background running tasks, collapsed ended toggle with failed count, and Worked footer", () => {
     const html = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
-        maxHeight: 420,
+      React.createElement(GoingPopoverContent, {
         nowMs: NOW,
         worked: 95_000,
         workedWhole: true,
@@ -399,8 +398,7 @@ describe("GoingPopover SSR rendering", () => {
       }),
     );
 
-    expect(html).toContain('role="dialog"');
-    expect(html).toContain("max-height:420px");
+    expect(html).toContain('class="going-popover-body"');
     expect(html).toContain("going-goal-state state-blocked");
     expect(html).toContain(">Blocked<");
     expect(html).toContain(
@@ -428,7 +426,7 @@ describe("GoingPopover SSR rendering", () => {
 
   it("auto-expands ended tasks when ONLY ended tasks exist and keeps finished talks:true subagents clickable", () => {
     const html = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         nowMs: NOW,
         worked: 15_000,
         workedWhole: false,
@@ -488,7 +486,7 @@ describe("GoingPopover SSR rendering", () => {
     expect(classifyPlanStepState("active")).toBe("active");
 
     const html = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         plan: {
           steps: [
             { title: "One", state: "done" },
@@ -512,8 +510,7 @@ describe("PagesPopover SSR rendering", () => {
     expect(formatPageDisplayUrl("https://example.com/")).toBe("example.com");
 
     const html = renderToStaticMarkup(
-      React.createElement(PagesPopover, {
-        maxHeight: 360,
+      React.createElement(PagesPopoverContent, {
         nowMs: NOW,
         pages: [
           { url: "https://example.com/dashboard", title: "Live Dashboard", at: NOW - 180_000 },
@@ -522,7 +519,7 @@ describe("PagesPopover SSR rendering", () => {
       }),
     );
 
-    expect(html).toContain('role="dialog"');
+    expect(html).toContain('class="going-popover-body"');
     expect(html).toContain('aria-label="Pages"');
     expect(html).toContain("2 pages");
     expect(html).toContain('href="https://example.com/dashboard"');
@@ -556,7 +553,7 @@ describe("PagesPopover SSR rendering", () => {
     // Desktop mode: invokes onClose, does not require stopPropagation
     let desktopClosed = 0;
     let desktopStopped = 0;
-    const desktopTree = PagesPopover({
+    const desktopTree = PagesPopoverContent({
       pages,
       embed: false,
       nowMs: NOW,
@@ -577,7 +574,7 @@ describe("PagesPopover SSR rendering", () => {
     // Embed mode: calls both stopPropagation and onClose
     let embedClosed = 0;
     let embedStopped = 0;
-    const embedTree = PagesPopover({
+    const embedTree = PagesPopoverContent({
       pages,
       embed: true,
       nowMs: NOW,
@@ -595,12 +592,13 @@ describe("PagesPopover SSR rendering", () => {
     expect(embedClosed).toBe(1);
     expect(embedStopped).toBe(1);
 
-    // Composer wires onClose={() => setPagesOpen(false)} into PagesPopover
-    const composerSrc = readFileSync(
-      join(import.meta.dir, "..", "web", "src", "Composer.tsx"),
+    // Going.tsx PagesPopover closes popover when a page link is clicked
+    const goingSrc = readFileSync(
+      join(import.meta.dir, "..", "web", "src", "Going.tsx"),
       "utf8",
     );
-    expect(composerSrc).toMatch(/<PagesPopover[\s\S]*?onClose=\{\(\) => setPagesOpen\(false\)\}/);
+    expect(goingSrc).toContain("onOpenChange(false);");
+    expect(goingSrc).toMatch(/<PagesPopoverContent[\s\S]*?onClose=\{handleClose\}/);
   });
 });
 
@@ -643,7 +641,7 @@ describe("SubagentView unknown live-task handling", () => {
 
     // SSR rendering shows Running / dot-working for unknown && ended === null
     const liveHtml = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "p1",
         task: unknownLive,
         onBack: () => {},
@@ -654,7 +652,7 @@ describe("SubagentView unknown live-task handling", () => {
 
     // SSR rendering shows Done / dot-done for unknown with ended timestamp
     const finishedHtml = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "p1",
         task: unknownFinished,
         onBack: () => {},

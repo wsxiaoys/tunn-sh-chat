@@ -4,8 +4,8 @@ import { join } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatTask } from "../src/types.ts";
-import { GoingChips, GoingPopover, partitionTasks } from "../web/src/Going.tsx";
-import { resolveLiveSubagentTask, SubagentView } from "../web/src/SubagentView.tsx";
+import { GoingChips, GoingPopoverContent, partitionTasks } from "../web/src/Going.tsx";
+import { resolveLiveSubagentTask, SubagentViewContent } from "../web/src/SubagentView.tsx";
 
 const NOW = Date.now();
 
@@ -71,7 +71,7 @@ describe("partitionTasks & Going background task presentation", () => {
     expect(chipHtml).toContain("Background");
 
     const popoverHtml = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         tasks,
         onInspectHelper: () => {},
       }),
@@ -131,9 +131,21 @@ describe("resolveLiveSubagentTask", () => {
 });
 
 describe("SubagentView SSR rendering", () => {
-  it("renders as an accessible modal dialog with X close button and no Back button in embed mode", () => {
+  it("renders as an accessible Base UI modal dialog with X close button and no Back button in embed mode", () => {
+    const subagentSrc = readFileSync(
+      join(import.meta.dir, "..", "web", "src", "SubagentView.tsx"),
+      "utf8",
+    );
+    expect(subagentSrc).toContain('from "@base-ui/react/dialog"');
+    expect(subagentSrc).toContain("Dialog.Root");
+    expect(subagentSrc).toContain("Dialog.Portal");
+    expect(subagentSrc).toContain('className="subagent-modal-backdrop"');
+    expect(subagentSrc).toContain('className="subagent-modal"');
+    expect(subagentSrc).toContain('aria-modal="true"');
+    expect(subagentSrc).toContain("data-task-state={liveTask.state}");
+
     const html = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "%1",
         task: makeTask({
           id: "h1",
@@ -149,11 +161,6 @@ describe("SubagentView SSR rendering", () => {
       }),
     );
 
-    expect(html).toContain('class="subagent-modal-backdrop"');
-    expect(html).toContain('class="subagent-modal"');
-    expect(html).toContain('role="dialog"');
-    expect(html).toContain('aria-modal="true"');
-    expect(html).toContain('data-task-state="runs"');
     expect(html).toContain('class="dot dot-working"');
     expect(html).toContain("Audit auth flow");
     expect(html).toContain("claude-sonnet-4-6 · 14k tok");
@@ -167,7 +174,7 @@ describe("SubagentView SSR rendering", () => {
 
   it("keeps embed modal mounted and updates live status indicator when subagent finishes or fails", () => {
     const doneHtml = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "%1",
         task: makeTask({
           id: "h1",
@@ -180,13 +187,11 @@ describe("SubagentView SSR rendering", () => {
         onBack: () => {},
       }),
     );
-    expect(doneHtml).toContain('role="dialog"');
-    expect(doneHtml).toContain('data-task-state="done"');
     expect(doneHtml).toContain('class="dot dot-done"');
     expect(doneHtml).not.toContain("subagent-back-btn");
 
     const failedHtml = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "%1",
         task: makeTask({
           id: "h2",
@@ -199,15 +204,13 @@ describe("SubagentView SSR rendering", () => {
         onBack: () => {},
       }),
     );
-    expect(failedHtml).toContain('role="dialog"');
-    expect(failedHtml).toContain('data-task-state="failed"');
     expect(failedHtml).toContain('class="dot dot-error"');
     expect(failedHtml).not.toContain("subagent-back-btn");
   });
 
   it("renders unified centered modal dialog in non-embed desktop mode too", () => {
     const html = renderToStaticMarkup(
-      React.createElement(SubagentView, {
+      React.createElement(SubagentViewContent, {
         paneId: "%1",
         task: makeTask({
           id: "h1",
@@ -223,10 +226,6 @@ describe("SubagentView SSR rendering", () => {
       }),
     );
 
-    expect(html).toContain('class="subagent-modal-backdrop"');
-    expect(html).toContain('class="subagent-modal"');
-    expect(html).toContain('role="dialog"');
-    expect(html).toContain('aria-modal="true"');
     expect(html).toContain('class="subagent-close-btn"');
     expect(html).toContain("Audit auth flow");
     expect(html).toContain("claude-sonnet-4-6 · 14k tok");

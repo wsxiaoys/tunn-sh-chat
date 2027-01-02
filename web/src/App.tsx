@@ -635,6 +635,7 @@ export function App() {
       ro?.disconnect();
       root.style.removeProperty("--app-height");
       root.style.removeProperty("--app-top");
+      root.style.removeProperty("--scrollbar-gutter");
     };
   }, []);
 
@@ -643,7 +644,9 @@ export function App() {
     const timelineEl = timelineRef.current;
     if (!mainEl || !timelineEl) return;
     const gutter = Math.max(0, Math.round(timelineEl.offsetWidth - timelineEl.clientWidth));
-    mainEl.style.setProperty("--scrollbar-gutter", `${gutter}px`);
+    const value = `${gutter}px`;
+    mainEl.style.setProperty("--scrollbar-gutter", value);
+    document.documentElement.style.setProperty("--scrollbar-gutter", value);
   }, []);
 
   // Measure timeline scrollbar gutter synchronously before paint so desktop docks align pixel-for-pixel
@@ -722,11 +725,10 @@ export function App() {
     };
   }, [syncRoute]);
 
-  // Global Escape ergonomics: close confirm row or drawer without clobbering SlashMenu/modals
+  // Global Escape ergonomics: close confirm row or drawer when no Base UI overlay or composer menu handled Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
-      if (newPaneOpen || activeHelper) return;
       if (confirmClosePaneId && closingPaneId !== confirmClosePaneId) {
         e.preventDefault();
         setConfirmClosePaneId(null);
@@ -739,7 +741,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newPaneOpen, activeHelper, confirmClosePaneId, closingPaneId, drawerOpen]);
+  }, [confirmClosePaneId, closingPaneId, drawerOpen]);
 
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {

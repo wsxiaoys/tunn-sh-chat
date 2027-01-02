@@ -707,10 +707,6 @@ button, input, textarea {
   position: fixed;
   inset: 0;
   z-index: 50;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
   background: rgba(15, 19, 24, 0.36);
   backdrop-filter: blur(2px);
   -webkit-backdrop-filter: blur(2px);
@@ -718,6 +714,16 @@ button, input, textarea {
 
 [data-theme="dark"] .new-pane-backdrop {
   background: rgba(8, 10, 14, 0.64);
+}
+
+.new-pane-viewport {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
 }
 
 .new-pane-modal {
@@ -731,6 +737,10 @@ button, input, textarea {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-float);
   overflow: hidden;
+}
+
+.new-pane-modal:focus {
+  outline: none;
 }
 
 .new-pane-header {
@@ -2940,25 +2950,32 @@ a.entry-picture-frame:hover {
 
 /* Subagent Modal Overlay (Desktop & Embed) */
 .subagent-modal-backdrop {
-  position: absolute;
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(15, 19, 24, 0.36);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+[data-theme="dark"] .subagent-modal-backdrop {
+  background: rgba(8, 10, 14, 0.64);
+}
+
+.subagent-modal-viewport {
+  position: fixed;
   inset: 0;
   z-index: 40;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
-  background: rgba(15, 19, 24, 0.36);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
   overflow: hidden;
 }
 
+.subagent-modal-viewport[data-embed="true"],
 .shell.embed .subagent-modal-backdrop {
   padding: max(24px, env(safe-area-inset-top)) 12px max(24px, env(safe-area-inset-bottom));
-}
-
-[data-theme="dark"] .subagent-modal-backdrop {
-  background: rgba(8, 10, 14, 0.64);
 }
 
 .subagent-modal {
@@ -3047,6 +3064,7 @@ a.entry-picture-frame:hover {
   outline-offset: -2px;
 }
 
+.subagent-modal[data-embed="true"],
 .shell.embed .subagent-modal {
   height: min(88%, 760px);
 }
@@ -3059,6 +3077,7 @@ a.entry-picture-frame:hover {
   -webkit-overflow-scrolling: touch;
 }
 
+.subagent-modal[data-embed="true"] .subagent-modal-body,
 .shell.embed .subagent-modal-body {
   padding: 14px 14px 18px;
 }
@@ -3338,15 +3357,16 @@ a.entry-picture-frame:hover {
   flex-direction: column;
 }
 
-/* Unified Going & Pages Upward Popovers */
-.going-popover {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 6px);
-  max-width: 100%;
-  max-height: min(420px, calc(var(--app-height, 100dvh) - 160px));
+/* Unified Going & Pages Upward Popovers (Base UI Popover.Positioner + Popover.Popup) */
+.going-popover-positioner {
   z-index: 25;
+  max-width: calc(100vw - 20px);
+}
+
+.going-popover {
+  width: min(var(--anchor-width, calc(100vw - 20px)), calc(100vw - 20px));
+  max-width: min(var(--available-width, calc(100vw - 20px)), calc(100vw - 20px));
+  max-height: min(420px, var(--available-height, calc(var(--app-height, 100dvh) - 160px)));
   border-radius: 12px;
   border: 1px solid var(--hair-strong);
   background: var(--panel);
@@ -3354,6 +3374,10 @@ a.entry-picture-frame:hover {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.going-popover:focus {
+  outline: none;
 }
 
 .going-popover-body {
@@ -3762,14 +3786,14 @@ a.entry-picture-frame:hover {
     width: min(100%, 380px);
   }
 
+  .going-popover:not([data-embed="true"]),
   .shell:not(.embed) .going-popover {
-    left: auto;
-    right: 0;
-    width: min(100%, 560px);
+    width: min(var(--anchor-width, calc(100vw - 24px)), 560px);
   }
 
+  .pages-popover:not([data-embed="true"]),
   .shell:not(.embed) .pages-popover {
-    width: min(100%, 420px);
+    width: min(var(--anchor-width, calc(100vw - 24px)), 420px);
   }
 }
 
@@ -4538,6 +4562,7 @@ a.entry-picture-frame:hover {
     display: inline;
   }
 
+  .subagent-modal-viewport,
   .subagent-modal-backdrop {
     padding: max(24px, env(safe-area-inset-top)) 12px max(24px, env(safe-area-inset-bottom));
   }

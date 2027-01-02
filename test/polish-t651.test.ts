@@ -20,7 +20,7 @@ import type { Agent, Records } from "../vendor/ovis/packages/agents/agent.ts";
 import type { Work } from "../vendor/ovis/packages/agents/work.ts";
 import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
 import { areFilesEntriesEqual, FILES_COLLAPSE_LIMIT, FilesRow } from "../web/src/FilesRow.tsx";
-import { GoingPopover } from "../web/src/Going.tsx";
+import { GoingPopoverContent } from "../web/src/Going.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
 import {
   formatBytes,
@@ -315,7 +315,7 @@ describe("formatBytes, GoingPopover footer, and ChatService records.size() cachi
   it("renders worked duration + byte size, or byte size alone, in GoingPopover footer", () => {
     const plan = { steps: [{ title: "Ship polish", state: "now" }] };
     const bothHtml = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         plan,
         worked: 252_000,
         workedWhole: true,
@@ -326,7 +326,7 @@ describe("formatBytes, GoingPopover footer, and ChatService records.size() cachi
     expect(bothHtml).toContain("Worked 4m 12s · 1.4 MB");
 
     const bytesOnlyHtml = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         plan,
         workedBytes: 48_128,
         onInspectHelper: () => {},

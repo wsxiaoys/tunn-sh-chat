@@ -13,8 +13,6 @@ import type {
 import {
   buildGoingChipModel,
   GoingChips,
-  GoingPopover,
-  PagesPopover,
 } from "./Going.tsx";
 import {
   AlertIcon,
@@ -423,10 +421,6 @@ export function Composer({
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const goingPopoverRef = useRef<HTMLDivElement | null>(null);
-  const goingTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const pagesPopoverRef = useRef<HTMLDivElement | null>(null);
-  const pagesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
@@ -629,50 +623,6 @@ export function Composer({
       document.removeEventListener("pointerdown", onPointerDown);
     };
   }, [modelPickerVisible]);
-
-  // Escape (capture phase) and outside-click dismiss for GoingPopover
-  useEffect(() => {
-    if (!goingPopoverVisible) return;
-    const detachEscape = attachCaptureEscapeDismiss(
-      window,
-      () => setGoingOpen(false),
-      () => composingRef.current,
-    );
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (goingPopoverRef.current?.contains(target)) return;
-      if (goingTriggerRef.current?.contains(target)) return;
-      setGoingOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      detachEscape();
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [goingPopoverVisible]);
-
-  // Escape (capture phase) and outside-click dismiss for PagesPopover
-  useEffect(() => {
-    if (!pagesPopoverVisible) return;
-    const detachEscape = attachCaptureEscapeDismiss(
-      window,
-      () => setPagesOpen(false),
-      () => composingRef.current,
-    );
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (pagesPopoverRef.current?.contains(target)) return;
-      if (pagesTriggerRef.current?.contains(target)) return;
-      setPagesOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      detachEscape();
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [pagesPopoverVisible]);
 
   // Dismiss open popovers when the page or pooled native WebView is hidden/parked
   useEffect(() => {
@@ -998,10 +948,9 @@ export function Composer({
     });
   };
 
-  const toggleGoingMenu = () => {
-    if (!hasGoing) return;
-    const opening = !goingOpen;
-    if (opening) {
+  const handleGoingOpenChange = (nextOpen: boolean) => {
+    if (nextOpen && !hasGoing) return;
+    if (nextOpen) {
       setPagesOpen(false);
       setModelMenuOpen(false);
       if (commandQuery !== null) {
@@ -1014,13 +963,12 @@ export function Composer({
         textareaRef.current?.blur();
       }
     }
-    setGoingOpen(opening);
+    setGoingOpen(nextOpen);
   };
 
-  const togglePagesMenu = () => {
-    if (!hasPages) return;
-    const opening = !pagesOpen;
-    if (opening) {
+  const handlePagesOpenChange = (nextOpen: boolean) => {
+    if (nextOpen && !hasPages) return;
+    if (nextOpen) {
       setGoingOpen(false);
       setModelMenuOpen(false);
       if (commandQuery !== null) {
@@ -1033,7 +981,7 @@ export function Composer({
         textareaRef.current?.blur();
       }
     }
-    setPagesOpen(opening);
+    setPagesOpen(nextOpen);
   };
 
   const handleChooseModel = async (modelId: string) => {
@@ -1061,13 +1009,6 @@ export function Composer({
     if (modelPickerVisible && e.key === "Escape") {
       e.preventDefault();
       setModelMenuOpen(false);
-      return;
-    }
-
-    if ((goingPopoverVisible || pagesPopoverVisible) && e.key === "Escape") {
-      e.preventDefault();
-      setGoingOpen(false);
-      setPagesOpen(false);
       return;
     }
 
@@ -1203,35 +1144,6 @@ export function Composer({
             error={modelError}
             onSelectModel={(id) => void handleChooseModel(id)}
             onSelectEffort={(effort) => void handleChooseEffort(effort)}
-          />
-        )}
-
-        {goingPopoverVisible && (
-          <GoingPopover
-            popoverRef={goingPopoverRef}
-            maxHeight={goingPopoverMaxHeight}
-            goal={goal}
-            plan={plan}
-            tasks={tasks}
-            worked={worked}
-            workedWhole={workedWhole}
-            workedBytes={workedBytes}
-            embed={embed}
-            onClose={() => setGoingOpen(false)}
-            onInspectHelper={(task) => {
-              setGoingOpen(false);
-              onInspectHelper?.(task);
-            }}
-          />
-        )}
-
-        {pagesPopoverVisible && (
-          <PagesPopover
-            popoverRef={pagesPopoverRef}
-            maxHeight={goingPopoverMaxHeight}
-            pages={pages}
-            embed={embed}
-            onClose={() => setPagesOpen(false)}
           />
         )}
 
@@ -1559,12 +1471,20 @@ export function Composer({
               plan={plan}
               tasks={tasks}
               pages={pages}
+              worked={worked}
+              workedWhole={workedWhole}
+              workedBytes={workedBytes}
+              embed={embed}
               goingOpen={goingPopoverVisible}
               pagesOpen={pagesPopoverVisible}
-              goingTriggerRef={goingTriggerRef}
-              pagesTriggerRef={pagesTriggerRef}
-              onToggleGoing={toggleGoingMenu}
-              onTogglePages={togglePagesMenu}
+              anchorRef={composerShellRef}
+              maxHeight={goingPopoverMaxHeight}
+              onGoingOpenChange={handleGoingOpenChange}
+              onPagesOpenChange={handlePagesOpenChange}
+              onInspectHelper={(task) => {
+                setGoingOpen(false);
+                onInspectHelper?.(task);
+              }}
             />
 
             <div className="composer-actions">

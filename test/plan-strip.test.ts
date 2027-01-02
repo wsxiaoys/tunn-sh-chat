@@ -6,7 +6,7 @@ import {
   buildGoingChipModel,
   classifyPlanStepState,
   GoingChips,
-  GoingPopover,
+  GoingPopoverContent,
   summarizePlan,
 } from "../web/src/Going.tsx";
 
@@ -78,7 +78,7 @@ describe("Plan classification and Going integration", () => {
     expect(chipHtml).toContain("· Implement fix");
 
     const popoverHtml = renderToStaticMarkup(
-      React.createElement(GoingPopover, {
+      React.createElement(GoingPopoverContent, {
         plan: inProgress,
         onInspectHelper: () => {},
       }),
