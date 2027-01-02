@@ -30,6 +30,7 @@
   --on-primary: #fbfcfd;
 
   --working: #855200;
+  --warn: #855200;
   --behind: #154eb8;
   --blocked: #a71e27;
   --blocked-soft: rgba(167, 30, 39, 0.06);
@@ -85,6 +86,7 @@
   --on-primary: #15171b;
 
   --working: #e5c07b;
+  --warn: #e5c07b;
   --behind: #7bb4ff;
   --blocked: #f89299;
   --blocked-soft: rgba(248, 146, 153, 0.08);
@@ -1199,6 +1201,56 @@ button, input, textarea {
 
 .topbar-status-short {
   display: none;
+}
+
+.topbar-divider {
+  width: 1px;
+  height: 12px;
+  background: var(--hair-strong);
+  flex-shrink: 0;
+}
+
+.topbar-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.topbar-stat {
+  white-space: nowrap;
+}
+
+.topbar-stat-label {
+  color: var(--faint);
+  font-weight: 400;
+}
+
+.topbar-stat-value {
+  color: var(--dim);
+  font-weight: 500;
+}
+
+.topbar-stat-value.is-unknown {
+  color: var(--faint);
+  font-weight: 400;
+}
+
+.topbar-stat-value.is-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+@media (max-width: 860px) {
+  .topbar-stats,
+  .topbar-divider {
+    display: none;
+  }
 }
 
 .icon-btn {

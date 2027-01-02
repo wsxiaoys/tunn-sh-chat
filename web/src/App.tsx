@@ -18,6 +18,7 @@ import type {
   ModelChangeRequest,
   ModelChangeResponse,
   ModelsResponse,
+  NodeStats,
   PanesResponse,
   PaneSummary,
   SendMessageResponse,
@@ -34,7 +35,9 @@ import {
   fetchPanesWithOfflineFallback,
   flattenGroupedPaneIds,
   formatDocumentTitle,
+  formatNodeStats,
   formatPaneTooltip,
+  hasVisibleNodeStats,
   overlayLivePane,
   resolveDesktopPaneAfterList,
 } from "./desktop-panes.ts";
@@ -147,11 +150,17 @@ export {
   fetchPanesWithOfflineFallback,
   flattenGroupedPaneIds,
   formatDocumentTitle,
+  formatNodeStat,
+  formatNodeStats,
   formatPaneTooltip,
+  hasVisibleNodeStats,
+  NODE_STAT_WARN_THRESHOLD,
   overlayLivePane,
   overlayLivePaneInList,
   resolveDesktopPaneAfterList,
   type DesktopPaneDecision,
+  type FormattedNodeStat,
+  type NodeStatKey,
 } from "./desktop-panes.ts";
 export {
   buildHashPaneRoute,
@@ -522,6 +531,36 @@ export function SidebarFolderHeader({
           <PlusIcon size={12} />
         </button>
       )}
+    </div>
+  );
+}
+
+export function TopbarStats({
+  stats,
+  node,
+}: {
+  stats: NodeStats | null | undefined;
+  node?: string;
+}): React.ReactElement | null {
+  const items = formatNodeStats(stats);
+  if (!items) return null;
+  const summary = items.map((item) => `${item.label} ${item.valueText}`).join(" · ");
+  return (
+    <div
+      className="topbar-stats"
+      aria-label={node ? `${node} resource usage: ${summary}` : `Node resource usage: ${summary}`}
+      title={node ? `${node} · ${summary}` : summary}
+    >
+      {items.map((item) => (
+        <span key={item.key} className="topbar-stat">
+          <span className="topbar-stat-label">{item.label} </span>
+          <span
+            className={`topbar-stat-value${!item.known ? " is-unknown" : item.warn ? " is-warn" : ""}`}
+          >
+            {item.valueText}
+          </span>
+        </span>
+      ))}
     </div>
   );
 }
@@ -2692,6 +2731,12 @@ export function App() {
                     {paneStatusLabel(activePane.status)}
                   </span>
                 </div>
+              )}
+              {panesState?.sock_connected && hasVisibleNodeStats(panesState.stats) && (
+                <>
+                  {activePane && <span className="topbar-divider" aria-hidden="true" />}
+                  <TopbarStats stats={panesState.stats} node={panesState.node} />
+                </>
               )}
               <button
                 type="button"

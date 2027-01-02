@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
+import type { NodeStats } from "./types.ts";
 
 export interface MuxerTabStatus {
   state: string;
@@ -77,6 +78,28 @@ export interface MuxerInputResponse {
 export interface MuxerNodeStatus {
   node?: string;
   room?: string;
+  stats?: NodeStats;
+}
+
+function parseStatPercent(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return -1;
+  }
+  return Math.min(100, Math.round(value)) || 0;
+}
+
+export function parseNodeStats(raw: unknown): NodeStats | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const cpu = parseStatPercent(obj["cpu"]);
+  const mem = parseStatPercent(obj["mem"]);
+  const disk = parseStatPercent(obj["disk"]);
+  if (cpu < 0 && mem < 0 && disk < 0) {
+    return undefined;
+  }
+  return { cpu, mem, disk };
 }
 
 export type MuxerErrorKind =
@@ -379,12 +402,14 @@ export class MuxerClient implements MuxerClientLike {
       const obj = data as Record<string, unknown>;
       const node = typeof obj["node"] === "string" ? obj["node"].trim() : "";
       const room = typeof obj["room"] === "string" ? obj["room"].trim() : "";
-      if (!node && !room) {
+      const stats = parseNodeStats(obj["stats"]);
+      if (!node && !room && !stats) {
         return null;
       }
       return {
         ...(node ? { node } : {}),
         ...(room ? { room } : {}),
+        ...(stats ? { stats } : {}),
       };
     } catch {
       return null;

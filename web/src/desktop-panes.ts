@@ -1,4 +1,4 @@
-import type { PanesResponse, PaneSummary } from "../../src/types.ts";
+import type { NodeStats, PanesResponse, PaneSummary } from "../../src/types.ts";
 
 export type DesktopPaneDecision =
   | { action: "keep" }
@@ -74,10 +74,62 @@ export function overlayLivePaneInList(
  * Builds an explicit offline `PanesResponse` when `/api/panes` returns a non-OK HTTP
  * status or throws a network error, rather than leaving stale `sock_connected: true`.
  */
+export const NODE_STAT_WARN_THRESHOLD = 90;
+
+export type NodeStatKey = "cpu" | "mem" | "disk";
+
+export interface FormattedNodeStat {
+  key: NodeStatKey;
+  label: NodeStatKey;
+  valueText: string;
+  known: boolean;
+  warn: boolean;
+}
+
+export function hasVisibleNodeStats(
+  stats: NodeStats | null | undefined,
+): stats is NodeStats {
+  return Boolean(
+    stats &&
+      ((typeof stats.cpu === "number" && Number.isFinite(stats.cpu) && stats.cpu >= 0) ||
+        (typeof stats.mem === "number" && Number.isFinite(stats.mem) && stats.mem >= 0) ||
+        (typeof stats.disk === "number" && Number.isFinite(stats.disk) && stats.disk >= 0)),
+  );
+}
+
+export function formatNodeStat(
+  key: NodeStatKey,
+  value: number | null | undefined,
+): FormattedNodeStat {
+  const known = typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const rounded = known ? Math.round(value) : -1;
+  return {
+    key,
+    label: key,
+    valueText: known ? `${rounded}%` : "—",
+    known,
+    warn: known && rounded >= NODE_STAT_WARN_THRESHOLD,
+  };
+}
+
+export function formatNodeStats(
+  stats: NodeStats | null | undefined,
+): FormattedNodeStat[] | null {
+  if (!hasVisibleNodeStats(stats)) {
+    return null;
+  }
+  return [
+    formatNodeStat("cpu", stats.cpu),
+    formatNodeStat("mem", stats.mem),
+    formatNodeStat("disk", stats.disk),
+  ];
+}
+
 export function buildOfflinePanesState(
   prev: PanesResponse | null,
   errorMessage: string,
 ): PanesResponse {
+  // Intentionally drop stale `stats` when offline so the header never shows frozen telemetry.
   return {
     sock_connected: false,
     muxer: prev?.muxer ?? "",

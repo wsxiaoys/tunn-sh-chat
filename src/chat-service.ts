@@ -22,8 +22,10 @@ import {
   type MuxerClientLike,
   MuxerClientError,
   type MuxerCreateTabRequest,
+  type MuxerNodeStatus,
   type MuxerTab,
   normalizeMuxerKey,
+  parseNodeStats,
 } from "./muxer-client.ts";
 import { CHAT_SERVICE_NAME } from "./types.ts";
 import type {
@@ -74,7 +76,7 @@ const MAX_TASKS = 20;
 const MAX_HELPER_META_CACHE = 100;
 const COMMANDS_CACHE_TTL_MS = 30_000;
 const MAX_COMMANDS_CACHE = 64;
-const NODE_STATUS_CACHE_TTL_MS = 30_000;
+const NODE_STATUS_CACHE_TTL_MS = 10_000;
 const NODE_STATUS_MISS_TTL_MS = 5_000;
 const DEFAULT_MODEL_POLL_MAX = 12;
 const DEFAULT_MODEL_POLL_MS = 180;
@@ -2083,7 +2085,7 @@ export class ChatService {
   readonly #modelsCache = new Map<string, ModelChoiceItem[]>();
   readonly #modelsWarmInFlight = new Map<string, Promise<ModelChoiceItem[] | null>>();
   readonly #modelsWarmFailedAt = new Map<string, number>();
-  #nodeStatusCache: { at: number; node: string | undefined } | null = null;
+  #nodeStatusCache: { at: number; status: MuxerNodeStatus | null } | null = null;
   #tabManagementUnsupported = false;
   readonly #confirmedModelByTab = new Map<
     string,
@@ -2116,35 +2118,46 @@ export class ChatService {
     return this.#muxer.sockPath;
   }
 
-  async #resolveNodeName(): Promise<string | undefined> {
+  async #resolveNodeStatus(): Promise<MuxerNodeStatus | null> {
     if (typeof this.#muxer.getNodeStatus !== "function") {
-      return undefined;
+      return null;
     }
     const nowMs = this.#now().getTime();
     if (this.#nodeStatusCache !== null) {
       const ttl =
-        this.#nodeStatusCache.node !== undefined
+        this.#nodeStatusCache.status !== null
           ? NODE_STATUS_CACHE_TTL_MS
           : NODE_STATUS_MISS_TTL_MS;
       if (nowMs - this.#nodeStatusCache.at < ttl) {
-        return this.#nodeStatusCache.node;
+        return this.#nodeStatusCache.status;
       }
     }
     try {
-      const status = await this.#muxer.getNodeStatus();
-      const node = status?.node?.trim() || undefined;
-      this.#nodeStatusCache = { at: nowMs, node };
-      return node;
+      const raw = await this.#muxer.getNodeStatus();
+      const node = raw?.node?.trim() || undefined;
+      const room = raw?.room?.trim() || undefined;
+      const stats = parseNodeStats(raw?.stats);
+      const status: MuxerNodeStatus | null =
+        node || room || stats
+          ? {
+              ...(node ? { node } : {}),
+              ...(room ? { room } : {}),
+              ...(stats ? { stats } : {}),
+            }
+          : null;
+      this.#nodeStatusCache = { at: nowMs, status };
+      return status;
     } catch {
-      this.#nodeStatusCache = { at: nowMs, node: undefined };
-      return undefined;
+      this.#nodeStatusCache = { at: nowMs, status: null };
+      return null;
     }
   }
 
   async health(): Promise<HealthResponse> {
-    const nodePromise = this.#resolveNodeName();
+    const nodeStatusPromise = this.#resolveNodeStatus();
     try {
-      const [res, node] = await Promise.all([this.#muxer.listTabs(), nodePromise]);
+      const [res, nodeStatus] = await Promise.all([this.#muxer.listTabs(), nodeStatusPromise]);
+      const node = nodeStatus?.node;
       return {
         ok: true,
         service: CHAT_SERVICE_NAME,
@@ -2155,7 +2168,8 @@ export class ChatService {
         sock_path: this.#muxer.sockPath,
       };
     } catch (error) {
-      await nodePromise.catch(() => undefined);
+      await nodeStatusPromise.catch(() => undefined);
+      this.#nodeStatusCache = null;
       return {
         ok: true,
         service: CHAT_SERVICE_NAME,
@@ -2169,13 +2183,14 @@ export class ChatService {
   }
 
   async listPanes(): Promise<PanesResponse> {
-    const nodePromise = this.#resolveNodeName();
+    const nodeStatusPromise = this.#resolveNodeStatus();
     let tabsRes;
     try {
       tabsRes = await this.#muxer.listTabs();
     } catch (error) {
       this.#tabManagementUnsupported = false;
-      await nodePromise.catch(() => undefined);
+      await nodeStatusPromise.catch(() => undefined);
+      this.#nodeStatusCache = null;
       return {
         sock_connected: false,
         muxer: "",
@@ -2186,7 +2201,7 @@ export class ChatService {
 
     this.#pruneCache(tabsRes.tabs);
     const nowMs = this.#now().getTime();
-    const [panes, node] = await Promise.all([
+    const [panes, nodeStatus] = await Promise.all([
       Promise.all(
         tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
           const { info, agent } = this.#resolveAgent(tab);
@@ -2205,7 +2220,7 @@ export class ChatService {
           return this.#buildPaneSummary(tab, info, agent, hasTranscript, status);
         }),
       ),
-      nodePromise,
+      nodeStatusPromise,
     ]);
 
     const hasTabMetadata =
@@ -2218,7 +2233,8 @@ export class ChatService {
     return {
       sock_connected: true,
       muxer: tabsRes.muxer,
-      ...(node ? { node } : {}),
+      ...(nodeStatus?.node ? { node: nodeStatus.node } : {}),
+      ...(nodeStatus?.stats ? { stats: nodeStatus.stats } : {}),
       ...(typeof tabsRes.home === "string" ? { home: tabsRes.home } : {}),
       ...(Array.isArray(tabsRes.harnesses) ? { harnesses: tabsRes.harnesses } : {}),
       can_manage_tabs: canManageTabs,

@@ -266,10 +266,17 @@ export interface ClosePaneResponse {
   fallback_id: string;
 }
 
+export interface NodeStats {
+  cpu: number; // 0..100 integer percent, or -1 when unknown
+  mem: number; // 0..100 integer percent, or -1 when unknown
+  disk: number; // 0..100 integer percent, or -1 when unknown
+}
+
 export interface PanesResponse {
   sock_connected: boolean;
   muxer: string;
   node?: string;
+  stats?: NodeStats;
   home?: string;
   harnesses?: HarnessInfo[];
   can_manage_tabs?: boolean;
