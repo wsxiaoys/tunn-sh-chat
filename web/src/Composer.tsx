@@ -325,6 +325,7 @@ export function Composer({
   embed = false,
   tabCount = null,
   uploadRef,
+  focusRef,
   externalDragging = false,
   dropManagedExternally = false,
   onChangeDraft,
@@ -370,6 +371,7 @@ export function Composer({
   embed?: boolean;
   tabCount?: number | null;
   uploadRef?: React.MutableRefObject<((files: readonly File[]) => void) | null>;
+  focusRef?: React.MutableRefObject<(() => void) | null>;
   externalDragging?: boolean;
   dropManagedExternally?: boolean;
   onChangeDraft: (next: string) => void;
@@ -723,6 +725,19 @@ export function Composer({
       }
     };
   });
+
+  useEffect(() => {
+    if (!focusRef) return;
+    const focusComposer = () => {
+      textareaRef.current?.focus({ preventScroll: true });
+    };
+    focusRef.current = focusComposer;
+    return () => {
+      if (focusRef.current === focusComposer) {
+        focusRef.current = null;
+      }
+    };
+  }, [focusRef]);
 
   const removeAttachment = (id: string) => {
     const targetPaneId = paneIdRef.current;

@@ -249,10 +249,35 @@ export interface HealthResponse extends QuickHealthResponse {
   error?: string;
 }
 
+export interface HarnessInfo {
+  id: string;
+  label: string;
+}
+
+export interface CreatePaneRequest {
+  cwd?: string;
+  workspace?: string;
+  harness?: string;
+  prompt?: string;
+}
+
+export interface CreatePaneResponse {
+  id: string;
+  pane?: PaneSummary;
+}
+
+export interface ClosePaneResponse {
+  ok: true;
+  fallback_id: string;
+}
+
 export interface PanesResponse {
   sock_connected: boolean;
   muxer: string;
   node?: string;
+  home?: string;
+  harnesses?: HarnessInfo[];
+  can_manage_tabs?: boolean;
   panes: PaneSummary[];
   error?: string;
 }

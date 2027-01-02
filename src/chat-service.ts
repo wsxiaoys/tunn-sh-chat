@@ -21,6 +21,7 @@ import {
 import {
   type MuxerClientLike,
   MuxerClientError,
+  type MuxerCreateTabRequest,
   type MuxerTab,
   normalizeMuxerKey,
 } from "./muxer-client.ts";
@@ -36,7 +37,10 @@ import type {
   ChatResponse,
   ChatRuns,
   ChatTask,
+  ClosePaneResponse,
   CommandsResponse,
+  CreatePaneRequest,
+  CreatePaneResponse,
   HealthResponse,
   ModelChangeRequest,
   ModelChangeResponse,
@@ -1982,6 +1986,7 @@ export class ChatService {
   readonly #modelsWarmInFlight = new Map<string, Promise<ModelChoiceItem[] | null>>();
   readonly #modelsWarmFailedAt = new Map<string, number>();
   #nodeStatusCache: { at: number; node: string | undefined } | null = null;
+  #tabManagementUnsupported = false;
   readonly #confirmedModelByTab = new Map<
     string,
     {
@@ -2071,6 +2076,7 @@ export class ChatService {
     try {
       tabsRes = await this.#muxer.listTabs();
     } catch (error) {
+      this.#tabManagementUnsupported = false;
       await nodePromise.catch(() => undefined);
       return {
         sock_connected: false,
@@ -2099,12 +2105,109 @@ export class ChatService {
       nodePromise,
     ]);
 
+    const hasTabMetadata =
+      typeof tabsRes.home === "string" || Array.isArray(tabsRes.harnesses);
+    const canManageTabs =
+      Boolean(tabsRes.muxer.trim()) &&
+      hasTabMetadata &&
+      !this.#tabManagementUnsupported;
+
     return {
       sock_connected: true,
       muxer: tabsRes.muxer,
       ...(node ? { node } : {}),
+      ...(typeof tabsRes.home === "string" ? { home: tabsRes.home } : {}),
+      ...(Array.isArray(tabsRes.harnesses) ? { harnesses: tabsRes.harnesses } : {}),
+      can_manage_tabs: canManageTabs,
       panes,
     };
+  }
+
+  async createPane(req: CreatePaneRequest = {}): Promise<CreatePaneResponse> {
+    if (!req || typeof req !== "object" || Array.isArray(req)) {
+      throw new ChatServiceError(400, "JSON body must be an object");
+    }
+    const raw = req as Record<string, unknown>;
+    for (const field of ["cwd", "workspace", "harness", "prompt"] as const) {
+      if (raw[field] !== undefined && typeof raw[field] !== "string") {
+        throw new ChatServiceError(400, `Field \`${field}\` must be a string`);
+      }
+    }
+
+    const cwd = typeof raw["cwd"] === "string" ? raw["cwd"].trim() : "";
+    const workspace = typeof raw["workspace"] === "string" ? raw["workspace"].trim() : "";
+    const harness = typeof raw["harness"] === "string" ? raw["harness"].trim() : "";
+    const prompt = typeof raw["prompt"] === "string" ? raw["prompt"].trim() : "";
+
+    if (prompt.length > 0 && harness.length === 0) {
+      throw new ChatServiceError(400, "Initial prompt requires selecting an agent harness");
+    }
+
+    if (typeof this.#muxer.createTab !== "function") {
+      this.#tabManagementUnsupported = true;
+      throw new ChatServiceError(501, "Tab creation is not supported by this daemon");
+    }
+
+    const payload: MuxerCreateTabRequest = {
+      ...(cwd ? { cwd } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(harness ? { harness } : {}),
+      ...(prompt ? { prompt } : {}),
+    };
+
+    let created;
+    try {
+      created = await this.#muxer.createTab(payload);
+    } catch (error) {
+      if (error instanceof MuxerClientError && error.kind === "not_implemented") {
+        this.#tabManagementUnsupported = true;
+      }
+      throw this.#mapMuxerError(error);
+    }
+
+    const id = created.id ?? "";
+    if (id) {
+      try {
+        const listed = await this.listPanes();
+        const pane = listed.panes.find((p) => p.id === id);
+        if (pane) {
+          return { id, pane };
+        }
+      } catch {
+        // Return the created id even if immediate refresh does not yet include it
+      }
+    }
+    return { id };
+  }
+
+  async closePane(tabId: string): Promise<ClosePaneResponse> {
+    if (!tabId || !tabId.trim()) {
+      throw new ChatServiceError(400, "Tab id cannot be empty");
+    }
+    if (typeof this.#muxer.closeTab !== "function") {
+      this.#tabManagementUnsupported = true;
+      throw new ChatServiceError(501, "Tab closing is not supported by this daemon");
+    }
+
+    return this.#withTabInputLock(tabId, async () => {
+      let closed;
+      try {
+        closed = await this.#muxer.closeTab!(tabId);
+      } catch (error) {
+        if (error instanceof MuxerClientError && error.kind === "not_implemented") {
+          this.#tabManagementUnsupported = true;
+        }
+        throw this.#mapMuxerError(error);
+      }
+      if (!closed.ok) {
+        throw new ChatServiceError(502, `Failed to close tab ${tabId}`);
+      }
+      this.#clearTabCaches(tabId);
+      return {
+        ok: true,
+        fallback_id: closed.fallback_id ?? "",
+      };
+    });
   }
 
   async getPaneChat(tabId: string, options: GetPaneChatOptions = {}): Promise<ChatResponse> {
@@ -4887,6 +4990,19 @@ export class ChatService {
       if (oldest !== undefined) this.#sentAtByTab.delete(oldest);
     }
     this.#sentAtByTab.set(tabId, this.#now().getTime());
+  }
+
+  #clearTabCaches(tabId: string): void {
+    this.#cache.delete(tabId);
+    this.#sentAtByTab.delete(tabId);
+    this.#lastInterruptAtByTab.delete(tabId);
+    this.#confirmedModelByTab.delete(tabId);
+    const cmdPrefix = `${tabId}\0`;
+    for (const key of this.#commandsCache.keys()) {
+      if (key.startsWith(cmdPrefix)) {
+        this.#commandsCache.delete(key);
+      }
+    }
   }
 
   #pruneCache(tabs: readonly MuxerTab[]): Set<string> {

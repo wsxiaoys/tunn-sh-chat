@@ -12,6 +12,7 @@ import {
 import type {
   ActionRequest,
   ChatResponse,
+  CreatePaneRequest,
   ModelChangeRequest,
   QuickHealthResponse,
   ReadNowRequest,
@@ -692,8 +693,26 @@ export function startServer(options: ServerOptions = {}): RunningServer {
       }
 
       if (pathname === "/api/panes") {
-        if (req.method !== "GET") return methodNotAllowed("GET");
-        return jsonResponse(await service.listPanes());
+        if (req.method === "GET") {
+          return jsonResponse(await service.listPanes());
+        }
+        if (req.method === "POST") {
+          const body = await readOptionalJsonBody<CreatePaneRequest>(req);
+          return jsonResponse(await service.createPane(body));
+        }
+        return methodNotAllowed("GET, POST");
+      }
+
+      const paneItemMatch = /^\/api\/panes\/([^/]+)$/.exec(pathname);
+      if (paneItemMatch) {
+        if (req.method !== "DELETE") return methodNotAllowed("DELETE");
+        let tabId: string;
+        try {
+          tabId = decodeURIComponent(paneItemMatch[1]!);
+        } catch {
+          return jsonResponse({ error: "Invalid pane id encoding" }, 400);
+        }
+        return jsonResponse(await service.closePane(tabId));
       }
 
       const taskChatMatch = /^\/api\/panes\/([^/]+)\/tasks\/([^/]+)\/chat$/.exec(pathname);
