@@ -113,12 +113,14 @@ import {
   type ViewportScrollTarget,
 } from "./scroll-anchor.ts";
 import { NewPaneModal } from "./NewPaneModal.tsx";
+import { groupPanesTwoLevel } from "./sidebar-groups.ts";
 import { SubagentView } from "./SubagentView.tsx";
 import {
   canManageDesktopTabs,
   filterOutPanePendingMessages,
   formatCloseConfirmCopy,
   purgePaneImperativeState,
+  resolveFolderNewTabTarget,
   resolveNewPaneId,
   resolvePostCloseTarget,
   resolveWorkspaceNewTabTarget,
@@ -462,16 +464,19 @@ export function resolveGlobalEscapeAction(
 
 export function SidebarGroupHeader({
   groupName,
+  groupTitle,
   canManageTabs,
   onNewTab,
 }: {
   groupName: string;
+  groupTitle?: string;
   canManageTabs: boolean;
   onNewTab: () => void;
 }) {
+  const title = groupTitle?.trim() || groupName;
   return (
     <div className="group-header">
-      <div className="group-label" title={groupName}>
+      <div className="group-label" title={title}>
         {groupName}
       </div>
       {canManageTabs && (
@@ -483,6 +488,38 @@ export function SidebarGroupHeader({
           onClick={onNewTab}
         >
           <PlusIcon size={13} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function SidebarFolderHeader({
+  folderLabel,
+  folderTitle,
+  canManageTabs,
+  onNewTab,
+}: {
+  folderLabel: string;
+  folderTitle?: string;
+  canManageTabs: boolean;
+  onNewTab: () => void;
+}) {
+  const title = folderTitle?.trim() || folderLabel;
+  return (
+    <div className="cwd-group-header">
+      <div className="cwd-group-label" title={title}>
+        {folderLabel}
+      </div>
+      {canManageTabs && (
+        <button
+          type="button"
+          className="cwd-group-new-btn"
+          aria-label={`New tab in ${folderLabel}`}
+          title={`New tab in ${folderLabel}`}
+          onClick={onNewTab}
+        >
+          <PlusIcon size={12} />
         </button>
       )}
     </div>
@@ -1886,20 +1923,37 @@ export function App() {
     return handleAction({ answer_text: text });
   };
 
-  // Group panes by sanitized workspace label, overlaying live SSE fields on the active pane
-  const groupedPanes = useMemo(() => {
-    const groups = new Map<
-      string,
-      Array<{ pane: PaneSummary; display: ReturnType<typeof formatPaneDisplay> }>
-    >();
-    for (const rawPane of panesState?.panes ?? []) {
-      const pane = overlayLivePane(rawPane, liveChatPane);
-      const display = formatPaneDisplay(pane);
-      const list = groups.get(display.workspaceLabel) ?? [];
-      list.push({ pane, display });
-      groups.set(display.workspaceLabel, list);
-    }
-    return [...groups.entries()];
+  // Group panes into an all-vertical two-level workspace -> unindented cwd hierarchy,
+  // overlaying live SSE fields on the active pane and deduplicating matching cwd subtitles.
+  const sidebarGrouping = useMemo(() => {
+    const liveItems = (panesState?.panes ?? []).map((rawPane) => ({
+      pane: overlayLivePane(rawPane, liveChatPane),
+    }));
+    const grouped = groupPanesTwoLevel(liveItems);
+    return {
+      showWorkspaceHeader: grouped.showWorkspaceHeader,
+      sections: grouped.sections.map((section) => {
+        const folders = section.folders.map((folder) => {
+          const visibleCwdLabel = folder.showHeader
+            ? folder.label
+            : section.showHeader &&
+                section.folders.length === 1 &&
+                folder.label.trim().toLowerCase() === section.label.trim().toLowerCase()
+              ? section.label
+              : null;
+          const items = folder.items.map(({ pane }) => ({
+            pane,
+            display: formatPaneDisplay(pane, { visibleCwdLabel }),
+          }));
+          return { ...folder, items };
+        });
+        return {
+          ...section,
+          items: folders.flatMap((folder) => folder.items),
+          folders,
+        };
+      }),
+    };
   }, [panesState?.panes, liveChatPane]);
 
   const activeDisplay = useMemo(
@@ -1908,8 +1962,8 @@ export function App() {
   );
 
   const orderedPaneIds = useMemo(
-    () => flattenGroupedPaneIds(groupedPanes),
-    [groupedPanes],
+    () => flattenGroupedPaneIds(sidebarGrouping),
+    [sidebarGrouping],
   );
 
   const canManageTabs = canManageDesktopTabs({
@@ -2355,6 +2409,90 @@ export function App() {
   const brandLabel = panesState?.node || "tunn-chat";
   const activeLinkCwd = activePane?.cwd?.trim() || chat?.pane?.cwd?.trim() || null;
 
+  const renderSidebarPaneRow = ({
+    pane,
+    display,
+  }: {
+    pane: PaneSummary;
+    display: ReturnType<typeof formatPaneDisplay>;
+  }) => {
+    const selected = pane.id === route.paneId;
+    const confirmingClose = canManageTabs && confirmClosePaneId === pane.id;
+    const closeConfirmCopy = confirmingClose ? formatCloseConfirmCopy(pane.status) : null;
+    const closing = closingPaneId === pane.id;
+    return (
+      <div
+        key={pane.id}
+        className={`pane-row${selected ? " selected" : ""}${confirmingClose ? " confirming-close" : ""}${closing ? " is-closing" : ""}${canManageTabs ? " manageable" : ""}`}
+      >
+        <div className="pane-row-main">
+          <button
+            type="button"
+            className={`pane-item${selected ? " selected" : ""}`}
+            title={formatPaneTooltip(pane, display)}
+            onClick={() => navigatePane(pane.id)}
+          >
+            <span className={`dot dot-${pane.status}`} />
+            <div className="pane-item-body">
+              <span className="pane-item-title">{display.title}</span>
+              {display.sidebarSubtitle && (
+                <span className="pane-item-sub">{display.sidebarSubtitle}</span>
+              )}
+            </div>
+          </button>
+          {canManageTabs && !confirmingClose && (
+            <button
+              type="button"
+              className="pane-close-btn"
+              aria-label={`Close ${display.title}`}
+              title="Close tab"
+              disabled={Boolean(closingPaneId)}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleRequestClosePane(pane);
+              }}
+            >
+              {closing ? <SpinnerIcon size={13} /> : <XIcon size={13} />}
+            </button>
+          )}
+        </div>
+        {closeConfirmCopy && (
+          <div
+            className="pane-close-confirm"
+            role="group"
+            aria-label={`Confirm closing ${display.title}`}
+          >
+            <span className="pane-close-confirm-text">{closeConfirmCopy.prompt}</span>
+            <div className="pane-close-confirm-actions">
+              <button
+                type="button"
+                className="pane-confirm-btn pane-confirm-danger"
+                disabled={Boolean(closingPaneId)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleConfirmClosePane(pane.id);
+                }}
+              >
+                {closing ? <SpinnerIcon size={12} /> : closeConfirmCopy.confirmLabel}
+              </button>
+              <button
+                type="button"
+                className="pane-confirm-btn"
+                disabled={Boolean(closingPaneId)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmClosePaneId(null);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <LinkCwdProvider cwd={activeLinkCwd}>
     <div
@@ -2423,105 +2561,72 @@ export function App() {
                 <div className="sidebar-empty">
                   Waiting for <code>daemon.sock</code>…
                 </div>
-              ) : groupedPanes.length === 0 ? (
+              ) : sidebarGrouping.sections.length === 0 ? (
                 <div className="sidebar-empty">No open panes found.</div>
-              ) : (
-                groupedPanes.map(([groupName, items]) => (
-                  <div key={groupName} className="group">
+              ) : sidebarGrouping.showWorkspaceHeader ? (
+                sidebarGrouping.sections.map((section) => (
+                  <div key={`ws:${section.id}`} className="group workspace-group">
                     <SidebarGroupHeader
-                      groupName={groupName}
+                      groupName={section.label}
                       canManageTabs={canManageTabs}
-                      onNewTab={() =>
+                      onNewTab={() => {
+                        const target = resolveWorkspaceNewTabTarget(
+                          section.label,
+                          section.items.map((item) => item.pane),
+                          route.paneId,
+                        );
                         handleOpenWorkspaceNewPaneModal(
-                          resolveWorkspaceNewTabTarget(
-                            groupName,
-                            items.map((item) => item.pane),
-                            route.paneId,
-                          ),
-                        )
-                      }
+                          section.id ? { ...target, workspace: section.id } : target,
+                        );
+                      }}
                     />
-                    {items.map(({ pane, display }) => {
-                      const selected = pane.id === route.paneId;
-                      const confirmingClose = canManageTabs && confirmClosePaneId === pane.id;
-                      const closeConfirmCopy = confirmingClose
-                        ? formatCloseConfirmCopy(pane.status)
-                        : null;
-                      const closing = closingPaneId === pane.id;
-                      return (
-                        <div
-                          key={pane.id}
-                          className={`pane-row${selected ? " selected" : ""}${confirmingClose ? " confirming-close" : ""}${closing ? " is-closing" : ""}${canManageTabs ? " manageable" : ""}`}
-                        >
-                          <div className="pane-row-main">
-                            <button
-                              type="button"
-                              className={`pane-item${selected ? " selected" : ""}`}
-                              title={formatPaneTooltip(pane, display)}
-                              onClick={() => navigatePane(pane.id)}
-                            >
-                              <span className={`dot dot-${pane.status}`} />
-                              <div className="pane-item-body">
-                                <span className="pane-item-title">{display.title}</span>
-                                {display.sidebarSubtitle && (
-                                  <span className="pane-item-sub">{display.sidebarSubtitle}</span>
-                                )}
-                              </div>
-                            </button>
-                            {canManageTabs && !confirmingClose && (
-                              <button
-                                type="button"
-                                className="pane-close-btn"
-                                aria-label={`Close ${display.title}`}
-                                title="Close tab"
-                                disabled={Boolean(closingPaneId)}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleRequestClosePane(pane);
-                                }}
-                              >
-                                {closing ? <SpinnerIcon size={13} /> : <XIcon size={13} />}
-                              </button>
-                            )}
-                          </div>
-                          {closeConfirmCopy && (
-                            <div
-                              className="pane-close-confirm"
-                              role="group"
-                              aria-label={`Confirm closing ${display.title}`}
-                            >
-                              <span className="pane-close-confirm-text">
-                                {closeConfirmCopy.prompt}
-                              </span>
-                              <div className="pane-close-confirm-actions">
-                                <button
-                                  type="button"
-                                  className="pane-confirm-btn pane-confirm-danger"
-                                  disabled={Boolean(closingPaneId)}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleConfirmClosePane(pane.id);
-                                  }}
-                                >
-                                  {closing ? <SpinnerIcon size={12} /> : closeConfirmCopy.confirmLabel}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="pane-confirm-btn"
-                                  disabled={Boolean(closingPaneId)}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setConfirmClosePaneId(null);
-                                  }}
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                    {section.folders.map((folder) => (
+                      <div key={`cwd:${section.id}:${folder.key}`} className="cwd-group">
+                        {folder.showHeader && (
+                          <SidebarFolderHeader
+                            folderLabel={folder.label}
+                            folderTitle={folder.cwd || folder.label}
+                            canManageTabs={canManageTabs}
+                            onNewTab={() =>
+                              handleOpenWorkspaceNewPaneModal(
+                                resolveFolderNewTabTarget({
+                                  workspaceId: section.id,
+                                  workspaceLabel: section.label,
+                                  folderCwd: folder.cwd,
+                                  folderLabel: folder.label,
+                                  folderPanes: folder.items.map((item) => item.pane),
+                                  activePaneId: route.paneId,
+                                }),
+                              )
+                            }
+                          />
+                        )}
+                        {folder.items.map(renderSidebarPaneRow)}
+                      </div>
+                    ))}
+                  </div>
+                ))
+              ) : (
+                sidebarGrouping.sections[0]!.folders.map((folder) => (
+                  <div key={`cwd:${folder.key}`} className="group">
+                    {folder.showHeader && (
+                      <SidebarGroupHeader
+                        groupName={folder.label}
+                        groupTitle={folder.cwd || folder.label}
+                        canManageTabs={canManageTabs}
+                        onNewTab={() =>
+                          handleOpenWorkspaceNewPaneModal(
+                            resolveFolderNewTabTarget({
+                              folderCwd: folder.cwd,
+                              folderLabel: folder.label,
+                              folderPanes: folder.items.map((item) => item.pane),
+                              activePaneId: route.paneId,
+                            }),
+                          )
+                        }
+                      />
+                    )}
+                    {folder.items.map(renderSidebarPaneRow)}
                   </div>
                 ))
               )}

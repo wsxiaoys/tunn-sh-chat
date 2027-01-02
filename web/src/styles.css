@@ -422,6 +422,7 @@ button, input, textarea {
 .sidebar-list {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-gutter: stable;
   padding: 10px 8px 16px;
 }
@@ -433,6 +434,7 @@ button, input, textarea {
 .group:last-child {
   margin-bottom: 0;
 }
+
 
 .group-header {
   display: flex;
@@ -485,6 +487,79 @@ button, input, textarea {
 }
 
 .group-new-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--line-strong);
+  outline-offset: -2px;
+}
+
+.workspace-group {
+  margin-bottom: 18px;
+}
+
+.workspace-group > .group-header .group-label {
+  color: var(--dim);
+  letter-spacing: 0.05em;
+}
+
+.cwd-group {
+  margin-bottom: 6px;
+}
+
+.cwd-group:last-child {
+  margin-bottom: 0;
+}
+
+.cwd-group-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 5px 2px 10px;
+}
+
+.cwd-group-label {
+  flex: 1;
+  min-width: 0;
+  padding: 1px 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cwd-group-new-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  opacity: 0.38;
+  transition: opacity 110ms ease, background 110ms ease, color 110ms ease;
+}
+
+.cwd-group:hover .cwd-group-new-btn,
+.cwd-group:focus-within .cwd-group-new-btn {
+  opacity: 0.88;
+}
+
+.cwd-group-new-btn:hover {
+  opacity: 1;
+  background: var(--hover);
+  color: var(--strong);
+}
+
+.cwd-group-new-btn:focus-visible {
   opacity: 1;
   outline: 2px solid var(--line-strong);
   outline-offset: -2px;
@@ -4668,7 +4743,8 @@ a.entry-picture-frame:hover {
     transform: translateX(0);
   }
 
-  .group-new-btn {
+  .group-new-btn,
+  .cwd-group-new-btn {
     opacity: 0.78;
   }
 
@@ -4831,11 +4907,13 @@ a.entry-picture-frame:hover {
     height: 40px;
   }
 
-  .group-header {
+  .group-header,
+  .cwd-group-header {
     padding: 0 4px 0 10px;
   }
 
-  .group-new-btn {
+  .group-new-btn,
+  .cwd-group-new-btn {
     opacity: 0.78;
     width: 40px;
     height: 40px;

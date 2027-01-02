@@ -16,6 +16,7 @@ export interface RecentDirectoryOption {
 export interface WorkspaceNewTabTarget {
   workspace: string;
   workspaceLabel: string;
+  cwd?: string;
   referencePane: PaneSummary | null;
 }
 
@@ -202,8 +203,55 @@ export function resolveWorkspaceNewTabTarget(
 }
 
 /**
+ * Resolves the target workspace and directory when opening the New Tab modal
+ * from a sidebar `cwd` folder group header, preserving both parent workspace
+ * and folder directory.
+ */
+export function resolveFolderNewTabTarget(params: {
+  workspaceId?: string;
+  workspaceLabel?: string;
+  folderCwd: string;
+  folderLabel: string;
+  folderPanes: readonly PaneSummary[];
+  activePaneId: string | null;
+}): WorkspaceNewTabTarget {
+  const activeInFolder = params.activePaneId
+    ? params.folderPanes.find((p) => p.id === params.activePaneId) ?? null
+    : null;
+  const referencePane =
+    activeInFolder ??
+    params.folderPanes.find((p) => p.workspace.trim() && p.cwd.trim()) ??
+    params.folderPanes.find((p) => p.workspace.trim() || p.cwd.trim()) ??
+    params.folderPanes[0] ??
+    null;
+
+  const workspace =
+    params.workspaceId?.trim() ||
+    referencePane?.workspace?.trim() ||
+    params.folderPanes.find((p) => p.workspace.trim())?.workspace.trim() ||
+    "";
+  const cwd = params.folderCwd.trim() || referencePane?.cwd?.trim() || "";
+
+  const wsLabel = params.workspaceLabel?.trim() || "";
+  const fLabel = params.folderLabel.trim();
+  let workspaceLabel = "";
+  if (wsLabel && fLabel && wsLabel.toLowerCase() !== fLabel.toLowerCase()) {
+    workspaceLabel = `${wsLabel} · ${fLabel}`;
+  } else {
+    workspaceLabel = fLabel || wsLabel || referencePane?.workspace_label?.trim() || "";
+  }
+
+  return {
+    workspace,
+    workspaceLabel,
+    ...(cwd ? { cwd } : {}),
+    referencePane,
+  };
+}
+
+/**
  * Builds the `POST /api/panes` request payload for `NewPaneModal`, honoring an
- * explicit `targetWorkspace` when launched from a workspace group header.
+ * explicit `targetWorkspace` when launched from a workspace or folder group header.
  */
 export function buildCreatePaneRequest(params: {
   cwdInput: string;
@@ -214,7 +262,9 @@ export function buildCreatePaneRequest(params: {
   targetWorkspace?: WorkspaceNewTabTarget | null;
 }): CreatePaneRequest {
   const referencePane = params.targetWorkspace?.referencePane ?? params.activePane;
-  const cleanCwd = expandTildePath(params.cwdInput, params.home);
+  const cleanCwd =
+    expandTildePath(params.cwdInput, params.home) ||
+    expandTildePath(params.targetWorkspace?.cwd ?? "", params.home);
   const cleanHarness = params.harness.trim();
   const cleanPrompt = cleanHarness ? params.prompt.trim() : "";
   const workspace =
