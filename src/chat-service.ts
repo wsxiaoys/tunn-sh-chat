@@ -4747,11 +4747,15 @@ export class ChatService {
         : cursor?.before !== undefined
           ? { before: cursor.before, files: true }
           : { files: true };
-    const [stretch, agyFold] = await Promise.all([
-      records.read(recordPath, from).catch(() => null),
-      agentId === "agy" ? foldAgyTranscriptOffsets(recordPath) : Promise.resolve(null),
-    ]);
+    const stretch = await records.read(recordPath, from).catch(() => null);
     if (!stretch) return null;
+    const agyFold = agentId === "agy" ? await foldAgyTranscriptOffsets(recordPath) : null;
+    if (cursor?.after !== undefined && agyFold) {
+      const afterByte = parseByteOffsetCursor(cursor.after);
+      if (afterByte !== null && agyFold.hadNonMonotonicAfter(afterByte)) {
+        return null;
+      }
+    }
 
     const mapped = stretch.entries.map((entry): ChatEntry => toChatEntry(entry, cwd));
     const entries = agyFold

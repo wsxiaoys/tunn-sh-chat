@@ -164,8 +164,11 @@ export function invalidateAgyFoldCache(filePath?: string): void {
  * Scans an `agy` `transcript_full.jsonl` file in physical byte order and folds
  * steps by `step_index` using Ovis `foldStep` semantics:
  * - When `step_index <= active.at(-1).stepIndex`:
- *   - If an active step with the same `step_index` has a byte-identical digest,
- *     ignore the duplicate line (keeping the first occurrence).
+ *   - If the line is a `USER_INPUT` that causes `jsonl.ts` `standing()` to rewind
+ *     (`step_index === 0` or `step_index - 1` is active), pop all active steps
+ *     `>= step_index` and keep the newer offset so both parsers agree.
+ *   - Otherwise, if an active step with the same `step_index` has a byte-identical
+ *     digest, ignore the duplicate line (keeping the first occurrence).
  *   - Otherwise pop all active steps with `step_index >= current` and push the
  *     replacement line.
  *
@@ -231,11 +234,14 @@ export async function foldAgyTranscriptOffsets(filePath: string): Promise<AgyFol
           : lineBytes;
       const digest = BigInt(Bun.hash.xxHash3(digestBytes));
 
+      const isUserInput = (parsed as Record<string, unknown>)["type"] === "USER_INPUT";
       const last = active.at(-1);
       if (last && rawStep <= last.stepIndex) {
         nonMonotonicOffsets.push(lineOffset);
         const existing = active.find((step) => step.stepIndex === rawStep);
-        if (existing && existing.digest === digest) {
+        const standingRewinds =
+          isUserInput && (rawStep === 0 || active.some((step) => step.stepIndex === rawStep - 1));
+        if (!standingRewinds && existing && existing.digest === digest) {
           return;
         }
         while (active.length > 0 && active.at(-1)!.stepIndex >= rawStep) {

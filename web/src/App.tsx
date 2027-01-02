@@ -1736,7 +1736,8 @@ export function App() {
     return handleAction({ answer_text: text });
   };
 
-  const liveChatPane = chat && chat.pane.id === route.paneId ? chat.pane : null;
+  const liveChat = chat && chat.pane.id === route.paneId ? chat : null;
+  const liveChatPane = liveChat?.pane ?? null;
 
   // Group panes by sanitized workspace label, overlaying live SSE fields on the active pane
   const groupedPanes = useMemo(() => {
@@ -1760,7 +1761,7 @@ export function App() {
     null;
 
   const paneHasAgent = !(
-    (chat?.from === "none" && chat.reason === "no_agent") ||
+    (liveChat?.from === "none" && liveChat.reason === "no_agent") ||
     (activePane !== null && activePane.agent === null)
   );
 

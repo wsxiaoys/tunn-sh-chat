@@ -358,6 +358,276 @@ describe("Repro 1 & Repro 2 integration: agy dedup, replacement rewind, and in-p
     }
   });
 
+  it("aligns duplicate byte-identical USER_INPUT and replayed [step 0 USER_INPUT, step 1 PLANNER_RESPONSE] with jsonl standing()", async () => {
+    const dir = makeTempDir("tunn-chat-user-input-dup-");
+    try {
+      const logDir = join(dir, "brain", "conv-user-dup", ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const transcriptPath = join(logDir, "transcript_full.jsonl");
+
+      const userStep0 = {
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2027-01-01T01:10:00Z",
+        content: "<USER_REQUEST>Summarize the diff</USER_REQUEST>",
+      };
+      const planStep1 = {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2027-01-01T01:10:01Z",
+        content: "Here is the summary.",
+      };
+      const userStep2 = {
+        step_index: 2,
+        type: "USER_INPUT",
+        created_at: "2027-01-01T01:10:02Z",
+        content: "<USER_REQUEST>Any edge cases?</USER_REQUEST>",
+      };
+
+      const tab = makeTab("agy-user-dup", { cwd: dir });
+      const muxer: MuxerClientLike = {
+        sockPath: "/tmp/user-dup.sock",
+        async listTabs() {
+          return { muxer: "fake", tabs: [tab] };
+        },
+        async getScreen() {
+          return { id: tab.id, ansi: true, screen: "> " };
+        },
+        async sendInput() {
+          return { ok: true };
+        },
+      };
+
+      const agyWithFixedRecord = {
+        ...agyAgent,
+        records: {
+          ...agyAgent.records!,
+          of: async () => [transcriptPath],
+          own: async () => transcriptPath,
+        },
+      };
+
+      const service = new ChatService(muxer, {
+        resolveAgent: () => ({
+          info: { id: "agy", name: "Antigravity" },
+          agent: agyWithFixedRecord,
+        }),
+      });
+
+      // (a) Consecutive byte-identical USER_INPUT at step_index: 0 followed by PLANNER_RESPONSE
+      writeFileSync(transcriptPath, makeAgyTranscript([userStep0, userStep0, planStep1]));
+      invalidateAgyFoldCache(transcriptPath);
+
+      const user0Len = Buffer.byteLength(`${JSON.stringify(userStep0)}\n`, "utf8");
+      const foldedA = await foldAgyTranscriptOffsets(transcriptPath);
+      expect(foldedA).not.toBeNull();
+      // standing() rewinds on the second USER_INPUT at step 0, so activeOffsets keeps the second offset
+      expect([...foldedA!.activeOffsets].sort((a, b) => a - b)).toEqual([user0Len, user0Len * 2]);
+
+      const chatA = await service.getPaneChat("agy-user-dup");
+      const userEntriesA = chatA.entries.filter((e) => e.type === "user");
+      const textEntriesA = chatA.entries.filter((e) => e.type === "text");
+      expect(userEntriesA).toHaveLength(1);
+      expect(userEntriesA[0]?.text).toBe("Summarize the diff");
+      expect(textEntriesA).toHaveLength(1);
+      expect(textEntriesA[0]?.text).toBe("Here is the summary.");
+
+      // Also verify consecutive byte-identical USER_INPUT at step_index > 0 (step 2 after [0, 1, 2])
+      writeFileSync(transcriptPath, makeAgyTranscript([userStep0, planStep1, userStep2, userStep2]));
+      invalidateAgyFoldCache(transcriptPath);
+      const chatStep2Dup = await service.getPaneChat("agy-user-dup");
+      expect(chatStep2Dup.entries.filter((e) => e.type === "user").map((e) => e.text)).toEqual([
+        "Summarize the diff",
+        "Any edge cases?",
+      ]);
+      expect(chatStep2Dup.entries.filter((e) => e.type === "text")).toHaveLength(1);
+
+      // (b) Byte-identical [step 0 USER_INPUT, step 1 PLANNER_RESPONSE] replay
+      writeFileSync(transcriptPath, makeAgyTranscript([userStep0, planStep1]));
+      invalidateAgyFoldCache(transcriptPath);
+      const pollInitial = await service.pollPaneState("agy-user-dup", {
+        recordPath: null,
+        after: null,
+        mark: null,
+        fileStamp: null,
+      });
+      expect(pollInitial.chat.entries.filter((e) => e.type === "user")).toHaveLength(1);
+      expect(pollInitial.chat.entries.filter((e) => e.type === "text")).toHaveLength(1);
+
+      // Append an exact byte-identical replay of [step 0 USER_INPUT, step 1 PLANNER_RESPONSE]
+      writeFileSync(
+        transcriptPath,
+        makeAgyTranscript([userStep0, planStep1, userStep0, planStep1]),
+      );
+
+      const chatReplay = await service.getPaneChat("agy-user-dup");
+      expect(chatReplay.entries.filter((e) => e.type === "user")).toHaveLength(1);
+      expect(chatReplay.entries.filter((e) => e.type === "user")[0]?.text).toBe("Summarize the diff");
+      expect(chatReplay.entries.filter((e) => e.type === "text")).toHaveLength(1);
+      expect(chatReplay.entries.filter((e) => e.type === "text")[0]?.text).toBe("Here is the summary.");
+
+      const pollReplay = await service.pollPaneState("agy-user-dup", {
+        recordPath: pollInitial.recordPath,
+        after: pollInitial.chat.after,
+        mark: pollInitial.mark,
+        fileStamp: pollInitial.fileStamp,
+      });
+      expect(pollReplay.chat.fresh).toBe(true);
+      expect(pollReplay.chat.entries.filter((e) => e.type === "user")).toHaveLength(1);
+      expect(pollReplay.chat.entries.filter((e) => e.type === "text")).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never drops concurrent agy appends occurring between initial fold and records.read", async () => {
+    const dir = makeTempDir("tunn-chat-concurrent-append-");
+    try {
+      const logDir = join(dir, "brain", "conv-race", ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const transcriptPath = join(logDir, "transcript_full.jsonl");
+
+      const step0 = {
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2027-01-01T01:20:00Z",
+        content: "<USER_REQUEST>Initial question</USER_REQUEST>",
+      };
+      const step1 = {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2027-01-01T01:20:01Z",
+        content: "Initial answer.",
+      };
+      const step2 = {
+        step_index: 2,
+        type: "USER_INPUT",
+        created_at: "2027-01-01T01:20:02Z",
+        content: "<USER_REQUEST>Concurrent follow-up</USER_REQUEST>",
+      };
+      const step3 = {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2027-01-01T01:20:03Z",
+        content: "Concurrent reply.",
+      };
+      const step4 = {
+        step_index: 4,
+        type: "USER_INPUT",
+        created_at: "2027-01-01T01:20:04Z",
+        content: "<USER_REQUEST>Second concurrent turn</USER_REQUEST>",
+      };
+
+      writeFileSync(transcriptPath, makeAgyTranscript([step0, step1]));
+
+      const tab = makeTab("agy-race", { cwd: dir });
+      const muxer: MuxerClientLike = {
+        sockPath: "/tmp/race.sock",
+        async listTabs() {
+          return { muxer: "fake", tabs: [tab] };
+        },
+        async getScreen() {
+          return { id: tab.id, ansi: true, screen: "> " };
+        },
+        async sendInput() {
+          return { ok: true };
+        },
+      };
+
+      const realRead = agyAgent.records!.read.bind(agyAgent.records!);
+      let pendingAppend: string | null = null;
+
+      const agyWithRacingRead = {
+        ...agyAgent,
+        records: {
+          ...agyAgent.records!,
+          of: async () => [transcriptPath],
+          own: async () => transcriptPath,
+          async read(record: string, from?: Parameters<typeof realRead>[1]) {
+            if (pendingAppend !== null) {
+              const extra = pendingAppend;
+              pendingAppend = null;
+              writeFileSync(record, readFileSync(record, "utf8") + extra);
+            }
+            return realRead(record, from);
+          },
+        },
+      };
+
+      const service = new ChatService(muxer, {
+        resolveAgent: () => ({
+          info: { id: "agy", name: "Antigravity" },
+          agent: agyWithRacingRead,
+        }),
+      });
+
+      // 1. Prime foldCache and poll state on [step0, step1]
+      const poll1 = await service.pollPaneState("agy-race", {
+        recordPath: null,
+        after: null,
+        mark: null,
+        fileStamp: null,
+      });
+      expect(poll1.chat.entries.filter((e) => e.type === "text")).toHaveLength(1);
+      let snapshot = mergeChatDelta(null, poll1.chat);
+
+      // 2. Append step2 so mark changes, and schedule step3 to land right as records.read runs
+      //    (strictly after pollPaneState's initial foldAgyTranscriptOffsets pre-check!)
+      writeFileSync(transcriptPath, makeAgyTranscript([step0, step1, step2]));
+      pendingAppend = `${JSON.stringify(step3)}\n`;
+
+      const poll2 = await service.pollPaneState("agy-race", {
+        recordPath: poll1.recordPath,
+        after: poll1.chat.after,
+        mark: poll1.mark,
+        fileStamp: poll1.fileStamp,
+      });
+      expect(poll2.unchangedTranscript).toBe(false);
+      // Both step2 and concurrently-appended step3 must be returned and never dropped by stale fold
+      expect(poll2.chat.entries.filter((e) => e.type === "user").map((e) => e.text)).toEqual([
+        "Concurrent follow-up",
+      ]);
+      expect(poll2.chat.entries.filter((e) => e.type === "text").map((e) => e.text)).toEqual([
+        "Concurrent reply.",
+      ]);
+
+      snapshot = mergeChatDelta(snapshot, poll2.chat);
+      expect(snapshot.entries.filter((e) => e.type === "text").map((e) => e.text)).toEqual([
+        "Initial answer.",
+        "Concurrent reply.",
+      ]);
+
+      // 3. Also test a concurrent non-monotonic replacement landing inside records.read during delta poll
+      writeFileSync(transcriptPath, makeAgyTranscript([step0, step1, step2, step3, step4]));
+      const replacedStep3 = {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2027-01-01T01:20:05Z",
+        content: "Replaced concurrent reply v2.",
+      };
+      pendingAppend = `${JSON.stringify(replacedStep3)}\n`;
+
+      const poll3 = await service.pollPaneState("agy-race", {
+        recordPath: poll2.recordPath,
+        after: poll2.chat.after,
+        mark: poll2.mark,
+        fileStamp: poll2.fileStamp,
+      });
+      // Non-monotonic append discovered after records.read must trigger fresh: true fallback
+      expect(poll3.chat.fresh).toBe(true);
+      expect(poll3.chat.entries.filter((e) => e.type === "text").map((e) => e.text)).toEqual([
+        "Initial answer.",
+        "Replaced concurrent reply v2.",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("Repro 2: in-place file rewrites shifting byte offsets across 7 poll ticks force fresh: true and keep 1 assistant entry in both PaneWatcher and client mergeChatDelta", async () => {
     const dir = makeTempDir("tunn-chat-repro2-");
     try {
@@ -852,6 +1122,8 @@ describe("Desktop pane auto-recovery, offline state, and live SSE sidebar overla
     expect(appSrc).toContain("resolveDesktopPaneAfterList(");
     expect(appSrc).toContain("overlayLivePane(");
     expect(appSrc).toContain("fetchPanesWithOfflineFallback(");
+    expect(appSrc).toContain("const liveChat = chat && chat.pane.id === route.paneId ? chat : null;");
+    expect(appSrc).toContain('liveChat?.from === "none" && liveChat.reason === "no_agent"');
     expect(appSrc).toContain("noAgent={!paneHasAgent}");
   });
 });
