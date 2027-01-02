@@ -161,25 +161,6 @@ export function SubagentIcon(props: IconProps) {
   );
 }
 
-export function MonitorIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <circle cx="8" cy="8" r="5.25" />
-      <circle cx="8" cy="8" r="1.75" fill="currentColor" stroke="none" />
-    </Svg>
-  );
-}
-
-export function WorkflowIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <rect x="2.5" y="3" width="4" height="4" rx="1" />
-      <rect x="9.5" y="9" width="4" height="4" rx="1" />
-      <path d="M6.5 5H9a1.5 1.5 0 0 1 1.5 1.5V9" />
-    </Svg>
-  );
-}
-
 export function ToolIcon(props: IconProps) {
   return (
     <Svg {...props}>

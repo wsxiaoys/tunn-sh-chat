@@ -178,8 +178,6 @@ button, input, textarea {
 /* Subtle Thin Scrollbars */
 .timeline,
 .sidebar-list,
-.tasks-list,
-.plan-list,
 .slash-menu,
 .model-list,
 .code-block pre,
@@ -190,7 +188,6 @@ button, input, textarea {
 .question-card,
 .question-cmd,
 .question-plan-md,
-.pages-list,
 .note-output-pre {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
@@ -198,8 +195,6 @@ button, input, textarea {
 
 .timeline:hover,
 .sidebar-list:hover,
-.tasks-list:hover,
-.plan-list:hover,
 .slash-menu:hover,
 .model-list:hover,
 .code-block pre:hover,
@@ -210,15 +205,12 @@ button, input, textarea {
 .question-card:hover,
 .question-cmd:hover,
 .question-plan-md:hover,
-.pages-list:hover,
 .note-output-pre:hover {
   scrollbar-color: var(--line) transparent;
 }
 
 .timeline::-webkit-scrollbar,
 .sidebar-list::-webkit-scrollbar,
-.tasks-list::-webkit-scrollbar,
-.plan-list::-webkit-scrollbar,
 .slash-menu::-webkit-scrollbar,
 .model-list::-webkit-scrollbar,
 .code-block pre::-webkit-scrollbar,
@@ -229,7 +221,6 @@ button, input, textarea {
 .question-card::-webkit-scrollbar,
 .question-cmd::-webkit-scrollbar,
 .question-plan-md::-webkit-scrollbar,
-.pages-list::-webkit-scrollbar,
 .note-output-pre::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -237,8 +228,6 @@ button, input, textarea {
 
 .timeline::-webkit-scrollbar-track,
 .sidebar-list::-webkit-scrollbar-track,
-.tasks-list::-webkit-scrollbar-track,
-.plan-list::-webkit-scrollbar-track,
 .slash-menu::-webkit-scrollbar-track,
 .model-list::-webkit-scrollbar-track,
 .code-block pre::-webkit-scrollbar-track,
@@ -249,15 +238,12 @@ button, input, textarea {
 .question-card::-webkit-scrollbar-track,
 .question-cmd::-webkit-scrollbar-track,
 .question-plan-md::-webkit-scrollbar-track,
-.pages-list::-webkit-scrollbar-track,
 .note-output-pre::-webkit-scrollbar-track {
   background: transparent;
 }
 
 .timeline::-webkit-scrollbar-thumb,
 .sidebar-list::-webkit-scrollbar-thumb,
-.tasks-list::-webkit-scrollbar-thumb,
-.plan-list::-webkit-scrollbar-thumb,
 .slash-menu::-webkit-scrollbar-thumb,
 .model-list::-webkit-scrollbar-thumb,
 .code-block pre::-webkit-scrollbar-thumb,
@@ -268,7 +254,6 @@ button, input, textarea {
 .question-card::-webkit-scrollbar-thumb,
 .question-cmd::-webkit-scrollbar-thumb,
 .question-plan-md::-webkit-scrollbar-thumb,
-.pages-list::-webkit-scrollbar-thumb,
 .note-output-pre::-webkit-scrollbar-thumb {
   background: transparent;
   border-radius: 999px;
@@ -276,8 +261,6 @@ button, input, textarea {
 
 .timeline:hover::-webkit-scrollbar-thumb,
 .sidebar-list:hover::-webkit-scrollbar-thumb,
-.tasks-list:hover::-webkit-scrollbar-thumb,
-.plan-list:hover::-webkit-scrollbar-thumb,
 .slash-menu:hover::-webkit-scrollbar-thumb,
 .model-list:hover::-webkit-scrollbar-thumb,
 .code-block pre:hover::-webkit-scrollbar-thumb,
@@ -288,7 +271,6 @@ button, input, textarea {
 .question-card:hover::-webkit-scrollbar-thumb,
 .question-cmd:hover::-webkit-scrollbar-thumb,
 .question-plan-md:hover::-webkit-scrollbar-thumb,
-.pages-list:hover::-webkit-scrollbar-thumb,
 .note-output-pre:hover::-webkit-scrollbar-thumb {
   background: var(--line);
 }
@@ -1495,6 +1477,47 @@ button, input, textarea {
   overflow-wrap: anywhere;
 }
 
+.file-tag .md-file-link,
+.file-tag .file-path-link {
+  padding: 0;
+  margin: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  text-decoration: none;
+  min-width: 0;
+}
+
+.file-tag .file-path-link {
+  display: inline;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 2px;
+}
+
+.file-tag .md-file-link:hover,
+.file-tag .file-path-link:hover {
+  background: transparent;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 2px;
+}
+
+.file-tag .md-file-link.copied {
+  background: transparent;
+  color: var(--done);
+  text-decoration: none;
+}
+
+.file-tag .file-path-link:focus-visible,
+.tool-body-path .file-path-link:focus-visible {
+  outline: 2px solid var(--line-strong);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
 .file-status {
   font-size: 10.5px;
   font-weight: 600;
@@ -2250,6 +2273,7 @@ a.entry-picture-frame:hover {
   margin: 0;
   padding: 12px 14px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.55;
@@ -2260,6 +2284,7 @@ a.entry-picture-frame:hover {
   margin: 12px 0;
   max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--hair);
   border-radius: 8px;
@@ -2445,6 +2470,52 @@ a.entry-picture-frame:hover {
   text-overflow: ellipsis;
 }
 
+.tool-body-path .md-file-link,
+.tool-body-path .file-path-link {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  padding: 0;
+  margin: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  text-decoration: none;
+  vertical-align: bottom;
+}
+
+.tool-body-path .file-path-link {
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 2px;
+}
+
+.tool-body-path .md-file-link-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.tool-body-path .md-file-link:hover,
+.tool-body-path .file-path-link:hover {
+  background: transparent;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 2px;
+}
+
+.tool-body-path .md-file-link.copied {
+  background: transparent;
+  color: var(--done);
+  text-decoration: none;
+}
+
 .tool-copy-btn {
   flex-shrink: 0;
   margin-left: auto;
@@ -2470,6 +2541,7 @@ a.entry-picture-frame:hover {
   color: var(--dim);
   max-height: 280px;
   overflow: auto;
+  overscroll-behavior-x: contain;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -2481,6 +2553,7 @@ a.entry-picture-frame:hover {
   line-height: 1.52;
   max-height: 300px;
   overflow: auto;
+  overscroll-behavior-x: contain;
   border-radius: 6px;
   border: none;
 }
@@ -2885,6 +2958,7 @@ a.entry-picture-frame:hover {
   word-break: break-word;
   max-height: 220px;
   overflow: auto;
+  overscroll-behavior-x: contain;
 }
 
 .files-row {
@@ -2982,8 +3056,7 @@ a.entry-picture-frame:hover {
   overflow: hidden;
 }
 
-.subagent-modal-viewport[data-embed="true"],
-.shell.embed .subagent-modal-backdrop {
+.subagent-modal-viewport[data-embed="true"] {
   padding: max(24px, env(safe-area-inset-top)) 12px max(24px, env(safe-area-inset-bottom));
 }
 
@@ -3073,8 +3146,7 @@ a.entry-picture-frame:hover {
   outline-offset: -2px;
 }
 
-.subagent-modal[data-embed="true"],
-.shell.embed .subagent-modal {
+.subagent-modal[data-embed="true"] {
   height: min(88%, 760px);
 }
 
@@ -3086,8 +3158,7 @@ a.entry-picture-frame:hover {
   -webkit-overflow-scrolling: touch;
 }
 
-.subagent-modal[data-embed="true"] .subagent-modal-body,
-.shell.embed .subagent-modal-body {
+.subagent-modal[data-embed="true"] .subagent-modal-body {
   padding: 14px 14px 18px;
 }
 
@@ -3208,6 +3279,7 @@ a.entry-picture-frame:hover {
   max-height: 200px;
   overflow-x: auto;
   overflow-y: auto;
+  overscroll-behavior-x: contain;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -3795,13 +3867,11 @@ a.entry-picture-frame:hover {
     width: min(100%, 380px);
   }
 
-  .going-popover:not([data-embed="true"]),
-  .shell:not(.embed) .going-popover {
+  .going-popover:not([data-embed="true"]) {
     width: min(var(--anchor-width, calc(100vw - 24px)), 560px);
   }
 
-  .pages-popover:not([data-embed="true"]),
-  .shell:not(.embed) .pages-popover {
+  .pages-popover:not([data-embed="true"]) {
     width: min(var(--anchor-width, calc(100vw - 24px)), 420px);
   }
 }

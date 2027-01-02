@@ -164,8 +164,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         pages: [],
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(html).toBe("");
@@ -184,8 +182,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         plan: activePlan,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(activeHtml).toContain("going-chip is-active");
@@ -204,8 +200,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         plan: donePlan,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(doneHtml).toContain('class="going-chip"');
@@ -222,8 +216,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         ],
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(html).toContain("going-chip is-active is-working");
@@ -240,8 +232,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         ],
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(html).toContain('class="going-chip"');
@@ -265,8 +255,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         ],
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(html).toContain("going-chip is-active is-working");
@@ -286,8 +274,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         goal: activeGoal,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(activeHtml).toContain("going-chip is-active");
@@ -298,8 +284,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         goal: blockedGoal,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(blockedHtml).toContain("going-chip is-blocked");
@@ -310,8 +294,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         goal: doneGoal,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(doneHtml).toContain('class="going-chip"');
@@ -328,8 +310,6 @@ describe("GoingChips & buildGoingChipModel", () => {
         pages,
         goingOpen: false,
         pagesOpen: true,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(html).toContain("going-pages-chip open");
@@ -531,7 +511,7 @@ describe("PagesPopover SSR rendering", () => {
     expect(html).toContain("just now");
   });
 
-  it("invokes onClose on page link click in desktop and embed modes while preserving embed stopPropagation", () => {
+  it("invokes onClose on page link click without legacy pre-T-671 stopPropagation", () => {
     const pages: ChatPage[] = [
       { url: "https://example.com/dashboard", title: "Live Dashboard", at: NOW - 10_000 },
     ];
@@ -550,47 +530,24 @@ describe("PagesPopover SSR rendering", () => {
       return findAnchor(el.props?.children);
     };
 
-    // Desktop mode: invokes onClose, does not require stopPropagation
-    let desktopClosed = 0;
-    let desktopStopped = 0;
-    const desktopTree = PagesPopoverContent({
+    let closed = 0;
+    let stopped = 0;
+    const tree = PagesPopoverContent({
       pages,
-      embed: false,
       nowMs: NOW,
       onClose: () => {
-        desktopClosed += 1;
+        closed += 1;
       },
     });
-    const desktopAnchor = findAnchor(desktopTree);
-    expect(desktopAnchor).not.toBeNull();
-    desktopAnchor!.props.onClick({
+    const anchor = findAnchor(tree);
+    expect(anchor).not.toBeNull();
+    anchor!.props.onClick({
       stopPropagation: () => {
-        desktopStopped += 1;
+        stopped += 1;
       },
     });
-    expect(desktopClosed).toBe(1);
-    expect(desktopStopped).toBe(0);
-
-    // Embed mode: calls both stopPropagation and onClose
-    let embedClosed = 0;
-    let embedStopped = 0;
-    const embedTree = PagesPopoverContent({
-      pages,
-      embed: true,
-      nowMs: NOW,
-      onClose: () => {
-        embedClosed += 1;
-      },
-    });
-    const embedAnchor = findAnchor(embedTree);
-    expect(embedAnchor).not.toBeNull();
-    embedAnchor!.props.onClick({
-      stopPropagation: () => {
-        embedStopped += 1;
-      },
-    });
-    expect(embedClosed).toBe(1);
-    expect(embedStopped).toBe(1);
+    expect(closed).toBe(1);
+    expect(stopped).toBe(0);
 
     // Going.tsx PagesPopover closes popover when a page link is clicked
     const goingSrc = readFileSync(
@@ -599,6 +556,7 @@ describe("PagesPopover SSR rendering", () => {
     );
     expect(goingSrc).toContain("onOpenChange(false);");
     expect(goingSrc).toMatch(/<PagesPopoverContent[\s\S]*?onClose=\{handleClose\}/);
+    expect(goingSrc).not.toContain("stopPropagation");
   });
 });
 

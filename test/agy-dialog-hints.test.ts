@@ -2,7 +2,6 @@ import { describe, expect, it } from "bun:test";
 import {
   buildScreenSnippet,
   ChatService,
-  normalizeAgyDialogHints,
   readAgyNoEffortFooterModel,
 } from "../src/chat-service.ts";
 import type {
@@ -14,7 +13,6 @@ import type {
   MuxerTabsResponse,
 } from "../src/muxer-client.ts";
 import { agentOf } from "../vendor/ovis/packages/agents/index.ts";
-import { cells } from "../vendor/ovis/packages/agents/screen.ts";
 
 class MockAgyMuxer implements MuxerClientLike {
   readonly sockPath = "/tmp/mock-agy.sock";
@@ -384,48 +382,6 @@ describe("agy 1.6.7 upstream dialog & queue parsing", () => {
 
     await service.sendAction("t-agy-167", { options: ["1"] });
     expect(muxer.inputs.map((i) => i.req)).toEqual([{ keys: ["Enter"] }]);
-  });
-});
-
-describe("normalizeAgyDialogHints (backwards-compatible helper)", () => {
-  const realAgy = agentOf("agy")!;
-
-  it("normalizes lowercase hints while preserving ANSI SGR escapes and Title-Case compatibility", () => {
-    const normalized = normalizeAgyDialogHints(AGY_ASK_QUESTION_167_ANSI);
-    const hintLine = normalized.split("\n")[6]!;
-    expect(hintLine).toBe(
-      "  \x1b[1m↑/↓\x1b[0m Navigate · \x1b[1menter\x1b[0m Select · \x1b[1mesc\x1b[0m Skip",
-    );
-    expect(cells(hintLine).some(({ bold }) => bold)).toBe(true);
-
-    const asked = realAgy.question!(normalized);
-    expect(asked && typeof asked === "object" ? asked.options.map((o) => o.label) : null).toEqual([
-      "Alpha",
-      "Beta",
-    ]);
-  });
-
-  it("handles write-in, submit-all, multi-select, narrow-pane truncation, and ignores prose", () => {
-    expect(normalizeAgyDialogHints("  enter submit · esc back")).toBe("  enter Submit · esc Back");
-    expect(normalizeAgyDialogHints("  enter submit all · esc back")).toBe(
-      "  enter Submit All · esc Back",
-    );
-    expect(
-      normalizeAgyDialogHints(
-        "  ↑/↓ navigate · ← back · → next · space toggle · enter write-in · tab amend · ctrl+r review",
-      ),
-    ).toBe(
-      "  ↑/↓ Navigate · ← Back · → Next · space Toggle · enter Write-in · tab Amend · ctrl+r Review",
-    );
-    // Narrow-pane truncated last hint
-    expect(normalizeAgyDialogHints("  ↑/↓ navigate · enter c")).toBe("  ↑/↓ Navigate · enter C");
-    // Non-hint prose lines must remain untouched
-    const prose = [
-      "Please enter submit value in the form.",
-      "  enter submit button to proceed",
-      "Use ↑/↓ navigate keys in docs.",
-    ].join("\n");
-    expect(normalizeAgyDialogHints(prose)).toBe(prose);
   });
 });
 

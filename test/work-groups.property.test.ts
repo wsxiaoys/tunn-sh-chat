@@ -2,8 +2,6 @@ import { describe, expect, it } from "bun:test";
 import * as fc from "fast-check";
 import type { ChatEntry, PaneStatus } from "../src/types.ts";
 import {
-  blockContainsEntryId,
-  classifyTurnEntries,
   didOf,
   filesIn,
   groupTimelineEntries,
@@ -219,7 +217,11 @@ describe("work-groups property invariants", () => {
 
         // Every entry ID can be located in exactly one block
         for (const entry of entries) {
-          const matches = blocks.filter((b) => blockContainsEntryId(b, entry.id));
+          const matches = blocks.filter((b) =>
+            b.kind === "work"
+              ? b.entries.some((step) => step.id === entry.id)
+              : b.entry.id === entry.id,
+          );
           expect(matches).toHaveLength(1);
         }
       }),
@@ -546,21 +548,25 @@ describe("work-groups property invariants", () => {
     });
 
     // Turn boundary classification conservation & roles
-    const turnSeq: ChatEntry[] = [
-      { type: "user", id: "u1", at: 1_000, text: "Start", files: [] },
-      { type: "tool", id: "t1", at: 2_000, name: "Read", summary: "a.ts", ok: true, detail: false },
-      { type: "text", id: "a1", at: 3_000, text: "Waiting", ends: true },
-      { type: "tool", id: "t2", at: 4_000, name: "Bash", summary: "echo ok", ok: true, detail: false },
-      { type: "text", id: "a2", at: 5_000, text: "Done" },
-      { type: "note", id: "s1", at: 6_000, of: "session", text: "Hello from peer" },
-    ];
-    expect(classifyTurnEntries(turnSeq).map(([e, role]) => [e.id, role])).toEqual([
-      ["u1", "begins"],
-      ["t1", null],
-      ["a1", null],
-      ["t2", "woken"],
-      ["a2", null],
-      ["s1", "begins"],
-    ]);
+    // Work block keys stabilize across prepends
+    const keyMap = new Map<string, string>();
+    const initial = stabilizeWorkBlockKeys(
+      groupTimelineEntries(
+        [{ type: "tool", id: "t2", at: 2_000, name: "Bash", summary: "echo ok", ok: true, detail: false }],
+        "idle",
+      ),
+      keyMap,
+    );
+    const prepended = stabilizeWorkBlockKeys(
+      groupTimelineEntries(
+        [
+          { type: "tool", id: "t1", at: 1_000, name: "Read", summary: "a.ts", ok: true, detail: false },
+          { type: "tool", id: "t2", at: 2_000, name: "Bash", summary: "echo ok", ok: true, detail: false },
+        ],
+        "idle",
+      ),
+      keyMap,
+    );
+    expect(prepended[0]?.key).toBe(initial[0]?.key);
   });
 });

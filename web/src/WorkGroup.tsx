@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
 import { ChevronIcon, SpinnerIcon } from "./Icons.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { ToolRow } from "./ToolRow.tsx";
+import { useVisibleClock } from "./visible-clock.ts";
 import {
   formatDuration,
   shouldClampThinkingText,
@@ -10,12 +11,33 @@ import {
   type WorkItemEntry,
 } from "./work-groups.ts";
 
+export function syncCollapseScrollRestore(
+  prevExpanded: boolean,
+  expanded: boolean,
+  el: Pick<HTMLElement, "scrollIntoView"> | null,
+): boolean {
+  if (prevExpanded && !expanded) {
+    el?.scrollIntoView?.({ block: "nearest" });
+  }
+  return expanded;
+}
+
 function ThinkingStep({ text, embed = false }: { text: string; embed?: boolean }) {
   const clampable = shouldClampThinkingText(text);
   const [expanded, setExpanded] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const prevExpandedRef = useRef(false);
+
+  useEffect(() => {
+    prevExpandedRef.current = syncCollapseScrollRestore(
+      prevExpandedRef.current,
+      expanded,
+      rootRef.current,
+    );
+  }, [expanded]);
 
   return (
-    <div className="work-thinking">
+    <div className="work-thinking" ref={rootRef}>
       <div className={`work-thinking-content${clampable && !expanded ? " clamped" : ""}`}>
         <Markdown text={text} embed={embed} />
       </div>
@@ -92,14 +114,7 @@ export const WorkGroup = React.memo(
     embed?: boolean;
   }) {
     const [open, setOpen] = useState(false);
-    const [nowMs, setNowMs] = useState(() => Date.now());
-
-    useEffect(() => {
-      if (!active) return;
-      setNowMs(Date.now());
-      const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-      return () => window.clearInterval(timer);
-    }, [active]);
+    const nowMs = useVisibleClock(1_000, active);
 
     const summary = summarizeWorkGroup(entries, active, nowMs);
 
@@ -153,7 +168,7 @@ export const WorkGroup = React.memo(
                 );
               }
               if (entry.type === "files") {
-                return <FilesRow key={entry.id} entry={entry} cwd={cwd} compact />;
+                return <FilesRow key={entry.id} entry={entry} cwd={cwd} embed={embed} compact />;
               }
               return null;
             })}

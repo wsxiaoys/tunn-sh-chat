@@ -722,7 +722,7 @@ describe("T-644 Fix 5: dual-modal stacking, Escape layering, stale helper pollin
       "padding: 18px 24px 20px calc(24px + var(--scrollbar-gutter, 0px));",
     );
     expect(css).toContain(
-      ".shell.embed .subagent-modal-body {\n  padding: 14px 14px 18px;\n}",
+      '.subagent-modal[data-embed="true"] .subagent-modal-body {\n  padding: 14px 14px 18px;\n}',
     );
   });
 });

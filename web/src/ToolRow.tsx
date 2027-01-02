@@ -10,7 +10,7 @@ import {
   ToolCategoryIcon,
   XIcon,
 } from "./Icons.tsx";
-import { LinkedText } from "./LinkedText.tsx";
+import { FilePathLink, LinkedText } from "./LinkedText.tsx";
 import { formatToolSummary } from "./work-groups.ts";
 
 type ToolEntry = Extract<ChatEntry, { type: "tool" }>;
@@ -330,7 +330,15 @@ export const ToolRow = React.memo(function ToolRow({
             <div className="tool-body-top tool-body-top-end">
               {detail?.path && (
                 <span className="tool-body-path" title={detail.path}>
-                  {formatToolSummary("", detail.path, cwd) || detail.path}
+                  <FilePathLink
+                    rawPath={detail.path}
+                    cwd={cwd}
+                    embed={embed}
+                    className="tool-body-path-link"
+                    title={detail.path}
+                  >
+                    {formatToolSummary("", detail.path, cwd) || detail.path}
+                  </FilePathLink>
                 </span>
               )}
               <button

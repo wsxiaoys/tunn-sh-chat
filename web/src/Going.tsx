@@ -723,14 +723,12 @@ export function GoingPopover({
 
 export interface PagesPopoverContentProps {
   pages: readonly ChatPage[];
-  embed?: boolean;
   nowMs?: number;
   onClose?: () => void;
 }
 
 export function PagesPopoverContent({
   pages,
-  embed = false,
   nowMs: fixedNowMs,
   onClose,
 }: PagesPopoverContentProps) {
@@ -759,14 +757,7 @@ export function PagesPopoverContent({
                 target="_blank"
                 rel="noopener noreferrer"
                 title={page.url}
-                onClick={
-                  embed || onClose
-                    ? (e) => {
-                        if (embed) e.stopPropagation();
-                        onClose?.();
-                      }
-                    : undefined
-                }
+                onClick={onClose ? () => onClose() : undefined}
               >
                 <GlobeIcon size={13} className="going-page-icon" />
                 <span className="going-page-title">{title}</span>
@@ -786,6 +777,7 @@ export interface PagesPopoverProps extends PagesPopoverContentProps {
   onOpenChange: (open: boolean) => void;
   anchorRef?: RefObject<HTMLElement | null>;
   maxHeight?: number;
+  embed?: boolean;
 }
 
 export function PagesPopover({
@@ -846,7 +838,6 @@ export function PagesPopover({
           >
             <PagesPopoverContent
               pages={pages}
-              embed={embed}
               nowMs={nowMs}
               onClose={handleClose}
             />
@@ -872,8 +863,6 @@ export function GoingChips({
   maxHeight,
   onGoingOpenChange,
   onPagesOpenChange,
-  onToggleGoing,
-  onTogglePages,
   onInspectHelper,
 }: {
   goal?: ChatGoal | null;
@@ -890,8 +879,6 @@ export function GoingChips({
   maxHeight?: number;
   onGoingOpenChange?: (open: boolean) => void;
   onPagesOpenChange?: (open: boolean) => void;
-  onToggleGoing?: () => void;
-  onTogglePages?: () => void;
   onInspectHelper?: (task: ChatTask) => void;
 }) {
   const model = buildGoingChipModel({ goal, plan, tasks });
@@ -900,19 +887,11 @@ export function GoingChips({
   if (!model.visible && !hasPages) return null;
 
   const handleGoingOpenChange = (nextOpen: boolean) => {
-    if (onGoingOpenChange) {
-      onGoingOpenChange(nextOpen);
-    } else if (nextOpen !== goingOpen) {
-      onToggleGoing?.();
-    }
+    onGoingOpenChange?.(nextOpen);
   };
 
   const handlePagesOpenChange = (nextOpen: boolean) => {
-    if (onPagesOpenChange) {
-      onPagesOpenChange(nextOpen);
-    } else if (nextOpen !== pagesOpen) {
-      onTogglePages?.();
-    }
+    onPagesOpenChange?.(nextOpen);
   };
 
   return (

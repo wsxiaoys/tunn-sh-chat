@@ -328,7 +328,6 @@ describe("NewPaneModal short-viewport flex-shrink and thin-scrollbar CSS contrac
       ".question-card",
       ".question-cmd",
       ".question-plan-md",
-      ".pages-list",
       ".note-output-pre",
     ];
     for (const sel of requiredSelectors) {

@@ -119,7 +119,6 @@ import {
   filterOutPanePendingMessages,
   formatCloseConfirmCopy,
   purgePaneImperativeState,
-  requiresCloseConfirmation,
   resolveNewPaneId,
   resolvePostCloseTarget,
   resolveWorkspaceNewTabTarget,
@@ -403,6 +402,62 @@ export function syncViewportHeight(
     root.style.removeProperty("--app-height");
   }
   root.style.setProperty("--app-top", `${top}px`);
+}
+
+export interface QuestionDismissFocusState {
+  readonly paneId: string | null;
+  readonly hasQuestion: boolean;
+}
+
+export function shouldRestoreComposerFocusAfterQuestion(params: {
+  prev: QuestionDismissFocusState;
+  paneId: string | null;
+  hasQuestion: boolean;
+  embed: boolean;
+  isDesktopFinePointer: boolean;
+  newPaneOpen: boolean;
+  hasHelperTask: boolean;
+  activeElement: unknown;
+  body: unknown;
+}): boolean {
+  const dismissedOnSamePane =
+    params.prev.hasQuestion &&
+    !params.hasQuestion &&
+    params.paneId !== null &&
+    params.prev.paneId === params.paneId;
+  if (!dismissedOnSamePane) return false;
+  if (params.embed || !params.isDesktopFinePointer) return false;
+  if (params.newPaneOpen || params.hasHelperTask) return false;
+  return params.activeElement === null || params.activeElement === params.body;
+}
+
+export interface GlobalEscapeEventLike {
+  readonly key: string;
+  readonly repeat?: boolean;
+  readonly defaultPrevented: boolean;
+  readonly isComposing?: boolean;
+  preventDefault(): void;
+}
+
+export type GlobalEscapeAction = "ignore" | "prevent-only" | "cancel-confirm-close" | "close-drawer";
+
+export function resolveGlobalEscapeAction(
+  e: GlobalEscapeEventLike,
+  state: {
+    confirmClosePaneId: string | null;
+    closingPaneId: string | null;
+    drawerOpen: boolean;
+  },
+): GlobalEscapeAction {
+  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return "ignore";
+  if (e.repeat) return "prevent-only";
+  if (state.confirmClosePaneId && state.closingPaneId !== state.confirmClosePaneId) {
+    return "cancel-confirm-close";
+  }
+  if (state.drawerOpen) {
+    return "close-drawer";
+  }
+  return "ignore";
 }
 
 export function SidebarGroupHeader({
@@ -802,12 +857,22 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
-      if (confirmClosePaneId && closingPaneId !== confirmClosePaneId) {
+      const action = resolveGlobalEscapeAction(e, {
+        confirmClosePaneId,
+        closingPaneId,
+        drawerOpen,
+      });
+      if (action === "ignore") return;
+      if (action === "prevent-only") {
+        e.preventDefault();
+        return;
+      }
+      if (action === "cancel-confirm-close") {
         e.preventDefault();
         setConfirmClosePaneId(null);
         return;
       }
-      if (drawerOpen) {
+      if (action === "close-drawer") {
         e.preventDefault();
         setDrawerOpen(false);
       }
@@ -1683,15 +1748,28 @@ export function App() {
     const conflict = activeDraftConflict;
     const paneId = route.paneId;
     if (!conflict || !paneId) return;
+    const currentDraft = draftRef.current;
     setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
     if (conflict.pendingId) {
-      setPendingMessages((prev) => dismissPendingMessage(prev, conflict.pendingId!));
+      setPendingMessages(
+        (prev) =>
+          resolveDismissDraftConflict({
+            conflict,
+            pendingMessages: prev,
+            currentDraft,
+          }).nextPending,
+      );
     }
-    if (draftRef.current.trim().length === 0 && conflict.text.length > 0) {
-      draftRef.current = conflict.text;
+    const { restoredDraft } = resolveDismissDraftConflict({
+      conflict,
+      pendingMessages: [],
+      currentDraft,
+    });
+    if (restoredDraft !== null) {
+      draftRef.current = restoredDraft;
       sendTickGuardRef.current = null;
-      setDraft(conflict.text);
-      writeStoredDraft(paneId, conflict.text, draftsRef.current);
+      setDraft(restoredDraft);
+      writeStoredDraft(paneId, restoredDraft, draftsRef.current);
     }
   }, [activeDraftConflict, route.paneId]);
 
@@ -1980,14 +2058,9 @@ export function App() {
     (pane: PaneSummary) => {
       if (closingPaneId) return;
       setSidebarError(null);
-      if (requiresCloseConfirmation(pane.status)) {
-        setConfirmClosePaneId(pane.id);
-        return;
-      }
-      setConfirmClosePaneId(null);
-      void handleConfirmClosePane(pane.id);
+      setConfirmClosePaneId(pane.id);
     },
-    [closingPaneId, handleConfirmClosePane],
+    [closingPaneId],
   );
 
   const hasBlockedPane = useMemo(() => {
@@ -2000,6 +2073,36 @@ export function App() {
   const currentHelperTask = activeHelper
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
     : null;
+
+  const hasQuestion = Boolean(chat?.question);
+  const prevQuestionStateRef = useRef<QuestionDismissFocusState>({
+    paneId: route.paneId,
+    hasQuestion,
+  });
+
+  // Restore Composer focus on desktop when a pending QuestionBar clears on the same pane
+  useEffect(() => {
+    const prev = prevQuestionStateRef.current;
+    prevQuestionStateRef.current = { paneId: route.paneId, hasQuestion };
+    const isDesktopFinePointer =
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(pointer: fine) and (min-width: 769px)")?.matches);
+    if (
+      shouldRestoreComposerFocusAfterQuestion({
+        prev,
+        paneId: route.paneId,
+        hasQuestion,
+        embed: route.embed,
+        isDesktopFinePointer,
+        newPaneOpen,
+        hasHelperTask: Boolean(currentHelperTask),
+        activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        body: typeof document !== "undefined" ? document.body : null,
+      })
+    ) {
+      composerFocusRef.current?.();
+    }
+  }, [route.paneId, hasQuestion, route.embed, newPaneOpen, currentHelperTask]);
 
   const mainDropDisabled =
     !route.paneId || !paneHasAgent || Boolean(currentHelperTask) || newPaneOpen;
@@ -2193,7 +2296,11 @@ export function App() {
         return (
           <div className="empty-state">
             <h2>No pane selected</h2>
-            <p>Select an active pane from the sidebar to view its conversation.</p>
+            <p>
+              {route.embed
+                ? "Select a tab to view its conversation."
+                : "Select an active pane from the sidebar to view its conversation."}
+            </p>
           </div>
         );
       case "loading-hidden":
@@ -2606,7 +2713,6 @@ export function App() {
           focusRef={composerFocusRef}
           clearAttachmentsRef={composerClearAttachmentsRef}
           externalDragging={!route.embed && mainDragging && !mainDropDisabled}
-          dropManagedExternally={!route.embed}
           onChangeDraft={handleDraftChange}
           onSend={handleSend}
           onInterrupt={() => void handleAction({ interrupt: true })}
