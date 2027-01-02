@@ -1231,6 +1231,7 @@ export function Composer({
             maxHeight={goingPopoverMaxHeight}
             pages={pages}
             embed={embed}
+            onClose={() => setPagesOpen(false)}
           />
         )}
 

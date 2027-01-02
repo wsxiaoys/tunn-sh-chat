@@ -5,6 +5,7 @@ import {
   ChatService,
   deriveStatus,
   FRESH_SUBMIT_GRACE_MS,
+  isTaskActive,
 } from "../src/chat-service.ts";
 import type {
   MuxerClientLike,
@@ -628,5 +629,165 @@ describe("deriveStatus & ChatService with records.inTurn() and agent.leaves()", 
     expect(polled.unchangedTranscript).toBe(true);
     expect(inTurnCalls).toBe(2);
     expect(polled.chat.pane.status).toBe("done");
+
+    // listPanes() propagates records.inTurn for cached working panes when work.activity is absent
+    inTurnResult = false;
+    const panesEnded = await service.listPanes();
+    expect(inTurnCalls).toBe(3);
+    expect(panesEnded.panes[0]?.status).toBe("idle");
+
+    inTurnResult = true;
+    const panesRunning = await service.listPanes();
+    expect(inTurnCalls).toBe(4);
+    expect(panesRunning.panes[0]?.status).toBe("working");
+
+    // Zero overhead on listPanes() when work.activity is present or pane is idle/uncached
+    workActivity = { type: "activity", working: true, at: 2_000 } as Work["activity"];
+    const panesWithActivity = await service.listPanes();
+    expect(inTurnCalls).toBe(4);
+    expect(panesWithActivity.panes[0]?.status).toBe("working");
+
+    workActivity = undefined;
+    tab.status = { state: "idle" };
+    const panesIdle = await service.listPanes();
+    expect(inTurnCalls).toBe(4);
+    expect(panesIdle.panes[0]?.status).toBe("idle");
+
+    // Uncached working pane does not call inTurn()
+    const uncachedTab = makeTab({ id: "pane-uncached", status: { state: "working" } });
+    muxer.tabs = [uncachedTab];
+    const panesUncached = await service.listPanes();
+    expect(inTurnCalls).toBe(4);
+    expect(panesUncached.panes[0]?.status).toBe("working");
+  });
+
+  it("treats unknown && ended === null tasks as active across sortTasks, #collectWork helper step, and pollPaneState fast path", async () => {
+    expect(isTaskActive({ state: "runs", ended: null })).toBe(true);
+    expect(isTaskActive({ state: "unknown", ended: null })).toBe(true);
+    expect(isTaskActive({ state: "unknown", ended: 1_000 })).toBe(false);
+    expect(isTaskActive({ state: "done", ended: 1_000 })).toBe(false);
+
+    let helperStep = "Initial step";
+    let helperMark = "hm-1";
+    let workCalls = 0;
+
+    // 35 newer finished tasks plus 1 older live unknown task and 1 finished unknown task
+    const finishedTasks = Array.from({ length: 35 }, (_, idx) => ({
+      id: `done-${idx}`,
+      title: `Finished ${idx}`,
+      state: "done" as const,
+      began: 10_000 + idx,
+      ended: 20_000 + idx,
+    }));
+    const liveUnknownTask = {
+      id: "helper-unk-live",
+      title: "Live unknown helper",
+      state: "unknown" as const,
+      began: 500,
+      ended: null,
+      kind: "helper" as const,
+      talks: true as const,
+    };
+    const finishedUnknownTask = {
+      id: "helper-unk-done",
+      title: "Finished unknown helper",
+      state: "unknown" as const,
+      began: 30_000,
+      ended: 30_500,
+      kind: "helper" as const,
+      talks: true as const,
+    };
+
+    const records: Records = {
+      of: async () => ["/tmp/unknown-tasks.jsonl"],
+      own: async () => "/tmp/unknown-tasks.jsonl",
+      read: async (path) => {
+        if (path.endsWith("#helper-unk-live")) {
+          return {
+            entries: [{ type: "tool", id: "t1", at: 1_000, name: "Read", summary: helperStep, ok: true, detail: false }],
+            shown: [],
+            before: null,
+            after: "10",
+          };
+        }
+        if (path.endsWith("#helper-unk-done")) {
+          return {
+            entries: [{ type: "tool", id: "t2", at: 1_000, name: "Read", summary: "Should not appear", ok: true, detail: false }],
+            shown: [],
+            before: null,
+            after: "10",
+          };
+        }
+        return {
+          entries: [{ type: "text", id: "a1", at: 2_000, text: "Working on helpers." }],
+          shown: ["Working on helpers."],
+          before: null,
+          after: "50",
+        };
+      },
+      helper: async (_recordPath, taskId) =>
+        taskId.startsWith("helper-unk-") ? `/tmp/unknown-tasks.jsonl#${taskId}` : null,
+      work: async () => {
+        workCalls += 1;
+        return {
+          goesOn: () => true as never,
+          tasks: () => [...finishedTasks, finishedUnknownTask, liveUnknownTask],
+          plan: [],
+          made: new Set<string>(),
+          titles: new Map<string, string>(),
+          calls: new Map<string, string>(),
+          queue: () => [],
+          rings: () => [] as never,
+          goal: undefined,
+          worked: 0,
+          whole: true,
+          activity: undefined,
+        } as unknown as ReturnType<NonNullable<Records["work"]>>;
+      },
+      detail: async () => null,
+      mark: async (path) => (path.includes("#") ? helperMark : "parent-m1"),
+      about: async () => null,
+    };
+
+    const customAgent: Agent = {
+      id: "unknown-helper-agent",
+      name: "UnknownHelperAgent",
+      records,
+    };
+
+    const tab = makeTab({ id: "pane-unk", status: { state: "working" } });
+    const muxer = new StubMuxer([tab], { "pane-unk": "Working on helpers." });
+    const service = new ChatService(muxer, {
+      resolveAgent: () => ({
+        info: { id: "unknown-helper-agent", name: "UnknownHelperAgent" },
+        agent: customAgent,
+      }),
+    });
+
+    const initial = await service.getPaneChat("pane-unk");
+    expect(initial.tasks).toBeDefined();
+    // Live unknown task sorts into active group (index 0) and is NOT evicted behind 35 finished tasks
+    expect(initial.tasks![0]?.id).toBe("helper-unk-live");
+    // #collectWork reads helper step for live unknown task
+    expect(initial.tasks![0]?.step).toBe("Read Initial step");
+    // Finished unknown task (ended !== null) is sorted into finished and does not populate live step
+    const finishedUnk = initial.tasks!.find((t) => t.id === "helper-unk-done");
+    expect(finishedUnk).toBeDefined();
+    expect(finishedUnk?.step).toBeUndefined();
+
+    // Update helper step while parent mark remains unchanged ("parent-m1")
+    const workCallsBeforePoll = workCalls;
+    helperStep = "Updated step";
+    helperMark = "hm-2";
+
+    const polled = await service.pollPaneState("pane-unk", {
+      recordPath: "/tmp/unknown-tasks.jsonl",
+      after: "50",
+      mark: "parent-m1",
+    });
+    expect(polled.unchangedTranscript).toBe(true);
+    expect(workCalls).toBeGreaterThan(workCallsBeforePoll);
+    expect(polled.chat.tasks?.[0]?.id).toBe("helper-unk-live");
+    expect(polled.chat.tasks?.[0]?.step).toBe("Read Updated step");
   });
 });

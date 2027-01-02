@@ -58,6 +58,43 @@ describe("addressesIn", () => {
       "https://example.com/a",
       "https://example.com/b",
     ]);
+
+    // Unmatched closing delimiters mid-scan stop before subsequent bracketed groups
+    expect(addressesIn("see (https://example.com/a)(note)").map((m) => m.raw)).toEqual([
+      "https://example.com/a",
+    ]);
+    expect(addressesIn("[https://example.com/a][1]").map((m) => m.raw)).toEqual([
+      "https://example.com/a",
+    ]);
+    expect(addressesIn("[http://[::1]:7318/api/health][1]").map((m) => m.raw)).toEqual([
+      "http://[::1]:7318/api/health",
+    ]);
+
+    // Legitimately balanced inner brackets and IPv6 literals remain intact
+    expect(addressesIn("https://example.com/foo_(bar)(baz)").map((m) => m.raw)).toEqual([
+      "https://example.com/foo_(bar)(baz)",
+    ]);
+    expect(addressesIn("http://[::1]:7318/api/health").map((m) => m.raw)).toEqual([
+      "http://[::1]:7318/api/health",
+    ]);
+
+    // Truncated ellipsis inside enclosing parens/brackets or before punctuation is rejected
+    expect(addressesIn("(see https://example.com/very-long...)")).toEqual([]);
+    expect(addressesIn("(see https://example.com/very-long…)")).toEqual([]);
+    expect(addressesIn("[https://example.com/very-long...]")).toEqual([]);
+    expect(addressesIn("https://example.com/very-long...!")).toEqual([]);
+
+    // Mid-URL compare ranges with `...` continue to linkify cleanly
+    expect(
+      addressesIn("https://github.com/wsxiaoys/tunn-sh-chat/compare/309f0e9...ccace49").map(
+        (m) => m.raw,
+      ),
+    ).toEqual(["https://github.com/wsxiaoys/tunn-sh-chat/compare/309f0e9...ccace49"]);
+    expect(
+      addressesIn("(see https://github.com/wsxiaoys/tunn-sh-chat/compare/309f0e9...ccace49)").map(
+        (m) => m.raw,
+      ),
+    ).toEqual(["https://github.com/wsxiaoys/tunn-sh-chat/compare/309f0e9...ccace49"]);
   });
 
   it("stops cleanly at CJK and full-width characters while allowing CJK before URLs", () => {

@@ -237,6 +237,7 @@ export function addressesIn(text: string): AddressMatch[] {
     const limit = Math.min(text.length, start + MAX_URL_LENGTH + 1);
     let inQueryOrHash = false;
     let stoppedAtScheme = false;
+    const openStack: string[] = [];
 
     while (i < limit) {
       // Stop before a second concatenated http(s):// outside query/fragment unless preceded by /
@@ -259,6 +260,15 @@ export function addressesIn(text: string): AddressMatch[] {
       if (STOP_CHAR_RE.test(ch)) {
         break;
       }
+      if (ch === "(") {
+        openStack.push(")");
+      } else if (ch === "[") {
+        openStack.push("]");
+      } else if (ch === ")" || ch === "]") {
+        if (openStack.pop() !== ch) {
+          break;
+        }
+      }
       if (ch === "?" || ch === "#") {
         inQueryOrHash = true;
       }
@@ -271,20 +281,25 @@ export function addressesIn(text: string): AddressMatch[] {
     // Reject overlong URLs
     if (rawBeforeTrim.length > MAX_URL_LENGTH) continue;
 
-    // Reject truncated ellipsis URLs (e.g. https://example.com/foo... or https://example.com/foo…)
-    if (rawBeforeTrim.endsWith("...") || text[scanEnd] === "\u2026") {
-      continue;
-    }
-
     const trimmed = trimCandidate(rawBeforeTrim);
     if (trimmed.length <= prefix.length) continue;
+
+    const end = start + trimmed.length;
+
+    // Reject truncated ellipsis URLs (e.g. https://example.com/foo..., (see https://example.com/foo...), or https://example.com/foo…)
+    if (
+      text.slice(end, end + 3) === "..." ||
+      text[end] === "\u2026" ||
+      rawBeforeTrim.endsWith("...") ||
+      text[scanEnd] === "\u2026"
+    ) {
+      continue;
+    }
 
     const afterScan = text.slice(scanEnd, scanEnd + 128);
     if (hasTemplatePlaceholder(trimmed, afterScan)) {
       continue;
     }
-
-    const end = start + trimmed.length;
 
     if (isFile) {
       const copyPath = parseFileUriForCopy(trimmed);
