@@ -401,23 +401,27 @@ function PendingUserMessage({
               <span className="pending-error-text">
                 {message.error || "Failed to send"}
               </span>
-              {onRetry && (
-                <button
-                  type="button"
-                  className="pending-action-btn"
-                  onClick={() => onRetry(message.id)}
-                >
-                  Retry
-                </button>
-              )}
-              {onDismiss && (
-                <button
-                  type="button"
-                  className="pending-action-btn muted"
-                  onClick={() => onDismiss(message.id)}
-                >
-                  Dismiss
-                </button>
+              {(onRetry || onDismiss) && (
+                <span className="msg-pending-actions">
+                  {onRetry && (
+                    <button
+                      type="button"
+                      className="pending-action-btn"
+                      onClick={() => onRetry(message.id)}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {onDismiss && (
+                    <button
+                      type="button"
+                      className="pending-action-btn muted"
+                      onClick={() => onDismiss(message.id)}
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </span>
               )}
             </>
           )}

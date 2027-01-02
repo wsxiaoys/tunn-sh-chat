@@ -81,6 +81,17 @@ const DEFAULT_MODEL_POLL_MS = 180;
 const DEFAULT_POST_SUBMIT_SETTLE_STEP_MS = 40;
 const DEFAULT_POST_SUBMIT_SETTLE_MAX_MS = 600;
 const DEFAULT_POST_SUBMIT_SETTLE_MAX_CAP_MS = 6_000;
+const DEFAULT_PASTE_SETTLE_STEP_MS = 50;
+const DEFAULT_PASTE_SETTLE_MIN_MS = 600;
+const DEFAULT_PASTE_SETTLE_MAX_CAP_MS = 3_500;
+
+export function computePasteSettleMaxMs(preparedTextLength: number): number {
+  const len = Math.max(0, preparedTextLength);
+  return Math.min(
+    DEFAULT_PASTE_SETTLE_MAX_CAP_MS,
+    Math.max(DEFAULT_PASTE_SETTLE_MIN_MS, 350 + Math.ceil(len * 3)),
+  );
+}
 
 export function computePostSubmitSettleMaxMs(
   preparedTextLength: number,
@@ -1527,21 +1538,80 @@ function stripZeroWidth(text: string): string {
   return text.replace(/\u200B/g, "");
 }
 
-export function matchesPastedText(shown: string, expected: string): boolean {
-  const normShown = normalizeForMatch(stripZeroWidth(shown));
+const PASTE_BADGE_INLINE_RE = /\[pasted?(?:\s+text)?\s+#\d+[^\]]*\]/i;
+const PASTE_BADGE_LEADING_RE = /^\[(?:paste|pasted|\.{3}truncated)/i;
+
+function softWrapRemainder(shownLines: readonly string[], target: string): string | null {
+  let rest = target;
+  for (const line of shownLines) {
+    if (!rest.startsWith(line)) return null;
+    rest = rest.slice(line.length).trimStart();
+  }
+  return rest;
+}
+
+function matchesSoftWrappedSuffix(shownLines: readonly string[], target: string): boolean {
+  let rest = target;
+  for (let i = shownLines.length - 1; i >= 0; i--) {
+    const line = shownLines[i]!;
+    if (!rest.endsWith(line)) return false;
+    rest = rest.slice(0, rest.length - line.length).trimEnd();
+  }
+  return true;
+}
+
+type PastedMatchKind = "none" | "partial" | "full";
+
+function classifyPastedMatch(shown: string, expected: string): PastedMatchKind {
+  const cleanShown = stripZeroWidth(shown);
+  const normShown = normalizeForMatch(cleanShown);
   const normExpected = normalizeForMatch(stripZeroWidth(expected));
-  if (!normExpected) return true;
-  if (!normShown) return false;
-  if (/^\[(?:paste|pasted|\.{3}truncated)/i.test(normShown) || /\[paste #\d+ \+\d+ lines\]/i.test(normShown)) {
-    return expected.includes("\n") || expected.length >= 60;
+  if (!normExpected) return "full";
+  if (!normShown) return "none";
+
+  if (PASTE_BADGE_INLINE_RE.test(normShown)) {
+    return expected.includes("\n") || expected.length >= 40 ? "full" : "none";
   }
-  if (normShown === normExpected) return true;
-  if (normShown.includes(normExpected)) return true;
+  if (PASTE_BADGE_LEADING_RE.test(normShown)) {
+    return expected.includes("\n") || expected.length >= 60 ? "full" : "none";
+  }
+
+  if (normShown === normExpected) return "full";
+  if (normShown.includes(normExpected)) return "full";
+
+  const shownLines = cleanShown
+    .split(/\r?\n/)
+    .map((line) => normalizeForMatch(line))
+    .filter((line) => line.length > 0);
+  const shownCharCount = shownLines.reduce((sum, line) => sum + line.length, 0);
   const minPrefix = Math.min(16, normExpected.length);
-  if (normShown.length >= minPrefix && (normExpected.startsWith(normShown) || normExpected.endsWith(normShown))) {
-    return true;
+
+  if (shownLines.length > 0) {
+    const rem = softWrapRemainder(shownLines, normExpected);
+    if (rem === "") return "full";
+    if (rem !== null && shownCharCount >= minPrefix) return "partial";
   }
-  return false;
+
+  if (
+    normShown.length >= minPrefix &&
+    (normExpected.startsWith(normShown) || normExpected.endsWith(normShown))
+  ) {
+    return "partial";
+  }
+
+  if (
+    shownLines.length > 0 &&
+    shownCharCount >= minPrefix &&
+    matchesSoftWrappedSuffix(shownLines, normExpected)
+  ) {
+    return "partial";
+  }
+
+  return "none";
+}
+
+export function matchesPastedText(shown: string, expected: string): boolean {
+  return classifyPastedMatch(shown, expected) !== "none";
 }
 
 function relativizePath(value: string, cwd: string): string {
@@ -3861,8 +3931,8 @@ export class ChatService {
     // 5. Post-paste verification (`agent.typed` first with bounded settle polling;
     //    fall back to `agent.pasted` only when `agent.typed` is absent or returns `null`)
     if (agent && beforeScreen.trim().length > 0 && (agent.typed || agent.pasted || agent.input)) {
-      const PASTE_SETTLE_STEP_MS = 50;
-      const PASTE_SETTLE_MAX_MS = 350;
+      const pasteSettleStepMs = DEFAULT_PASTE_SETTLE_STEP_MS;
+      const pasteSettleMaxMs = computePasteSettleMaxMs(preparedText.length);
 
       const normBeforeScreen = normalizeScreenForAgent(agent, beforeScreen);
       const readTyped = (scr: string): string | null => {
@@ -3883,11 +3953,14 @@ export class ChatService {
         }
       };
 
+      let pasteThrew = false;
       const readPasted = (scr: string): boolean | undefined => {
         if (!agent.pasted) return undefined;
         try {
+          pasteThrew = false;
           return agent.pasted(normBeforeScreen, normalizeScreenForAgent(agent, scr), preparedText);
         } catch {
+          pasteThrew = true;
           return undefined;
         }
       };
@@ -3895,26 +3968,59 @@ export class ChatService {
       let verified = false;
       let shown: string | null = null;
       let pasteVerdict: boolean | undefined;
+      let prevPartialShown: string | null = null;
+      let prevInconclusiveScreen: string | null = null;
 
-      for (let waitedMs = 0; ; waitedMs += PASTE_SETTLE_STEP_MS) {
+      for (let waitedMs = 0; ; waitedMs += pasteSettleStepMs) {
         shown = readTyped(afterScreen);
-        if (shown !== null && matchesPastedText(shown, preparedText)) {
-          verified = true;
-          break;
-        }
-
-        if (!agent.typed || shown === null) {
+        if (shown !== null) {
+          prevInconclusiveScreen = null;
+          pasteVerdict = undefined;
+          pasteThrew = false;
+          const matchKind = classifyPastedMatch(shown, preparedText);
+          if (matchKind === "full") {
+            verified = true;
+            break;
+          }
+          if (matchKind === "partial") {
+            if (
+              (prevPartialShown !== null && shown === prevPartialShown) ||
+              waitedMs >= pasteSettleMaxMs
+            ) {
+              verified = true;
+              break;
+            }
+            prevPartialShown = shown;
+          } else {
+            prevPartialShown = null;
+          }
+        } else {
+          prevPartialShown = null;
           pasteVerdict = readPasted(afterScreen);
           if (pasteVerdict === true) {
             verified = true;
             break;
           }
-        } else {
-          pasteVerdict = undefined;
+          if (
+            agent.pasted &&
+            !pasteThrew &&
+            pasteVerdict === undefined &&
+            afterScreen !== beforeScreen
+          ) {
+            if (
+              prevInconclusiveScreen !== null &&
+              afterScreen === prevInconclusiveScreen
+            ) {
+              break;
+            }
+            prevInconclusiveScreen = afterScreen;
+          } else {
+            prevInconclusiveScreen = null;
+          }
         }
 
-        if (waitedMs >= PASTE_SETTLE_MAX_MS) break;
-        await this.#sleep(PASTE_SETTLE_STEP_MS);
+        if (waitedMs >= pasteSettleMaxMs) break;
+        await this.#sleep(pasteSettleStepMs);
         try {
           afterScreen = (await this.#muxer.getScreen(tabId, { ansi: true })).screen;
         } catch {
@@ -3932,7 +4038,17 @@ export class ChatService {
         }
 
         if (afterScreen !== beforeScreen) {
-          if (agent.input && readInput(afterScreen) === null) {
+          const pastedExplicitlyInconclusive =
+            Boolean(agent.pasted) &&
+            !pasteThrew &&
+            shown === null &&
+            pasteVerdict === undefined;
+
+          if (
+            agent.input &&
+            !pastedExplicitlyInconclusive &&
+            readInput(afterScreen) === null
+          ) {
             throw new ChatServiceError(
               409,
               "Terminal prompt disappeared after pasting; Enter was withheld.",
