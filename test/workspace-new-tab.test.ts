@@ -192,6 +192,10 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
     // Harness radio defaults to ws-beta pane agent (Codex), not activePane agent (Claude Code)
     expect(html).toMatch(/role="radio" aria-checked="true"[^>]*>Codex<\/button>/);
     expect(html).toMatch(/role="radio" aria-checked="false"[^>]*>Claude Code<\/button>/);
+    // Plain shell option is never rendered; Initial prompt is shown and Create is enabled
+    expect(html).not.toContain("Plain shell");
+    expect(html).toContain("Initial prompt");
+    expect(html).toMatch(/<button type="submit" class="new-pane-btn new-pane-btn-primary">Create<\/button>/);
 
     // Recent directories list puts ws-beta directory first before ws-alpha
     const betaChipIdx = html.indexOf("title=\"/home/dev/beta\"");
@@ -215,6 +219,7 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
     );
 
     expect(html).not.toContain("new-pane-workspace");
+    expect(html).not.toContain("Plain shell");
     expect(html).toContain("value=\"~/alpha\"");
     expect(html).toMatch(/role="radio" aria-checked="true"[^>]*>Claude Code<\/button>/);
 
@@ -257,19 +262,39 @@ describe("NewPaneModal targetWorkspace prefill & POST /api/panes payload", () =>
       harness: "claude",
     });
 
-    // Plain shell strips prompt while keeping target workspace
-    const shellBody = buildCreatePaneRequest({
+    // Empty/whitespace harness (no harness available) omits harness and prompt while keeping target workspace
+    const noHarnessBody = buildCreatePaneRequest({
       cwdInput: "~/beta",
       home: "/home/dev",
-      harness: "",
-      prompt: "ignored for shell",
+      harness: "   ",
+      prompt: "ignored when no harness",
       activePane: alphaPane,
       targetWorkspace: target,
     });
-    expect(shellBody).toEqual({
+    expect(noHarnessBody).toEqual({
       cwd: "/home/dev/beta",
       workspace: "ws-beta",
     });
+  });
+
+  it("renders inline no-harness notice, never renders Plain shell, and disables Create when harnesses is empty", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(NewPaneModalPreview, {
+        harnesses: [],
+        home: "/home/dev",
+        panes: [alphaPane],
+        activePane: alphaPane,
+        targetWorkspace: null,
+        onClose: () => {},
+        onCreated: () => {},
+        onUnsupported: () => {},
+      }),
+    );
+
+    expect(html).not.toContain("Plain shell");
+    expect(html).not.toContain("role=\"radiogroup\"");
+    expect(html).toContain("No coding agent harnesses detected on this host.");
+    expect(html).toMatch(/<button type="submit" class="new-pane-btn new-pane-btn-primary" disabled="">Create<\/button>/);
   });
 });
 

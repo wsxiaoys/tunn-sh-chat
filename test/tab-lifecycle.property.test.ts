@@ -15,6 +15,7 @@ import {
   requiresCloseConfirmation,
   resolveDefaultHarnessId,
   resolveNewPaneId,
+  resolveSelectedHarnessId,
   resolvePostCloseTarget,
   resolveWorkspaceNewTabTarget,
   shouldIgnorePaneSseError,
@@ -224,6 +225,18 @@ describe("tab-lifecycle property invariants", () => {
           } else {
             expect(harnesses.some((h) => h.id === id)).toBe(true);
           }
+
+          for (const candidate of ["", "   ", "nonexistent", harnesses[0]?.id ?? ""]) {
+            const selected = resolveSelectedHarnessId(candidate, harnesses, activePane);
+            if (harnesses.length === 0) {
+              expect(selected).toBe("");
+            } else {
+              expect(harnesses.some((h) => h.id === selected)).toBe(true);
+              if (candidate.trim() && harnesses.some((h) => h.id === candidate.trim())) {
+                expect(selected).toBe(candidate.trim());
+              }
+            }
+          }
         },
       ),
       { seed: SEED + 4, numRuns: NUM_RUNS },
@@ -312,7 +325,7 @@ describe("tab-lifecycle property invariants", () => {
     fc.assert(
       fc.property(
         fc.string({ maxLength: 20 }),
-        fc.constantFrom("", "agy", "claude"),
+        fc.constantFrom("", "   ", "agy", "claude"),
         fc.string({ maxLength: 20 }),
         uniquePanesArb,
         fc.option(paneIdArb, { nil: null }),
@@ -331,12 +344,12 @@ describe("tab-lifecycle property invariants", () => {
             targetWorkspace: targetWs,
           });
 
-          // Plain shell (empty harness) must never attach prompt or harness
-          if (!harness) {
+          // Empty/whitespace harness (no harness available) must never attach prompt or harness
+          if (!harness.trim()) {
             expect(req.harness).toBeUndefined();
             expect(req.prompt).toBeUndefined();
           } else {
-            expect(req.harness).toBe(harness);
+            expect(req.harness).toBe(harness.trim());
             if (prompt.trim()) expect(req.prompt).toBe(prompt.trim());
             else expect(req.prompt).toBeUndefined();
           }

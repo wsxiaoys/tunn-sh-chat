@@ -2353,8 +2353,8 @@ export class ChatService {
     const harness = typeof raw["harness"] === "string" ? raw["harness"].trim() : "";
     const prompt = typeof raw["prompt"] === "string" ? raw["prompt"].trim() : "";
 
-    if (prompt.length > 0 && harness.length === 0) {
-      throw new ChatServiceError(400, "Initial prompt requires selecting an agent harness");
+    if (harness.length === 0) {
+      throw new ChatServiceError(400, "Selecting an agent harness is required");
     }
 
     if (typeof this.#muxer.createTab !== "function") {
@@ -2363,9 +2363,9 @@ export class ChatService {
     }
 
     const payload: MuxerCreateTabRequest = {
+      harness,
       ...(cwd ? { cwd } : {}),
       ...(workspace ? { workspace } : {}),
-      ...(harness ? { harness } : {}),
       ...(prompt ? { prompt } : {}),
     };
 
