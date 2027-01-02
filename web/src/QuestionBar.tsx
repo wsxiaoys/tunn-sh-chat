@@ -6,6 +6,7 @@ import type { PendingQuestion } from "../../src/types.ts";
 import { BackIcon, CheckIcon } from "./Icons.tsx";
 import { LinkedText } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { useVisibleClock } from "./visible-clock.ts";
 
 const DEFAULT_FALLBACK_KEYS = [
   "up",
@@ -49,6 +50,26 @@ export function formatCountdown(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+export interface QuestionWriteKeyEventLike {
+  readonly key: string;
+  readonly code?: string;
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+}
+
+export function shouldBlockQuestionWriteEnter(
+  event: QuestionWriteKeyEventLike,
+  composing: boolean,
+): boolean {
+  const isIme =
+    composing || Boolean(event.isComposing) || event.keyCode === 229 || event.key === "Process";
+  if (!isIme) return false;
+  return (
+    event.key === "Enter" ||
+    (event.key === "Process" && (event.code === "Enter" || event.code === "NumpadEnter"))
+  );
+}
+
 export function QuestionBar({
   question,
   busy,
@@ -74,8 +95,9 @@ export function QuestionBar({
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     question.given?.options ? [...question.given.options] : [],
   );
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const nowMs = useVisibleClock(1_000, typeof question.ends === "number");
   const snippetRef = useRef<HTMLPreElement | null>(null);
+  const composingRef = useRef(false);
 
   const questionKey = [
     question.unreadable ? "u" : "s",
@@ -91,16 +113,10 @@ export function QuestionBar({
   ].join("|");
 
   useEffect(() => {
+    composingRef.current = false;
     setCustomText(question.given?.text ?? "");
     setSelectedIds(question.given?.options ? [...question.given.options] : []);
   }, [questionKey]);
-
-  useEffect(() => {
-    if (typeof question.ends !== "number") return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [question.ends]);
 
   useIsomorphicLayoutEffect(() => {
     const el = snippetRef.current;
@@ -121,8 +137,26 @@ export function QuestionBar({
     );
   };
 
+  const handleWriteInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const native = e.nativeEvent as KeyboardEvent & { keyCode?: number };
+    if (
+      shouldBlockQuestionWriteEnter(
+        {
+          key: e.key,
+          code: e.code,
+          isComposing: native.isComposing,
+          keyCode: native.keyCode,
+        },
+        composingRef.current,
+      )
+    ) {
+      e.preventDefault();
+    }
+  };
+
   const handleSingleTextSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (composingRef.current) return;
     const trimmed = customText.trim();
     if (!trimmed || busy || !onSubmitText) return;
     const ok = await onSubmitText(trimmed);
@@ -133,7 +167,7 @@ export function QuestionBar({
 
   const handleMultiSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (busy) return;
+    if (composingRef.current || busy) return;
     const trimmed = customText.trim();
     if (selectedIds.length === 0 && !trimmed && !question.optional) return;
     if (onSubmitMulti) {
@@ -323,6 +357,13 @@ export function QuestionBar({
                     disabled={busy}
                     placeholder="Add a custom note…"
                     aria-label="Custom reply"
+                    onCompositionStart={() => {
+                      composingRef.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composingRef.current = false;
+                    }}
+                    onKeyDown={handleWriteInputKeyDown}
                     onChange={(e) => setCustomText(e.target.value)}
                   />
                 )}
@@ -393,6 +434,13 @@ export function QuestionBar({
                       disabled={busy}
                       placeholder="Type a custom reply…"
                       aria-label="Custom reply"
+                      onCompositionStart={() => {
+                        composingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        composingRef.current = false;
+                      }}
+                      onKeyDown={handleWriteInputKeyDown}
                       onChange={(e) => setCustomText(e.target.value)}
                     />
                     <button
