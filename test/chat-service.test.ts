@@ -405,12 +405,15 @@ describe("ChatService with synthetic Codex JSONL + SQLite fixture", () => {
     );
 
     const service = new ChatService(muxer);
-    const panes = await service.listPanes();
-    expect(panes.sock_connected).toBe(true);
-    expect(panes.panes[0]?.agent).toEqual({ id: "codex", name: "Codex" });
-    expect(panes.panes[0]?.has_transcript).toBe(true);
+    const panesBefore = await service.listPanes();
+    expect(panesBefore.sock_connected).toBe(true);
+    expect(panesBefore.panes[0]?.agent).toEqual({ id: "codex", name: "Codex" });
+    // Uncached pane does not trigger disk scans during listPanes()
+    expect(panesBefore.panes[0]?.has_transcript).toBe(false);
 
     const chat = await service.getPaneChat("c99");
+    const panesAfter = await service.listPanes();
+    expect(panesAfter.panes[0]?.has_transcript).toBe(true);
     expect(chat.from).toBe("record");
     expect(chat.entries.some((e) => e.type === "user" && e.text.includes("health check"))).toBe(true);
     expect(

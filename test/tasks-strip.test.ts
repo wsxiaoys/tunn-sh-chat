@@ -63,8 +63,6 @@ describe("partitionTasks & Going background task presentation", () => {
         tasks,
         goingOpen: false,
         pagesOpen: false,
-        onToggleGoing: () => {},
-        onTogglePages: () => {},
       }),
     );
     expect(chipHtml).toContain('class="going-chip"');

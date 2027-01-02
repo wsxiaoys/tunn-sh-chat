@@ -168,7 +168,7 @@ export const WorkGroup = React.memo(
                 );
               }
               if (entry.type === "files") {
-                return <FilesRow key={entry.id} entry={entry} cwd={cwd} compact />;
+                return <FilesRow key={entry.id} entry={entry} cwd={cwd} embed={embed} compact />;
               }
               return null;
             })}

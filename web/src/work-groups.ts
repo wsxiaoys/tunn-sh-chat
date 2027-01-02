@@ -28,20 +28,8 @@ export {
   type ToolKind,
 } from "./ovis-did.ts";
 export {
-  blockContainsEntryId,
-  classifyTurnEntries,
-  isAsideNote,
-  isAskEntry,
-  isCutBetween,
-  isCutNote,
-  isDoneEntry,
-  isOverEntry,
-  isPersonsEntry,
-  isTurnStarterNote,
   stabilizeWorkBlockKeys,
-  TURN_SILENT_CUTOFF_MS,
   type KeyedWorkBlockLike,
-  type TurnBoundaryRole,
 } from "./ovis-turns.ts";
 
 export type WorkItemEntry = Extract<ChatEntry, { type: "thinking" | "tool" | "files" | "text" }>;

@@ -499,7 +499,6 @@ export function Composer({
   focusRef,
   clearAttachmentsRef,
   externalDragging = false,
-  dropManagedExternally = false,
   onChangeDraft,
   onSend,
   onInterrupt,
@@ -553,7 +552,6 @@ export function Composer({
   focusRef?: React.MutableRefObject<(() => void) | null>;
   clearAttachmentsRef?: React.MutableRefObject<((paneId: string) => void) | null>;
   externalDragging?: boolean;
-  dropManagedExternally?: boolean;
   onChangeDraft: (next: string) => void;
   onSend: (text?: string) => void;
   onInterrupt: () => void;
@@ -574,7 +572,6 @@ export function Composer({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composingRef = useRef(false);
-  const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
   const submittedThisTickRef = useRef(false);
   const paneIdRef = useRef<string | null>(paneId);
@@ -591,7 +588,6 @@ export function Composer({
   const [pagesOpen, setPagesOpen] = useState(false);
   const [popoverSpaceAbove, setPopoverSpaceAbove] = useState<number | null>(null);
   const [attachmentsByPane, setAttachmentsByPane] = useState<PaneAttachmentsMap>({});
-  const [dragging, setDragging] = useState(false);
 
   const attachments = getPaneAttachments(attachmentsByPane, paneId);
 
@@ -695,8 +691,6 @@ export function Composer({
     setModelMenuOpen(false);
     setGoingOpen(false);
     setPagesOpen(false);
-    dragDepthRef.current = 0;
-    setDragging(false);
   }, [paneId]);
 
   useEffect(() => {
@@ -715,13 +709,6 @@ export function Composer({
       setPagesOpen(false);
     }
   }, [pagesOpen, hasPages]);
-
-  useEffect(() => {
-    if (inputDisabled) {
-      dragDepthRef.current = 0;
-      setDragging(false);
-    }
-  }, [inputDisabled]);
 
   const modelPickerVisible = modelMenuOpen && hasModels && !isWorking && !isBlocked;
 
@@ -1023,43 +1010,6 @@ export function Composer({
         return;
       }
       e.preventDefault();
-      uploadFiles(files);
-    }
-  };
-
-  const hasDraggedFiles = (dt: DataTransfer | null): boolean =>
-    Boolean(dt && Array.from(dt.types).includes("Files"));
-
-  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
-    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
-    e.preventDefault();
-    dragDepthRef.current += 1;
-    setDragging(true);
-  };
-
-  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-  };
-
-  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (inputDisabled || !hasDraggedFiles(e.dataTransfer)) return;
-    e.preventDefault();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) {
-      setDragging(false);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (inputDisabled) return;
-    const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
-    if (files.length === 0 && !hasDraggedFiles(e.dataTransfer)) return;
-    e.preventDefault();
-    dragDepthRef.current = 0;
-    setDragging(false);
-    if (files.length > 0) {
       uploadFiles(files);
     }
   };
@@ -1427,13 +1377,7 @@ export function Composer({
           </div>
         )}
 
-        <div
-          className={`composer-card${dragging || externalDragging ? " dragging" : ""}`}
-          onDragEnter={dropManagedExternally ? undefined : handleDragEnter}
-          onDragOver={dropManagedExternally ? undefined : handleDragOver}
-          onDragLeave={dropManagedExternally ? undefined : handleDragLeave}
-          onDrop={dropManagedExternally ? undefined : handleDrop}
-        >
+        <div className={`composer-card${externalDragging ? " dragging" : ""}`}>
           <input
             ref={fileInputRef}
             type="file"

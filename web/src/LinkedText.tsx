@@ -3,6 +3,8 @@ import { copyText } from "./copy.ts";
 import { CheckIcon } from "./Icons.tsx";
 import {
   hasExplicitFileUriPath,
+  parseFileUriForCopy,
+  parseLocalPathForCopy,
   resolveMarkdownHref,
   toFileUri,
   tokenizeLinkedText,
@@ -27,9 +29,11 @@ export function useLinkCwd(): string | null {
 
 export function FileLinkChip({
   copyPath,
+  className,
   children,
 }: {
   copyPath: string;
+  className?: string;
   children: React.ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
@@ -59,7 +63,7 @@ export function FileLinkChip({
   return (
     <button
       type="button"
-      className={`md-file-link${copied ? " copied" : ""}`}
+      className={`md-file-link${copied ? " copied" : ""}${className ? ` ${className}` : ""}`}
       title={copied ? `Copied ${copyPath}` : `Copy path: ${copyPath}`}
       data-file-path={copyPath}
       onClick={() => void handleClick()}
@@ -72,6 +76,63 @@ export function FileLinkChip({
         </span>
       )}
     </button>
+  );
+}
+
+export function FilePathLink({
+  rawPath,
+  cwd: cwdProp,
+  embed = false,
+  className,
+  title,
+  children,
+}: {
+  rawPath: string;
+  cwd?: string | null;
+  embed?: boolean;
+  className?: string;
+  title?: string;
+  children?: React.ReactNode;
+}) {
+  const contextCwd = useLinkCwd();
+  const cwd = cwdProp !== undefined ? cwdProp : contextCwd;
+  const trimmed = rawPath.trim();
+
+  if (trimmed) {
+    const fileUri = toFileUri(trimmed, cwd);
+    if (embed) {
+      if (fileUri && hasExplicitFileUriPath(fileUri)) {
+        const safeHref = `/__tunn_file?uri=${encodeURIComponent(fileUri)}`;
+        return (
+          <a
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={className ? `file-path-link ${className}` : "file-path-link"}
+            title={title ?? trimmed}
+          >
+            {children}
+          </a>
+        );
+      }
+    } else {
+      const copyPath =
+        (fileUri && hasExplicitFileUriPath(fileUri) ? parseFileUriForCopy(fileUri) : null) ??
+        parseLocalPathForCopy(trimmed);
+      if (copyPath) {
+        return (
+          <FileLinkChip copyPath={copyPath} className={className}>
+            {children}
+          </FileLinkChip>
+        );
+      }
+    }
+  }
+
+  return (
+    <span className={className} title={title ?? (trimmed || undefined)}>
+      {children}
+    </span>
   );
 }
 

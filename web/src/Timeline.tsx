@@ -4,7 +4,7 @@ import { copyText as copyToClipboard } from "./copy.ts";
 import { EntryPictures } from "./EntryPictures.tsx";
 import { areFilesEntriesEqual, FilesRow } from "./FilesRow.tsx";
 import { CheckIcon, CopyIcon, FileIcon, SpinnerIcon } from "./Icons.tsx";
-import { LinkCwdProvider, LinkedText, useLinkCwd } from "./LinkedText.tsx";
+import { FilePathLink, LinkCwdProvider, LinkedText, useLinkCwd } from "./LinkedText.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { Grows } from "./ovis/left-open.ts";
 import { NoteRow } from "./NoteRow.tsx";
@@ -191,7 +191,15 @@ function UserMessage({
             <div className="msg-user-files">
               {files.map((f, idx) => (
                 <span key={idx} className="file-tag" title={f}>
-                  {formatDisplayPath(f, cwd)}
+                  <FilePathLink
+                    rawPath={f}
+                    cwd={cwd}
+                    embed={embed}
+                    className="file-tag-path"
+                    title={f}
+                  >
+                    {formatDisplayPath(f, cwd)}
+                  </FilePathLink>
                 </span>
               ))}
             </div>
@@ -369,7 +377,7 @@ const StandaloneEntry = React.memo(
           />
         );
       case "files":
-        return <FilesRow entry={entry} cwd={cwd} />;
+        return <FilesRow entry={entry} cwd={cwd} embed={embed} />;
       case "note":
         return <NoteRow entry={entry} embed={embed} />;
       default:

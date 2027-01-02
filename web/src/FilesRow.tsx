@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { ChatEntry } from "../../src/types.ts";
 import { FileIcon } from "./Icons.tsx";
+import { FilePathLink, useLinkCwd } from "./LinkedText.tsx";
 import { formatDisplayPath } from "./work-groups.ts";
 
 export type FilesEntry = Extract<ChatEntry, { type: "files" }>;
@@ -41,13 +42,17 @@ export function areFilesEntriesEqual(a: FilesEntry, b: FilesEntry): boolean {
 export function FilesRow({
   entry,
   cwd,
+  embed = false,
   compact = false,
 }: {
   entry: FilesEntry;
   cwd?: string | null;
+  embed?: boolean;
   compact?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const contextCwd = useLinkCwd();
+  const effectiveCwd = cwd !== undefined ? cwd : contextCwd;
 
   const addedSet = useMemo(() => new Set(entry.added ?? []), [entry.added]);
   const deletedSet = useMemo(() => new Set(entry.deleted ?? []), [entry.deleted]);
@@ -116,7 +121,15 @@ export function FilesRow({
                 D
               </span>
             )}
-            <span className="file-tag-path">{formatDisplayPath(file, cwd)}</span>
+            <FilePathLink
+              rawPath={file}
+              cwd={effectiveCwd}
+              embed={embed}
+              className="file-tag-path"
+              title={file}
+            >
+              {formatDisplayPath(file, effectiveCwd)}
+            </FilePathLink>
             {hasLineStat && (
               <span className="file-tag-stats">
                 {lineStat.added > 0 && (

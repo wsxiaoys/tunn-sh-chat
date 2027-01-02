@@ -119,7 +119,6 @@ import {
   filterOutPanePendingMessages,
   formatCloseConfirmCopy,
   purgePaneImperativeState,
-  requiresCloseConfirmation,
   resolveNewPaneId,
   resolvePostCloseTarget,
   resolveWorkspaceNewTabTarget,
@@ -1749,15 +1748,28 @@ export function App() {
     const conflict = activeDraftConflict;
     const paneId = route.paneId;
     if (!conflict || !paneId) return;
+    const currentDraft = draftRef.current;
     setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
     if (conflict.pendingId) {
-      setPendingMessages((prev) => dismissPendingMessage(prev, conflict.pendingId!));
+      setPendingMessages(
+        (prev) =>
+          resolveDismissDraftConflict({
+            conflict,
+            pendingMessages: prev,
+            currentDraft,
+          }).nextPending,
+      );
     }
-    if (draftRef.current.trim().length === 0 && conflict.text.length > 0) {
-      draftRef.current = conflict.text;
+    const { restoredDraft } = resolveDismissDraftConflict({
+      conflict,
+      pendingMessages: [],
+      currentDraft,
+    });
+    if (restoredDraft !== null) {
+      draftRef.current = restoredDraft;
       sendTickGuardRef.current = null;
-      setDraft(conflict.text);
-      writeStoredDraft(paneId, conflict.text, draftsRef.current);
+      setDraft(restoredDraft);
+      writeStoredDraft(paneId, restoredDraft, draftsRef.current);
     }
   }, [activeDraftConflict, route.paneId]);
 
@@ -2046,14 +2058,9 @@ export function App() {
     (pane: PaneSummary) => {
       if (closingPaneId) return;
       setSidebarError(null);
-      if (requiresCloseConfirmation(pane.status)) {
-        setConfirmClosePaneId(pane.id);
-        return;
-      }
-      setConfirmClosePaneId(null);
-      void handleConfirmClosePane(pane.id);
+      setConfirmClosePaneId(pane.id);
     },
-    [closingPaneId, handleConfirmClosePane],
+    [closingPaneId],
   );
 
   const hasBlockedPane = useMemo(() => {
@@ -2289,7 +2296,11 @@ export function App() {
         return (
           <div className="empty-state">
             <h2>No pane selected</h2>
-            <p>Select an active pane from the sidebar to view its conversation.</p>
+            <p>
+              {route.embed
+                ? "Select a tab to view its conversation."
+                : "Select an active pane from the sidebar to view its conversation."}
+            </p>
           </div>
         );
       case "loading-hidden":
@@ -2702,7 +2713,6 @@ export function App() {
           focusRef={composerFocusRef}
           clearAttachmentsRef={composerClearAttachmentsRef}
           externalDragging={!route.embed && mainDragging && !mainDropDisabled}
-          dropManagedExternally={!route.embed}
           onChangeDraft={handleDraftChange}
           onSend={handleSend}
           onInterrupt={() => void handleAction({ interrupt: true })}

@@ -146,20 +146,25 @@ describe("HTTP & SSE Server", () => {
       expect(badMethod.status).toBe(405);
       expect(badMethod.headers.get("allow")).toBe("GET");
 
-      // Panes list does not poll screen
+      // Panes list does not poll screen or disk-scan uncached transcripts
       const panesRes = await fetch(`${srv.url}/api/panes`);
       expect(panesRes.status).toBe(200);
       const panes = (await panesRes.json()) as { panes: Array<{ id: string; has_transcript: boolean }> };
       expect(panes.panes).toHaveLength(2);
-      expect(panes.panes[0]?.has_transcript).toBe(true);
+      expect(panes.panes[0]?.has_transcript).toBe(false);
       expect(screenRequests).toBe(0);
 
-      // Pane chat
+      // Pane chat warms transcript cache
       const chatRes = await fetch(`${srv.url}/api/panes/t15g/chat`);
       expect(chatRes.status).toBe(200);
       const chat = (await chatRes.json()) as { from: string; entries: Array<{ type: string; text?: string }> };
       expect(chat.from).toBe("record");
       expect(chat.entries.some((e) => e.type === "text" && e.text === "Pong from assistant.")).toBe(true);
+
+      const panesAfterRes = await fetch(`${srv.url}/api/panes`);
+      expect(panesAfterRes.status).toBe(200);
+      const panesAfter = (await panesAfterRes.json()) as { panes: Array<{ id: string; has_transcript: boolean }> };
+      expect(panesAfter.panes[0]?.has_transcript).toBe(true);
 
       // Helper subagent endpoints (?helper= and /tasks/:taskId/chat)
       const subDir = join(projectDir, "33333333-3333-3333-3333-333333333333", "subagents");

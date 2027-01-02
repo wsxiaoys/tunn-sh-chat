@@ -419,120 +419,6 @@ export interface DeriveStatusContext {
   nowMs?: number;
 }
 
-const AGY_ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-const AGY_DIALOG_HINT_LINE_RE = /^ *(?:↑\/↓ navigate|enter submit(?: all)?)(?: ·|$)/i;
-const AGY_DIALOG_HINT_CANONICAL: readonly string[] = [
-  "↑/↓ Navigate",
-  "← Back",
-  "→ Next",
-  "space Toggle",
-  "enter Select",
-  "enter Submit All",
-  "enter Submit",
-  "enter Write-in",
-  "enter Confirm",
-  "esc Skip",
-  "esc Back",
-  "tab Amend",
-  "tab Complete",
-  "ctrl+r Review",
-];
-
-function normalizeAgyDialogHintLine(rawLine: string): string {
-  const stripped = Bun.stripANSI(rawLine);
-  const trimmedEnd = stripped.replace(/\r$/, "").trimEnd();
-  if (!AGY_DIALOG_HINT_LINE_RE.test(trimmedEnd)) {
-    return rawLine;
-  }
-
-  let plain = "";
-  const rawIndices: number[] = [];
-  AGY_ANSI_ESCAPE_RE.lastIndex = 0;
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = AGY_ANSI_ESCAPE_RE.exec(rawLine)) !== null) {
-    for (let i = cursor; i < match.index; i++) {
-      plain += rawLine[i];
-      rawIndices.push(i);
-    }
-    cursor = match.index + match[0].length;
-  }
-  for (let i = cursor; i < rawLine.length; i++) {
-    plain += rawLine[i];
-    rawIndices.push(i);
-  }
-
-  const content = plain.replace(/\r$/, "").trimEnd();
-  const leadMatch = /^ */.exec(content);
-  const startOffset = leadMatch ? leadMatch[0].length : 0;
-  const bodyEnd = content.endsWith(" ·") ? content.length - 2 : content.length;
-
-  const rawChars = rawLine.split("");
-  let changed = false;
-  let pos = startOffset;
-
-  while (pos < bodyEnd) {
-    const sepIdx = content.indexOf(" · ", pos);
-    const segEnd = sepIdx >= 0 && sepIdx < bodyEnd ? sepIdx : bodyEnd;
-    const isLast = segEnd === bodyEnd;
-    const seg = content.slice(pos, segEnd);
-    const segLower = seg.toLowerCase();
-
-    let replacement: string | null = null;
-    for (const canonical of AGY_DIALOG_HINT_CANONICAL) {
-      if (canonical.toLowerCase() === segLower) {
-        replacement = canonical;
-        break;
-      }
-    }
-    if (!replacement && isLast && seg.length > 0) {
-      for (const canonical of AGY_DIALOG_HINT_CANONICAL) {
-        if (canonical.toLowerCase().startsWith(segLower)) {
-          replacement = canonical.slice(0, seg.length);
-          break;
-        }
-      }
-    }
-
-    if (replacement && replacement !== seg) {
-      for (let k = 0; k < replacement.length; k++) {
-        if (seg[k] !== replacement[k]) {
-          const rawIdx = rawIndices[pos + k];
-          if (rawIdx !== undefined) {
-            rawChars[rawIdx] = replacement[k]!;
-            changed = true;
-          }
-        }
-      }
-    }
-
-    pos = segEnd + 3;
-  }
-
-  return changed ? rawChars.join("") : rawLine;
-}
-
-/**
- * Normalize lowercase `agy 1.6.7` dialog key-hint lines to Title-Case tokens,
- * preserving inline ANSI SGR escapes so `isBold` / `isOwn` checks remain intact.
- * Upstream `vendor/ovis/packages/agents/agy/screen.ts` now parses lowercase
- * 1.6.7 hints natively; kept exported for backwards compatibility.
- */
-export function normalizeAgyDialogHints(screen: string): string {
-  if (!screen) return screen;
-  const lines = screen.split("\n");
-  let changed = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const next = normalizeAgyDialogHintLine(line);
-    if (next !== line) {
-      lines[i] = next;
-      changed = true;
-    }
-  }
-  return changed ? lines.join("\n") : screen;
-}
-
 const AGY_RULE_RE = /^─{8,}$/;
 const AGY_PROMPT_SIGN_RE = /^[>!](?: |$)/;
 const AGY_COMMAND_TAKES_RE = /^ *↑\/↓ navigate · enter select · tab c/i;
@@ -2304,7 +2190,10 @@ export class ChatService {
       Promise.all(
         tabsRes.tabs.map(async (tab): Promise<PaneSummary> => {
           const { info, agent } = this.#resolveAgent(tab);
-          const hasTranscript = await this.#hasAnyTranscript(tab, agent);
+          const cached = this.#cache.get(tab.id);
+          const hasTranscript = Boolean(
+            agent?.records && matchesCachedTab(cached, agent.id, tab) && cached.recordPath,
+          );
           const workActivity = await this.#cachedWorkActivity(tab, agent);
           const recordInTurn = await this.#cachedRecordInTurn(tab, agent, workActivity);
           const status = deriveStatus(tab, agent, {
@@ -5863,22 +5752,6 @@ export class ChatService {
       throw this.#mapMuxerError(error);
     }
     return { ok: true };
-  }
-
-  async #hasAnyTranscript(tab: MuxerTab, agent: Agent | undefined): Promise<boolean> {
-    if (!agent?.records) return false;
-    const cached = this.#cache.get(tab.id);
-    if (matchesCachedTab(cached, agent.id, tab)) {
-      return true;
-    }
-    const running = runningOf(tab);
-    if (!running.folder && !agent.records.anywhere) return false;
-    try {
-      const candidates = await agent.records.of(running);
-      return candidates.length > 0;
-    } catch {
-      return false;
-    }
   }
 
   async #resolveRecord(
