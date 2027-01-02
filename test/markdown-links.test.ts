@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatEntry } from "../src/types.ts";
+import { LinkCwdProvider } from "../web/src/LinkedText.tsx";
 import { Markdown, parseFileUriForCopy, resolveMarkdownHref } from "../web/src/Markdown.tsx";
 import { NoteRow } from "../web/src/NoteRow.tsx";
 import { TimelineList } from "../web/src/Timeline.tsx";
@@ -200,6 +201,81 @@ describe("Markdown embed file:// rendering", () => {
     );
     expect(noteEmbedHtml).toContain(
       `/__tunn_file?uri=${encodeURIComponent("file://~/notes.md:12:4")}`,
+    );
+  });
+});
+
+
+describe("Markdown local file path hrefs with cwd resolution", () => {
+  it("resolves Markdown relative, absolute, ~/, and Windows file links in embed mode using cwd and renders FileLinkChip on desktop", () => {
+    const md = [
+      "See [App.tsx](web/src/App.tsx#L42), [img](/home/dev/.cache/tunn.sh/uploads/a.png), [notes](~/notes.md:12:4), and [win](C:\\dir\\file.ts:10).",
+      "",
+      "Relative parent: [shared](../shared/util.ts#L10-L20).",
+      "",
+      "Plain-text in paragraph: @/home/dev/.cache/tunn.sh/uploads/shot.png and `src/App.tsx:42`.",
+    ].join("\n");
+
+    const embedHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/repo" },
+        React.createElement(Markdown, { text: md, embed: true }),
+      ),
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/repo/web/src/App.tsx#L42")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/.cache/tunn.sh/uploads/a.png")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file://~/notes.md#L12:4")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///C:/dir/file.ts#L10")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/shared/util.ts#L10-L20")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/.cache/tunn.sh/uploads/shot.png")}"`,
+    );
+    expect(embedHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/repo/src/App.tsx#L42")}"`,
+    );
+
+    // Without cwd in embed mode, relative Markdown link must NOT emit broken /__tunn_file href
+    const embedNoCwd = renderToStaticMarkup(
+      React.createElement(Markdown, { text: "See [App.tsx](web/src/App.tsx#L42)", embed: true }),
+    );
+    expect(embedNoCwd).not.toContain("/__tunn_file");
+    expect(embedNoCwd).toContain("<span>App.tsx</span>");
+
+    // Desktop mode renders FileLinkChip for both Markdown links and plain-text / codespan paths
+    const desktopHtml = renderToStaticMarkup(
+      React.createElement(Markdown, { text: md, embed: false }),
+    );
+    expect(desktopHtml).not.toContain("/__tunn_file");
+    expect(desktopHtml).toContain('data-file-path="web/src/App.tsx:42"');
+    expect(desktopHtml).toContain('data-file-path="/home/dev/.cache/tunn.sh/uploads/a.png"');
+    expect(desktopHtml).toContain('data-file-path="~/notes.md:12:4"');
+    expect(desktopHtml).toContain('data-file-path="C:\\dir\\file.ts:10"');
+    expect(desktopHtml).toContain('data-file-path="/home/dev/.cache/tunn.sh/uploads/shot.png"');
+    expect(desktopHtml).toContain('data-file-path="src/App.tsx:42"');
+  });
+
+  it("resolveMarkdownHref accepts explicit cwd for relative paths and rejects relative paths without cwd", () => {
+    expect(resolveMarkdownHref("web/src/App.tsx#L42", true, "/home/dev/repo")).toBe(
+      `/__tunn_file?uri=${encodeURIComponent("file:///home/dev/repo/web/src/App.tsx#L42")}`,
+    );
+    expect(resolveMarkdownHref("web/src/App.tsx#L42", true, null)).toBeUndefined();
+    expect(resolveMarkdownHref("web/src/App.tsx#L42", false, "/home/dev/repo")).toBeUndefined();
+    expect(resolveMarkdownHref("/home/dev/.cache/tunn.sh/uploads/a.png", true)).toBe(
+      `/__tunn_file?uri=${encodeURIComponent("file:///home/dev/.cache/tunn.sh/uploads/a.png")}`,
+    );
+    expect(resolveMarkdownHref("/home/dev/my%20shot.png#L5", true)).toBe(
+      `/__tunn_file?uri=${encodeURIComponent("file:///home/dev/my%20shot.png#L5")}`,
     );
   });
 });

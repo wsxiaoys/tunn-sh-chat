@@ -4,6 +4,7 @@ import { prependOlderPage } from "../../src/chat-merge.ts";
 import type { ChatResponse, ChatTask, PaneStatus } from "../../src/types.ts";
 import { isTaskRunning } from "./Going.tsx";
 import { XIcon } from "./Icons.tsx";
+import { LinkCwdProvider, useLinkCwd } from "./LinkedText.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatTokens } from "./work-groups.ts";
 
@@ -60,6 +61,8 @@ export function SubagentViewContent({
   titleSlot,
   closeButtonSlot,
 }: SubagentViewContentProps) {
+  const parentCwd = useLinkCwd();
+  const effectiveCwd = data?.pane?.cwd ?? parentCwd;
   const liveTask = resolveLiveSubagentTask(task, data?.task);
   const isRunning = isTaskRunning(liveTask);
 
@@ -114,6 +117,7 @@ export function SubagentViewContent({
         )}
       </div>
 
+      <LinkCwdProvider cwd={effectiveCwd}>
       <div className="timeline subagent-modal-body" ref={scrollRef}>
         {loading ? (
           <div className="empty-state">
@@ -131,7 +135,7 @@ export function SubagentViewContent({
             paneId={paneId}
             conversation={data.conversation}
             helperId={task.id}
-            cwd={data.pane.cwd}
+            cwd={effectiveCwd}
             embed={embed}
             scrollContainerRef={scrollRef}
             hasMoreBefore={Boolean(data.before)}
@@ -146,6 +150,7 @@ export function SubagentViewContent({
           </div>
         )}
       </div>
+      </LinkCwdProvider>
     </>
   );
 }

@@ -126,6 +126,7 @@ import {
   shouldIgnorePaneSseError,
   type WorkspaceNewTabTarget,
 } from "./tab-lifecycle.ts";
+import { LinkCwdProvider } from "./LinkedText.tsx";
 import { TimelineList } from "./Timeline.tsx";
 import { formatDuration } from "./work-groups.ts";
 
@@ -2245,8 +2246,10 @@ export function App() {
   };
 
   const brandLabel = panesState?.node || "tunn-chat";
+  const activeLinkCwd = activePane?.cwd ?? chat?.pane?.cwd ?? null;
 
   return (
+    <LinkCwdProvider cwd={activeLinkCwd}>
     <div
       className={`shell${route.embed ? " embed" : ""}${!route.embed && sidebarCollapsed ? " sidebar-collapsed" : ""}`}
       onDragOver={route.embed ? undefined : handleShellDragOver}
@@ -2661,5 +2664,6 @@ export function App() {
         />
       )}
     </div>
+    </LinkCwdProvider>
   );
 }

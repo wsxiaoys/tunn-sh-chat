@@ -10,14 +10,14 @@ import {
   LightbulbIcon,
   WarningIcon,
 } from "./Icons.tsx";
-import { FileLinkChip, LinkedText } from "./LinkedText.tsx";
-import { parseFileUriForCopy, parseLocalPathForCopy, resolveMarkdownHref } from "./linkify.ts";
+import { FileLinkChip, LinkedText, useLinkCwd } from "./LinkedText.tsx";
+import { parseFileUriForCopy, parseLocalPathForCopy, resolveMarkdownHref, toFileUri } from "./linkify.ts";
 import { type MarkdownAlertKind, parseBlockquoteAlert } from "./markdown-alerts.ts";
 import { fence } from "./ovis/fence.ts";
 import { Grows } from "./ovis/left-open.ts";
 import { tokensOf } from "./ovis/lexer.ts";
 
-export { parseFileUriForCopy, resolveMarkdownHref };
+export { parseFileUriForCopy, resolveMarkdownHref, toFileUri };
 
 const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
@@ -158,10 +158,12 @@ function CodeBlock({
   lang,
   text,
   embed = false,
+  cwd,
 }: {
   lang: string;
   text: string;
   embed?: boolean;
+  cwd?: string | null;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -206,7 +208,7 @@ function CodeBlock({
       </div>
       <pre>
         <code>
-          <LinkedText text={text} embed={embed} />
+          <LinkedText text={text} embed={embed} cwd={cwd} />
         </code>
       </pre>
     </div>
@@ -219,6 +221,7 @@ function renderInline(
   tokens: readonly Token[] | undefined,
   keyPrefix: string,
   embed: boolean,
+  cwd: string | null,
   insideLink = false,
 ): React.ReactNode {
   if (!tokens || tokens.length === 0) return null;
@@ -232,33 +235,33 @@ function renderInline(
         if (t.tokens) {
           return (
             <React.Fragment key={key}>
-              {renderInline(t.tokens, key, embed, insideLink)}
+              {renderInline(t.tokens, key, embed, cwd, insideLink)}
             </React.Fragment>
           );
         }
         const decoded = decodeHtmlEntities(t.text);
         return (
           <React.Fragment key={key}>
-            {insideLink ? decoded : <LinkedText text={decoded} embed={embed} />}
+            {insideLink ? decoded : <LinkedText text={decoded} embed={embed} cwd={cwd} />}
           </React.Fragment>
         );
       }
       case "strong":
         return (
           <strong key={key}>
-            {renderInline((token as Tokens.Strong).tokens, key, embed, insideLink)}
+            {renderInline((token as Tokens.Strong).tokens, key, embed, cwd, insideLink)}
           </strong>
         );
       case "em":
         return (
           <em key={key}>
-            {renderInline((token as Tokens.Em).tokens, key, embed, insideLink)}
+            {renderInline((token as Tokens.Em).tokens, key, embed, cwd, insideLink)}
           </em>
         );
       case "del":
         return (
           <del key={key}>
-            {renderInline((token as Tokens.Del).tokens, key, embed, insideLink)}
+            {renderInline((token as Tokens.Del).tokens, key, embed, cwd, insideLink)}
           </del>
         );
       case "codespan":
@@ -267,7 +270,7 @@ function renderInline(
             {insideLink ? (
               (token as Tokens.Codespan).text
             ) : (
-              <LinkedText text={(token as Tokens.Codespan).text} embed={embed} />
+              <LinkedText text={(token as Tokens.Codespan).text} embed={embed} cwd={cwd} />
             )}
           </code>
         );
@@ -278,7 +281,7 @@ function renderInline(
         if (insideLink) {
           return (
             <React.Fragment key={key}>
-              {renderInline(link.tokens, key, embed, true)}
+              {renderInline(link.tokens, key, embed, cwd, true)}
             </React.Fragment>
           );
         }
@@ -291,13 +294,13 @@ function renderInline(
           if (nextRaw.startsWith("...") || nextRaw.startsWith("\u2026")) {
             return <React.Fragment key={key}>{link.raw}</React.Fragment>;
           }
-          return <LinkedText key={key} text={link.raw} embed={embed} />;
+          return <LinkedText key={key} text={link.raw} embed={embed} cwd={cwd} />;
         }
-        const safeHref = resolveMarkdownHref(link.href, embed);
+        const safeHref = resolveMarkdownHref(link.href, embed, cwd);
         if (safeHref) {
           return (
             <a key={key} href={safeHref} target="_blank" rel="noopener noreferrer">
-              {renderInline(link.tokens, key, embed, true)}
+              {renderInline(link.tokens, key, embed, cwd, true)}
             </a>
           );
         }
@@ -306,12 +309,12 @@ function renderInline(
           if (copyPath) {
             return (
               <FileLinkChip key={key} copyPath={copyPath}>
-                {renderInline(link.tokens, key, embed, true)}
+                {renderInline(link.tokens, key, embed, cwd, true)}
               </FileLinkChip>
             );
           }
         }
-        return <span key={key}>{renderInline(link.tokens, key, embed, true)}</span>;
+        return <span key={key}>{renderInline(link.tokens, key, embed, cwd, true)}</span>;
       }
       case "escape":
         return <React.Fragment key={key}>{(token as Tokens.Escape).text}</React.Fragment>;
@@ -325,6 +328,7 @@ function renderBlocks(
   tokens: readonly Token[],
   keyPrefix: string,
   embed: boolean,
+  cwd: string | null,
 ): React.ReactNode {
   return tokens.map((token, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -335,7 +339,7 @@ function renderBlocks(
         return null;
       case "heading": {
         const h = token as Tokens.Heading;
-        const children = renderInline(h.tokens, key, embed);
+        const children = renderInline(h.tokens, key, embed, cwd);
         if (h.depth === 1) return <h1 key={key}>{children}</h1>;
         if (h.depth === 2) return <h2 key={key}>{children}</h2>;
         if (h.depth === 3) return <h3 key={key}>{children}</h3>;
@@ -343,11 +347,11 @@ function renderBlocks(
       }
       case "paragraph": {
         const p = token as Tokens.Paragraph;
-        return <p key={key}>{renderInline(p.tokens, key, embed)}</p>;
+        return <p key={key}>{renderInline(p.tokens, key, embed, cwd)}</p>;
       }
       case "code": {
         const c = token as Tokens.Code;
-        return <CodeBlock key={key} lang={c.lang ?? ""} text={c.text} embed={embed} />;
+        return <CodeBlock key={key} lang={c.lang ?? ""} text={c.text} embed={embed} cwd={cwd} />;
       }
       case "blockquote": {
         const bq = token as Tokens.Blockquote;
@@ -361,13 +365,13 @@ function renderBlocks(
               </div>
               {alert.tokens.length > 0 && (
                 <div className="md-alert-body">
-                  {renderBlocks(alert.tokens, `${key}-alert`, embed)}
+                  {renderBlocks(alert.tokens, `${key}-alert`, embed, cwd)}
                 </div>
               )}
             </div>
           );
         }
-        return <blockquote key={key}>{renderBlocks(bq.tokens, key, embed)}</blockquote>;
+        return <blockquote key={key}>{renderBlocks(bq.tokens, key, embed, cwd)}</blockquote>;
       }
       case "list": {
         const list = token as Tokens.List;
@@ -380,9 +384,9 @@ function renderBlocks(
             {list.items.map((item, i) => {
               const itemKey = `${key}-li-${i}`;
               const content = item.tokens ? (
-                renderBlocks(item.tokens, itemKey, embed)
+                renderBlocks(item.tokens, itemKey, embed, cwd)
               ) : (
-                <LinkedText text={decodeHtmlEntities(item.text)} embed={embed} />
+                <LinkedText text={decodeHtmlEntities(item.text)} embed={embed} cwd={cwd} />
               );
               if (item.task) {
                 return (
@@ -406,10 +410,10 @@ function renderBlocks(
       case "text": {
         const t = token as Tokens.Text;
         return t.tokens ? (
-          <React.Fragment key={key}>{renderInline(t.tokens, key, embed)}</React.Fragment>
+          <React.Fragment key={key}>{renderInline(t.tokens, key, embed, cwd)}</React.Fragment>
         ) : (
           <React.Fragment key={key}>
-            <LinkedText text={decodeHtmlEntities(t.text)} embed={embed} />
+            <LinkedText text={decodeHtmlEntities(t.text)} embed={embed} cwd={cwd} />
           </React.Fragment>
         );
       }
@@ -434,7 +438,7 @@ function renderBlocks(
                         key={`${key}-h-${ci}`}
                         style={align ? { textAlign: align } : undefined}
                       >
-                        {renderInline(cell.tokens, `${key}-h-${ci}`, embed)}
+                        {renderInline(cell.tokens, `${key}-h-${ci}`, embed, cwd)}
                       </th>
                     );
                   })}
@@ -450,7 +454,7 @@ function renderBlocks(
                           key={`${key}-c-${ri}-${ci}`}
                           style={align ? { textAlign: align } : undefined}
                         >
-                          {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`, embed)}
+                          {renderInline(cell.tokens, `${key}-c-${ri}-${ci}`, embed, cwd)}
                         </td>
                       );
                     })}
@@ -479,13 +483,17 @@ export const Markdown = React.memo(function Markdown({
   text,
   embed = false,
   streaming,
+  cwd: cwdProp,
 }: {
   text: string;
   embed?: boolean;
   streaming?: boolean;
+  cwd?: string | null;
 }) {
   const grows = useContext(Grows);
+  const contextCwd = useLinkCwd();
+  const cwd = cwdProp !== undefined ? cwdProp : contextCwd;
   const isGrowing = streaming ?? grows;
   const tokens = useMemo(() => tokensOf(text, isGrowing), [text, isGrowing]);
-  return <div className="md">{renderBlocks(tokens, "md", embed)}</div>;
+  return <div className="md">{renderBlocks(tokens, "md", embed, cwd)}</div>;
 });

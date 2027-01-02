@@ -1,7 +1,29 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "./copy.ts";
 import { CheckIcon } from "./Icons.tsx";
-import { resolveMarkdownHref, tokenizeLinkedText } from "./linkify.ts";
+import {
+  hasExplicitFileUriPath,
+  resolveMarkdownHref,
+  toFileUri,
+  tokenizeLinkedText,
+} from "./linkify.ts";
+
+const LinkCwdContext = createContext<string | null>(null);
+
+export function LinkCwdProvider({
+  cwd,
+  children,
+}: {
+  cwd?: string | null;
+  children?: React.ReactNode;
+}) {
+  const normalized = cwd?.trim() || null;
+  return <LinkCwdContext.Provider value={normalized}>{children}</LinkCwdContext.Provider>;
+}
+
+export function useLinkCwd(): string | null {
+  return useContext(LinkCwdContext);
+}
 
 export function FileLinkChip({
   copyPath,
@@ -57,11 +79,15 @@ export const LinkedText = React.memo(function LinkedText({
   text,
   embed = false,
   cut = false,
+  cwd: cwdProp,
 }: {
   text: string;
   embed?: boolean;
   cut?: boolean;
+  cwd?: string | null;
 }) {
+  const contextCwd = useLinkCwd();
+  const cwd = cwdProp !== undefined ? cwdProp : contextCwd;
   const segments = useMemo(() => tokenizeLinkedText(text, cut), [text, cut]);
   if (segments.length === 0) {
     return <>{text}</>;
@@ -79,8 +105,9 @@ export const LinkedText = React.memo(function LinkedText({
 
         if (seg.kind === "file") {
           if (embed) {
-            const safeHref = resolveMarkdownHref(seg.href, true);
-            if (safeHref) {
+            const fileUri = toFileUri(seg.href, cwd);
+            if (fileUri && hasExplicitFileUriPath(fileUri)) {
+              const safeHref = `/__tunn_file?uri=${encodeURIComponent(fileUri)}`;
               return (
                 <a
                   key={`f-${i}`}
@@ -105,7 +132,7 @@ export const LinkedText = React.memo(function LinkedText({
           return <React.Fragment key={`f-${i}`}>{seg.raw}</React.Fragment>;
         }
 
-        const safeHref = resolveMarkdownHref(seg.href, embed);
+        const safeHref = resolveMarkdownHref(seg.href, embed, cwd);
         if (safeHref) {
           return (
             <a
