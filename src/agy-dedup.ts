@@ -292,6 +292,14 @@ export async function foldAgyTranscriptOffsets(filePath: string): Promise<AgyFol
       filePos += bytesRead;
     }
 
+    if (carryLen > 0) {
+      const finalLine =
+        carryChunks.length === 1 ? carryChunks[0]! : Buffer.concat(carryChunks, carryLen);
+      carryChunks.length = 0;
+      carryLen = 0;
+      processLine(finalLine, lineStartOffset);
+    }
+
     const activeOffsets = new Set<number>(extraOffsets);
     for (const step of active) {
       activeOffsets.add(step.offset);

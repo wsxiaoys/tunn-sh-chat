@@ -113,6 +113,7 @@ import {
   requiresCloseConfirmation,
   resolveNewPaneId,
   resolvePostCloseTarget,
+  shouldIgnorePaneSseError,
 } from "./tab-lifecycle.ts";
 import { filterVisibleStripTasks, TasksStrip } from "./TasksStrip.tsx";
 import { TimelineList } from "./Timeline.tsx";
@@ -522,6 +523,8 @@ export function App() {
   activePaneIdRef.current = route.paneId;
   const activeAgentIdRef = useRef<string | null>(activeAgentId);
   activeAgentIdRef.current = activeAgentId;
+  const closingPaneIdRef = useRef<string | null>(closingPaneId);
+  closingPaneIdRef.current = closingPaneId;
   const panesStateRef = useRef<PanesResponse | null>(panesState);
   panesStateRef.current = panesState;
   const loadPanesRef = useRef<(() => void) | null>(null);
@@ -535,6 +538,7 @@ export function App() {
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const composerUploadRef = useRef<((files: readonly File[]) => void) | null>(null);
   const composerFocusRef = useRef<(() => void) | null>(null);
+  const composerClearAttachmentsRef = useRef<((paneId: string) => void) | null>(null);
   const mainDragDepthRef = useRef(0);
   const timelineTouchRef = useRef<TouchGestureState | null>(null);
   const timelineMouseDownRef = useRef<{ x: number; y: number; at: number } | null>(null);
@@ -801,6 +805,23 @@ export function App() {
     [syncRoute],
   );
 
+  const purgeClosedPaneState = useCallback(
+    (paneId: string) => {
+      purgePaneImperativeState(paneId, {
+        draftsMemory: draftsRef.current,
+        storage: typeof sessionStorage !== "undefined" ? sessionStorage : null,
+        draftStoragePrefix: DRAFT_STORAGE_PREFIX,
+        chatCache,
+        commandsCache,
+        modelsCache,
+        clearAttachments: composerClearAttachmentsRef.current,
+      });
+      setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
+      setPendingMessages((prev) => filterOutPanePendingMessages(prev, paneId));
+    },
+    [chatCache, commandsCache, modelsCache],
+  );
+
   // Poll pane list (only outside embed mode)
   useEffect(() => {
     if (route.embed) {
@@ -827,9 +848,19 @@ export function App() {
     };
 
     const loadPanes = async () => {
+      const prevState = panesStateRef.current;
       const seqBefore = loadPanesSeqRef.current + 1;
       const data = await fetchPanesListOnly();
       if (cancelled || seqBefore !== loadPanesSeqRef.current) return;
+
+      if (prevState?.sock_connected && data.sock_connected) {
+        const nextIds = new Set(data.panes.map((p) => p.id));
+        for (const prevPane of prevState.panes) {
+          if (!nextIds.has(prevPane.id)) {
+            purgeClosedPaneState(prevPane.id);
+          }
+        }
+      }
 
       const currentPaneId = activePaneIdRef.current;
       const decision = resolveDesktopPaneAfterList(
@@ -840,14 +871,14 @@ export function App() {
 
       if (decision.action === "select") {
         if (currentPaneId && currentPaneId !== decision.paneId) {
-          chatCache.delete(currentPaneId);
+          purgeClosedPaneState(currentPaneId);
         }
         setChatError(null);
         setActiveHelper(null);
         replacePaneRoute(decision.paneId);
       } else if (decision.action === "clear") {
         if (currentPaneId) {
-          chatCache.delete(currentPaneId);
+          purgeClosedPaneState(currentPaneId);
         }
         setChat(null);
         setChatError(null);
@@ -882,7 +913,7 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("online", onOnline);
     };
-  }, [route.embed, chatCache, replacePaneRoute]);
+  }, [route.embed, purgeClosedPaneState, replacePaneRoute]);
 
   // Lazily fetch slash commands per active pane + agent (SWR over bounded cache)
   useEffect(() => {
@@ -1051,6 +1082,7 @@ export function App() {
       if (conversationChanged) {
         setWriting(null);
         setLoadEarlierError(null);
+        setActiveHelper(null);
       }
       if (conversationChanged || freshEmpty) {
         setDraftConflictsByPane((prevConflicts) =>
@@ -1114,6 +1146,15 @@ export function App() {
       },
       onServerError: (parsed) => {
         if (closed || activePaneIdRef.current !== currentPaneId) return;
+        if (
+          shouldIgnorePaneSseError({
+            status: parsed.status,
+            paneId: currentPaneId,
+            closingPaneId: closingPaneIdRef.current,
+          })
+        ) {
+          return;
+        }
         if (parsed.status === 404) {
           chatCache.delete(currentPaneId);
           setChat(null);
@@ -1923,22 +1964,23 @@ export function App() {
   const handleOpenNewPaneModal = useCallback(() => {
     if (!canManageTabs) return;
     setDrawerOpen(false);
+    setActiveHelper(null);
     setConfirmClosePaneId(null);
     setSidebarError(null);
     setNewPaneOpen(true);
   }, [canManageTabs]);
 
   const handlePaneCreated = useCallback(
-    async (res: CreatePaneResponse) => {
-      const previousPaneIds = new Set(
-        (panesStateRef.current?.panes ?? []).map((p) => p.id),
-      );
+    async (res: CreatePaneResponse, previousPaneIds?: ReadonlySet<string>) => {
+      const baselinePaneIds =
+        previousPaneIds ??
+        new Set((panesStateRef.current?.panes ?? []).map((p) => p.id));
       const freshData = refreshPanesOnlyRef.current
         ? await refreshPanesOnlyRef.current()
         : await fetchPanesWithOfflineFallback(fetch, () => panesStateRef.current);
       const targetId = resolveNewPaneId({
         createdId: res.id,
-        previousPaneIds,
+        previousPaneIds: baselinePaneIds,
         nextPanes: freshData.panes,
       });
       setNewPaneOpen(false);
@@ -1956,10 +1998,10 @@ export function App() {
 
   const handleConfirmClosePane = useCallback(
     async (paneId: string) => {
-      if (closingPaneId) return;
+      if (closingPaneIdRef.current) return;
       const prevOrderedIds = [...orderedPaneIds];
-      const wasActive = activePaneIdRef.current === paneId;
 
+      closingPaneIdRef.current = paneId;
       setClosingPaneId(paneId);
       setSidebarError(null);
       try {
@@ -1977,16 +2019,7 @@ export function App() {
         }
         const data = (await res.json().catch(() => ({ ok: true, fallback_id: "" }))) as Partial<ClosePaneResponse>;
 
-        purgePaneImperativeState(paneId, {
-          draftsMemory: draftsRef.current,
-          storage: typeof sessionStorage !== "undefined" ? sessionStorage : null,
-          draftStoragePrefix: DRAFT_STORAGE_PREFIX,
-          chatCache,
-          commandsCache,
-          modelsCache,
-        });
-        setDraftConflictsByPane((prev) => setPaneDraftConflict(prev, paneId, null));
-        setPendingMessages((prev) => filterOutPanePendingMessages(prev, paneId));
+        purgeClosedPaneState(paneId);
         setConfirmClosePaneId((prev) => (prev === paneId ? null : prev));
 
         if (activePaneIdRef.current === paneId) {
@@ -2002,7 +2035,7 @@ export function App() {
 
         const nav = resolvePostCloseTarget({
           closedPaneId: paneId,
-          activePaneId: wasActive ? paneId : activePaneIdRef.current,
+          activePaneId: activePaneIdRef.current,
           fallbackId: data.fallback_id ?? "",
           previousOrderedIds: prevOrderedIds,
           nextPanes: freshData.panes,
@@ -2021,10 +2054,13 @@ export function App() {
         setSidebarError(err instanceof Error ? err.message : "Failed to close tab");
         setConfirmClosePaneId(null);
       } finally {
+        if (closingPaneIdRef.current === paneId) {
+          closingPaneIdRef.current = null;
+        }
         setClosingPaneId((prev) => (prev === paneId ? null : prev));
       }
     },
-    [closingPaneId, orderedPaneIds, chatCache, commandsCache, modelsCache, replacePaneRoute],
+    [orderedPaneIds, purgeClosedPaneState, replacePaneRoute],
   );
 
   const handleRequestClosePane = useCallback(
@@ -2052,7 +2088,8 @@ export function App() {
     ? chat?.tasks?.find((t) => t.id === activeHelper.id) ?? activeHelper
     : null;
 
-  const mainDropDisabled = !route.paneId || !paneHasAgent || Boolean(currentHelperTask);
+  const mainDropDisabled =
+    !route.paneId || !paneHasAgent || Boolean(currentHelperTask) || newPaneOpen;
 
   // Dynamic desktop document.title: blocked indicator + active pane title + node name
   useEffect(() => {
@@ -2657,6 +2694,7 @@ export function App() {
           tabCount={route.tabCount}
           uploadRef={composerUploadRef}
           focusRef={composerFocusRef}
+          clearAttachmentsRef={composerClearAttachmentsRef}
           externalDragging={!route.embed && mainDragging && !mainDropDisabled}
           dropManagedExternally={!route.embed}
           onChangeDraft={handleDraftChange}

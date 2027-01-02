@@ -326,6 +326,7 @@ export function Composer({
   tabCount = null,
   uploadRef,
   focusRef,
+  clearAttachmentsRef,
   externalDragging = false,
   dropManagedExternally = false,
   onChangeDraft,
@@ -372,6 +373,7 @@ export function Composer({
   tabCount?: number | null;
   uploadRef?: React.MutableRefObject<((files: readonly File[]) => void) | null>;
   focusRef?: React.MutableRefObject<(() => void) | null>;
+  clearAttachmentsRef?: React.MutableRefObject<((paneId: string) => void) | null>;
   externalDragging?: boolean;
   dropManagedExternally?: boolean;
   onChangeDraft: (next: string) => void;
@@ -738,6 +740,19 @@ export function Composer({
       }
     };
   }, [focusRef]);
+
+  useEffect(() => {
+    if (!clearAttachmentsRef) return;
+    const clearPaneAttachments = (targetPaneId: string) => {
+      setAttachmentsByPane((prev) => updatePaneAttachmentsMap(prev, targetPaneId, () => []));
+    };
+    clearAttachmentsRef.current = clearPaneAttachments;
+    return () => {
+      if (clearAttachmentsRef.current === clearPaneAttachments) {
+        clearAttachmentsRef.current = null;
+      }
+    };
+  }, [clearAttachmentsRef]);
 
   const removeAttachment = (id: string) => {
     const targetPaneId = paneIdRef.current;

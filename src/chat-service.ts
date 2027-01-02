@@ -3451,7 +3451,12 @@ export class ChatService {
       throw new ChatServiceError(404, `Pane not found: ${tabId}`);
     }
 
-    const { agent } = this.#resolveAgent(tab);
+    const { info, agent } = this.#resolveAgent(tab);
+    if (!info) {
+      throw new ChatServiceError(409, "No coding agent is running in this pane.", {
+        code: "no_agent",
+      });
+    }
     const now = this.#now();
     const dateDir = formatUploadDateDir(now);
     const safeName = sanitizeUploadFilename(rawName);
