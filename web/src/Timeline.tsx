@@ -686,7 +686,7 @@ export function TimelineList({
     !(lastEntry?.type === "note" && lastEntry.of === "recap" && lastEntry.text.trim() === cleanRecap);
 
   const parentCwd = useLinkCwd();
-  const effectiveCwd = cwd ?? parentCwd;
+  const effectiveCwd = cwd?.trim() || parentCwd;
   const nowTick = Math.floor(nowMs / 30_000);
 
   return (
@@ -731,7 +731,7 @@ export function TimelineList({
             key={scopedKey}
             entries={block.entries}
             active={block.active}
-            cwd={cwd}
+            cwd={effectiveCwd}
             paneId={paneId}
             conversation={conversation}
             helperId={helperId}
@@ -741,7 +741,7 @@ export function TimelineList({
           <StandaloneEntry
             key={scopedKey}
             entry={block.entry}
-            cwd={cwd}
+            cwd={effectiveCwd}
             paneId={paneId}
             conversation={conversation}
             helperId={helperId}

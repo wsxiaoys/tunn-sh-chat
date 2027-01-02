@@ -441,7 +441,10 @@ export function parseLocalPathForCopy(rawHref: string): string | null {
   if (!isMarkdownLocalFileHref(rawHref)) return null;
   const decoded = decodeMarkdownLocalPath(rawHref);
   if (!decoded) return null;
-  const parsed = splitPathAnchor(decoded);
+  const stripped = decoded.startsWith("@") && decoded.length > 1 ? decoded.slice(1) : decoded;
+  if (!stripped || isDisallowedWindowsUncOrDevicePath(stripped)) return null;
+  if (OTHER_SCHEME_RE.test(stripped) && !WIN_DRIVE_LEADING_RE.test(stripped)) return null;
+  const parsed = splitPathAnchor(stripped);
   return formatCopyPathWithAnchor(parsed);
 }
 
@@ -624,29 +627,9 @@ function isTokenBoundaryCharCode(cu: number): boolean {
   );
 }
 
-/**
- * True when `index` sits inside a `<scheme>://...` URI token, a Windows UNC/device
- * path token (`//server/...`, `\\server\...`, `\\?\...`, `\??\...`), an unsafe colon
- * scheme (`javascript:...`, `data:...`, `mailto:...`), or an SCP-style `user@host:` prefix.
- */
-function isInsideDisallowedPrefix(text: string, index: number): boolean {
-  let start = index;
-  while (start > 0 && !isTokenBoundaryCharCode(text.charCodeAt(start - 1))) {
-    start--;
-  }
-  if (start === index) return false;
-  const prefix = text.slice(start, index);
-  if (prefix.includes("://")) return true;
-  if (isDisallowedWindowsUncOrDevicePath(text.slice(start, Math.min(text.length, start + 4)))) {
-    return true;
-  }
-  if (text[index - 1] === ":") {
-    const beforeColon = prefix.slice(0, -1);
-    if (UNSAFE_COLON_SCHEME_RE.test(beforeColon)) return true;
-    if (beforeColon.includes("@")) return true;
-  }
-  return false;
-}
+// Max prefix length before `:` worth testing against `UNSAFE_COLON_SCHEME_RE`
+// (longest unsafe scheme is `"javascript"`, 10 chars).
+const MAX_UNSAFE_COLON_SCHEME_LEN = 16;
 
 function isPathStartCode(cu: number): boolean {
   return (
@@ -764,6 +747,15 @@ function scanPlainTextFilePathsInGap(
 ): void {
   let pos = gapStart;
 
+  // Cached properties of the current contiguous non-boundary token `[tokenStart, tokenEnd)`,
+  // keeping disallowed-prefix checks (`<scheme>://`, UNC/device, unsafe colon scheme, SCP
+  // `user@host:`) O(1) amortized / O(N) total across arbitrarily long colon-delimited runs.
+  let tokenStart = -1;
+  let tokenEnd = -1;
+  let tokenIsUncOrDevice = false;
+  let firstSchemeSepIdx = -1;
+  let firstAtIdx = -1;
+
   while (pos < gapEnd) {
     const startCode = text.charCodeAt(pos);
     if (!isPathStartCode(startCode) || !isPathLeftBoundaryAt(text, pos)) {
@@ -771,10 +763,58 @@ function scanPlainTextFilePathsInGap(
       continue;
     }
 
-    if (isInsideDisallowedPrefix(text, pos)) {
-      while (pos < gapEnd && !isTokenBoundaryCharCode(text.charCodeAt(pos))) {
-        pos++;
+    if (pos >= tokenEnd) {
+      tokenStart = pos;
+      while (tokenStart > 0 && !isTokenBoundaryCharCode(text.charCodeAt(tokenStart - 1))) {
+        tokenStart--;
       }
+      tokenEnd = pos + 1;
+      while (tokenEnd < gapEnd && !isTokenBoundaryCharCode(text.charCodeAt(tokenEnd))) {
+        tokenEnd++;
+      }
+      tokenIsUncOrDevice = isDisallowedWindowsUncOrDevicePath(
+        text.slice(tokenStart, Math.min(text.length, tokenStart + 4)),
+      );
+      firstSchemeSepIdx = -1;
+      firstAtIdx = -1;
+      for (let k = tokenStart; k < tokenEnd; k++) {
+        const ch = text.charCodeAt(k);
+        if (firstAtIdx === -1 && ch === 0x40 /* @ */) {
+          firstAtIdx = k;
+        }
+        if (
+          firstSchemeSepIdx === -1 &&
+          ch === 0x3a /* : */ &&
+          k + 2 < tokenEnd &&
+          text.charCodeAt(k + 1) === 0x2f /* / */ &&
+          text.charCodeAt(k + 2) === 0x2f /* / */
+        ) {
+          firstSchemeSepIdx = k;
+        }
+        if (firstAtIdx !== -1 && firstSchemeSepIdx !== -1) break;
+      }
+    }
+
+    let insideDisallowed = false;
+    if (pos > tokenStart) {
+      if (tokenIsUncOrDevice) {
+        insideDisallowed = true;
+      } else if (firstSchemeSepIdx !== -1 && firstSchemeSepIdx + 2 < pos) {
+        insideDisallowed = true;
+      } else if (text.charCodeAt(pos - 1) === 0x3a /* : */) {
+        if (firstAtIdx !== -1 && firstAtIdx < pos - 1) {
+          insideDisallowed = true;
+        } else if (
+          pos - 1 - tokenStart <= MAX_UNSAFE_COLON_SCHEME_LEN &&
+          UNSAFE_COLON_SCHEME_RE.test(text.slice(tokenStart, pos - 1))
+        ) {
+          insideDisallowed = true;
+        }
+      }
+    }
+
+    if (insideDisallowed) {
+      pos = tokenEnd;
       continue;
     }
 
@@ -846,14 +886,15 @@ function scanPlainTextFilePathsInGap(
     }
 
     // Optional trailing `#L<line>(-L?<end> | :<col>)` or `:<line>(:<col>)` anchor
-    if (sawSeparator && openStack.length === 0 && i < limit) {
-      const tail = text.slice(i, Math.min(gapEnd, i + 32));
-      const anchorMatch =
-        text[i] === "#"
-          ? PLAIN_HASH_ANCHOR_RE.exec(tail)
-          : text[i] === ":"
-            ? PLAIN_COLON_ANCHOR_RE.exec(tail)
-            : null;
+    if (sawSeparator && openStack.length === 0 && i + 1 < limit) {
+      const anchorChar = text.charCodeAt(i);
+      const nextChar = text.charCodeAt(i + 1);
+      let anchorMatch: RegExpExecArray | null = null;
+      if (anchorChar === 0x23 /* # */ && nextChar === 0x4c /* L */) {
+        anchorMatch = PLAIN_HASH_ANCHOR_RE.exec(text.slice(i, Math.min(gapEnd, i + 32)));
+      } else if (anchorChar === 0x3a /* : */ && nextChar >= 0x30 && nextChar <= 0x39) {
+        anchorMatch = PLAIN_COLON_ANCHOR_RE.exec(text.slice(i, Math.min(gapEnd, i + 32)));
+      }
       if (anchorMatch) {
         const afterAnchorIdx = i + anchorMatch[0].length;
         if (
@@ -866,10 +907,10 @@ function scanPlainTextFilePathsInGap(
     }
 
     const scanEnd = i;
-    const rawBeforeTrim = text.slice(pos, scanEnd);
+    const scanLen = scanEnd - pos;
 
     // Reject overlong runs and skip them in O(N) total time
-    if (rawBeforeTrim.length > MAX_URL_LENGTH) {
+    if (scanLen > MAX_URL_LENGTH) {
       let skip = scanEnd;
       while (skip < gapEnd && !isTokenBoundaryCharCode(text.charCodeAt(skip))) {
         skip++;
@@ -878,10 +919,13 @@ function scanPlainTextFilePathsInGap(
       continue;
     }
 
-    if (!sawSeparator || scanEnd === pos) {
+    // Any valid file path requires a separator and at least 3 chars (e.g. `~/a`, `./a`, `/a/b`).
+    if (!sawSeparator || scanLen < 3) {
       pos = Math.max(pos + 1, scanEnd);
       continue;
     }
+
+    const rawBeforeTrim = text.slice(pos, scanEnd);
 
     if (cut && scanEnd === text.length) {
       pos = scanEnd;

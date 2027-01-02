@@ -3,7 +3,12 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ChatEntry, ChatGoal, PendingQuestion } from "../src/types.ts";
 import { LinkCwdProvider, LinkedText } from "../web/src/LinkedText.tsx";
-import { addressesIn, hasExplicitFileUriPath, toFileUri } from "../web/src/linkify.ts";
+import {
+  addressesIn,
+  hasExplicitFileUriPath,
+  parseLocalPathForCopy,
+  toFileUri,
+} from "../web/src/linkify.ts";
 import { SubagentViewContent } from "../web/src/SubagentView.tsx";
 import { Markdown } from "../web/src/Markdown.tsx";
 import { GoingPopoverContent } from "../web/src/Going.tsx";
@@ -764,5 +769,87 @@ describe("TUI-aligned plain-text file path detection & toFileUri", () => {
     expect(subagentHtml).toContain(
       `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/helper-worktree/src/helper.ts#L15")}"`,
     );
+  });
+
+  it("falls back to parent LinkCwdProvider cwd when SubagentViewContent or TimelineList receives empty cwd", () => {
+    const emptySubagentHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/parent-repo" },
+        React.createElement(SubagentViewContent, {
+          paneId: "p1",
+          task: { id: "h2", title: "Helper Empty Cwd", state: "done", began: 1_798_790_399_000, ended: 1_798_790_400_000 },
+          loading: false,
+          embed: true,
+          onBack: () => {},
+          data: {
+            pane: {
+              id: "p1",
+              app: "tmux",
+              title: "Helper",
+              cwd: "",
+              cwd_label: "",
+              workspace: "ws",
+              workspace_label: "ws",
+              active: true,
+              status: "done",
+              has_transcript: true,
+              agent: null,
+            },
+            from: "record",
+            entries: [
+              {
+                id: "e1",
+                type: "text",
+                at: 1_798_790_400_000,
+                text: "Updated src/fallback.ts:21",
+              },
+            ],
+            conversation: "c1",
+            fresh: true,
+            before: null,
+            after: null,
+            question: null,
+            updated_at: 1_798_790_400_000,
+          },
+        }),
+      ),
+    );
+    expect(emptySubagentHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/parent-repo/src/fallback.ts#L21")}"`,
+    );
+
+    const emptyTimelineHtml = renderToStaticMarkup(
+      React.createElement(
+        LinkCwdProvider,
+        { cwd: "/home/dev/parent-repo" },
+        React.createElement(TimelineList, {
+          entries: [
+            {
+              id: "e2",
+              type: "text",
+              at: 1_798_790_400_000,
+              text: "Check web/src/Timeline.tsx:689",
+            },
+          ],
+          status: "idle",
+          paneId: "p1",
+          conversation: "c1",
+          cwd: "",
+          embed: true,
+        }),
+      ),
+    );
+    expect(emptyTimelineHtml).toContain(
+      `href="/__tunn_file?uri=${encodeURIComponent("file:///home/dev/parent-repo/web/src/Timeline.tsx#L689")}"`,
+    );
+  });
+
+  it("strips leading @ in parseLocalPathForCopy consistently with toFileUri while rejecting unsafe targets", () => {
+    expect(parseLocalPathForCopy("@/home/dev/shot.png")).toBe("/home/dev/shot.png");
+    expect(parseLocalPathForCopy("@/home/dev/app.ts#L10-L20")).toBe("/home/dev/app.ts:10-20");
+    expect(parseLocalPathForCopy("@//server/share/a.png")).toBeNull();
+    expect(parseLocalPathForCopy("@javascript:alert(1)/a.png")).toBeNull();
+    expect(parseLocalPathForCopy("@base-ui/react")).toBeNull();
   });
 });

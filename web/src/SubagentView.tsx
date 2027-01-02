@@ -62,7 +62,7 @@ export function SubagentViewContent({
   closeButtonSlot,
 }: SubagentViewContentProps) {
   const parentCwd = useLinkCwd();
-  const effectiveCwd = data?.pane?.cwd ?? parentCwd;
+  const effectiveCwd = data?.pane?.cwd?.trim() || parentCwd;
   const liveTask = resolveLiveSubagentTask(task, data?.task);
   const isRunning = isTaskRunning(liveTask);
 

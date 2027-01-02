@@ -244,6 +244,14 @@ describe("linkify fast-check property invariants", () => {
       addressesIn(`https://a.kr/${odd.repeat(60_000)}x`);
     }
     expect(performance.now() - began).toBeLessThan(2_000);
+
+    // Linear-time regression guard for colon-delimited runs (no O(N^2) prefix rescan)
+    const colonBegan = performance.now();
+    expect(addressesIn(`${"a:".repeat(30_000)}/`)).toEqual([]);
+    expect(addressesIn(":/".repeat(30_000))).toEqual([]);
+    const pathListMatches = addressesIn("/usr/local/bin:".repeat(5_000));
+    expect(pathListMatches).toHaveLength(5_000);
+    expect(performance.now() - colonBegan).toBeLessThan(200);
   });
 
   it("every emitted embed /__tunn_file?uri=... decodes to a valid file:// URI with explicit authority + path across arbitrary path soup and cwd values", () => {

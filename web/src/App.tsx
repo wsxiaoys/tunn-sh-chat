@@ -2246,7 +2246,7 @@ export function App() {
   };
 
   const brandLabel = panesState?.node || "tunn-chat";
-  const activeLinkCwd = activePane?.cwd ?? chat?.pane?.cwd ?? null;
+  const activeLinkCwd = activePane?.cwd?.trim() || chat?.pane?.cwd?.trim() || null;
 
   return (
     <LinkCwdProvider cwd={activeLinkCwd}>
@@ -2514,7 +2514,7 @@ export function App() {
                 statusMsg={activePane?.status_msg}
                 paneId={route.paneId}
                 conversation={chat?.conversation ?? null}
-                cwd={activePane?.cwd}
+                cwd={activeLinkCwd ?? undefined}
                 embed={route.embed}
                 scrollContainerRef={timelineRef}
                 scrollAnchorStateRef={scrollAnchorRef}
