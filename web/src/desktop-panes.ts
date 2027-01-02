@@ -100,7 +100,7 @@ export function formatDocumentTitle(params: {
 
 export function formatPaneTooltip(
   pane: Pick<PaneSummary, "cwd">,
-  display: { title: string; sidebarSubtitle: string | null },
+  display: { title: string; sidebarSubtitle: string | null; cwdLabel?: string | null },
 ): string {
   const lines: string[] = [];
   const title = display.title.trim();
@@ -109,7 +109,7 @@ export function formatPaneTooltip(
   if (subtitle && subtitle.toLowerCase() !== title.toLowerCase()) {
     lines.push(subtitle);
   }
-  const cwd = pane.cwd?.trim() || "";
+  const cwd = pane.cwd?.trim() || display.cwdLabel?.trim() || "";
   if (
     cwd &&
     cwd.toLowerCase() !== title.toLowerCase() &&
@@ -120,13 +120,49 @@ export function formatPaneTooltip(
   return lines.join("\n");
 }
 
+export type LegacyGroupedPanesInput = ReadonlyArray<
+  readonly [string, ReadonlyArray<{ pane: { id: string } }>]
+>;
+
+export type TwoLevelGroupedPanesInput =
+  | {
+      readonly sections: ReadonlyArray<{
+        readonly folders: ReadonlyArray<{
+          readonly items: ReadonlyArray<{ pane: { id: string } }>;
+        }>;
+      }>;
+    }
+  | ReadonlyArray<{
+      readonly folders: ReadonlyArray<{
+        readonly items: ReadonlyArray<{ pane: { id: string } }>;
+      }>;
+    }>;
+
 export function flattenGroupedPaneIds(
-  groupedPanes: ReadonlyArray<readonly [string, ReadonlyArray<{ pane: { id: string } }>]>,
+  groupedPanes: LegacyGroupedPanesInput | TwoLevelGroupedPanesInput,
 ): string[] {
   const ids: string[] = [];
-  for (const [, items] of groupedPanes) {
-    for (const item of items) {
-      ids.push(item.pane.id);
+  if ("sections" in groupedPanes) {
+    for (const section of groupedPanes.sections) {
+      for (const folder of section.folders) {
+        for (const item of folder.items) {
+          ids.push(item.pane.id);
+        }
+      }
+    }
+    return ids;
+  }
+  for (const entry of groupedPanes) {
+    if ("folders" in entry) {
+      for (const folder of entry.folders) {
+        for (const item of folder.items) {
+          ids.push(item.pane.id);
+        }
+      }
+    } else {
+      for (const item of entry[1]) {
+        ids.push(item.pane.id);
+      }
     }
   }
   return ids;

@@ -244,8 +244,9 @@ export function NewPaneModalContent({
 export function NewPaneModalPreview(props: Omit<NewPaneModalProps, "open">) {
   const referencePane = props.targetWorkspace?.referencePane ?? props.activePane;
   const defaultHarness = resolveDefaultHarnessId(props.harnesses, referencePane);
-  const initialCwd = referencePane?.cwd?.trim()
-    ? formatTildePath(referencePane.cwd, props.home)
+  const preferredCwd = props.targetWorkspace?.cwd?.trim() || referencePane?.cwd?.trim() || "";
+  const initialCwd = preferredCwd
+    ? formatTildePath(preferredCwd, props.home)
     : props.home
       ? "~"
       : "";
@@ -291,8 +292,9 @@ export function NewPaneModal({
     [],
   );
   const initialCwd = useMemo(() => {
-    if (referencePane?.cwd?.trim()) {
-      return formatTildePath(referencePane.cwd, home);
+    const preferredCwd = targetWorkspace?.cwd?.trim() || referencePane?.cwd?.trim() || "";
+    if (preferredCwd) {
+      return formatTildePath(preferredCwd, home);
     }
     return home ? "~" : "";
     // eslint-disable-next-line react-hooks/exhaustive-deps

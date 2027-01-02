@@ -9,6 +9,11 @@ export interface PaneDisplay {
   headerMeta: string[];
 }
 
+export interface FormatPaneDisplayOptions {
+  /** Visible cwd/section header label directly above this pane in the sidebar. */
+  visibleCwdLabel?: string | null;
+}
+
 const OPAQUE_WORKSPACE_RE =
   /^(?:ovis-[0-9a-f-]{16,}|sp[0-9a-f]{16,}|[a-z0-9_-]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})$/i;
 
@@ -64,7 +69,10 @@ export function formatWorkspaceLabel(
   return cwd || "Workspace";
 }
 
-export function formatPaneDisplay(pane: PaneSummary): PaneDisplay {
+export function formatPaneDisplay(
+  pane: PaneSummary,
+  options?: FormatPaneDisplayOptions,
+): PaneDisplay {
   const workspaceLabel = formatWorkspaceLabel(pane);
   const rawTopic = pane.topic?.trim() ?? "";
   const rawTitle =
@@ -95,6 +103,8 @@ export function formatPaneDisplay(pane: PaneSummary): PaneDisplay {
       : null;
 
   const cwdLabel = rawCwd && !sameText(title, rawCwd) ? rawCwd : null;
+  const sidebarCwdLabel =
+    cwdLabel && !sameText(cwdLabel, options?.visibleCwdLabel) ? cwdLabel : null;
 
   const isUrgentStatus =
     pane.status === "working" || pane.status === "blocked" || pane.status === "error";
@@ -104,13 +114,13 @@ export function formatPaneDisplay(pane: PaneSummary): PaneDisplay {
     subtitleParts.push(agentLabel);
     if (isUrgentStatus) {
       subtitleParts.push(paneStatusLabel(pane.status));
-    } else if (cwdLabel) {
-      subtitleParts.push(cwdLabel);
+    } else if (sidebarCwdLabel) {
+      subtitleParts.push(sidebarCwdLabel);
     } else if (pane.status === "done") {
       subtitleParts.push(paneStatusLabel(pane.status));
     }
   } else {
-    if (cwdLabel) subtitleParts.push(cwdLabel);
+    if (sidebarCwdLabel) subtitleParts.push(sidebarCwdLabel);
     if (isUrgentStatus || (subtitleParts.length === 0 && pane.status !== "idle")) {
       subtitleParts.push(paneStatusLabel(pane.status));
     }
