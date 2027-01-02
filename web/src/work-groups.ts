@@ -1,4 +1,48 @@
+/*
+ * Tool action classification, turn-boundary helpers, and key-stability semantics
+ * incorporate MIT-licensed algorithms adapted from ovis-sh/ovis (Copyright (c) 2026 devswha)
+ * Upstream: https://github.com/ovis-sh/ovis
+ * Paths:    apps/web/client/chat/did.ts, apps/web/client/chat/rows.ts, apps/web/client/chat/turns.ts
+ * Commit:   2e3dde231ba57e1d84ad3ce75d57d1983e3a93e2
+ */
+
 import type { ChatEntry, PaneStatus } from "../../src/types.ts";
+import { didOf } from "./ovis-did.ts";
+
+export {
+  didOf,
+  filesIn,
+  GOES_ON,
+  HELPS,
+  isAskToolName,
+  isHelperToolName,
+  isPlanToolName,
+  kindOf,
+  LISTS,
+  ownName,
+  pathsOf,
+  serverOf,
+  workOf,
+  type DidSummary,
+  type ToolEntry,
+  type ToolKind,
+} from "./ovis-did.ts";
+export {
+  blockContainsEntryId,
+  classifyTurnEntries,
+  isAsideNote,
+  isAskEntry,
+  isCutBetween,
+  isCutNote,
+  isDoneEntry,
+  isOverEntry,
+  isPersonsEntry,
+  isTurnStarterNote,
+  stabilizeWorkBlockKeys,
+  TURN_SILENT_CUTOFF_MS,
+  type KeyedWorkBlockLike,
+  type TurnBoundaryRole,
+} from "./ovis-turns.ts";
 
 export type WorkItemEntry = Extract<ChatEntry, { type: "thinking" | "tool" | "files" | "text" }>;
 
@@ -8,6 +52,7 @@ export function isGroupableUpdateEntry(
   return (
     entry.type === "text" &&
     entry.update === true &&
+    !entry.ends &&
     !entry.hands &&
     !entry.asks &&
     !(typeof entry.pictures === "number" && entry.pictures > 0)
@@ -44,7 +89,7 @@ export function shouldClampThinkingText(text: string): boolean {
 }
 
 export function formatDuration(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
+  const s = Number.isFinite(seconds) ? Math.max(0, Math.round(seconds)) : 0;
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
   const rem = s % 60;
@@ -55,19 +100,20 @@ export function formatDuration(seconds: number): string {
 }
 
 export function formatTokens(tokens: number): string {
-  if (tokens < 1_000) return `${tokens}`;
-  if (tokens < 10_000) {
-    const k = tokens / 1_000;
+  const safe = Number.isFinite(tokens) ? Math.max(0, tokens) : 0;
+  if (safe < 1_000) return `${Math.round(safe)}`;
+  if (safe < 10_000) {
+    const k = safe / 1_000;
     const rounded = Math.round(k * 10) / 10;
     return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}k`;
   }
-  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}k`;
-  const m = Math.round((tokens / 1_000_000) * 10) / 10;
+  if (safe < 1_000_000) return `${Math.round(safe / 1_000)}k`;
+  const m = Math.round((safe / 1_000_000) * 10) / 10;
   return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`;
 }
 
 export function formatBytes(bytes: number): string {
-  const n = Math.max(0, Math.round(bytes));
+  const n = Number.isFinite(bytes) ? Math.max(0, Math.round(bytes)) : 0;
   if (n < 1_024) return `${n} B`;
   const kb = n / 1_024;
   if (Math.round(kb) < 1_024) {
@@ -88,6 +134,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function extractThoughtPreview(text: string, maxChars = 110): string {
+  const limit = Number.isFinite(maxChars) ? Math.max(2, Math.floor(maxChars)) : 110;
   const lines = text.split(/\r?\n/);
   for (const raw of lines) {
     const cleaned = raw
@@ -96,7 +143,7 @@ export function extractThoughtPreview(text: string, maxChars = 110): string {
       .replace(/\s+/g, " ")
       .trim();
     if (cleaned.length > 0) {
-      return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+      return cleaned.length > limit ? `${cleaned.slice(0, limit - 1)}…` : cleaned;
     }
   }
   return "";
@@ -108,16 +155,17 @@ export function groupTimelineEntries(
 ): TimelineBlock[] {
   const blocks: TimelineBlock[] = [];
   let pending: WorkItemEntry[] = [];
+  let pendingHasCoreWork = false;
 
   const flushPending = (nextEntry: ChatEntry | null) => {
     if (pending.length === 0) return;
 
-    const hasCoreWork = pending.some((e) => e.type !== "text");
-    if (!hasCoreWork) {
+    if (!pendingHasCoreWork) {
       for (const item of pending) {
         blocks.push({ kind: "entry", key: item.id, entry: item });
       }
       pending = [];
+      pendingHasCoreWork = false;
       return;
     }
 
@@ -126,11 +174,12 @@ export function groupTimelineEntries(
       nextEntry === null && (paneStatus === "working" || hasPendingTool);
     const followedByAssistantText = nextEntry?.type === "text";
 
-    const trailingUpdates: Extract<ChatEntry, { type: "text" }>[] = [];
-    if (!isTrailingActive && !followedByAssistantText) {
-      while (pending.length > 0 && pending.at(-1)!.type === "text") {
-        trailingUpdates.unshift(pending.pop() as Extract<ChatEntry, { type: "text" }>);
-      }
+    // When a turn ends or is interrupted (stop/cut/session/user) without a final non-update
+    // assistant text, keep the last progress update visible outside the folded WorkGroup
+    // (mirroring Ovis turns.ts behavior where the last word stays in sight).
+    let trailingUpdate: Extract<ChatEntry, { type: "text" }> | null = null;
+    if (!isTrailingActive && !followedByAssistantText && pending.at(-1)?.type === "text") {
+      trailingUpdate = pending.pop() as Extract<ChatEntry, { type: "text" }>;
     }
 
     if (pending.length > 0) {
@@ -141,16 +190,18 @@ export function groupTimelineEntries(
         active: false,
       });
     }
-    for (const item of trailingUpdates) {
-      blocks.push({ kind: "entry", key: item.id, entry: item });
+    if (trailingUpdate !== null) {
+      blocks.push({ kind: "entry", key: trailingUpdate.id, entry: trailingUpdate });
     }
     pending = [];
+    pendingHasCoreWork = false;
   };
 
   for (const entry of entries) {
     if (entry.type === "thinking" || entry.type === "tool") {
       pending.push(entry);
-    } else if (entry.type === "files" && pending.length > 0) {
+      pendingHasCoreWork = true;
+    } else if (entry.type === "files" && pendingHasCoreWork) {
       pending.push(entry);
     } else if (isGroupableUpdateEntry(entry)) {
       pending.push(entry);
@@ -172,22 +223,6 @@ export function groupTimelineEntries(
   return blocks;
 }
 
-type ToolCategory = "read" | "search" | "edit" | "command" | "agent" | "other";
-
-function categorizeTool(name: string): ToolCategory {
-  const n = name.toLowerCase();
-  if (/^(?:read|read_file|view|view_file|cat|open)$/.test(n)) return "read";
-  if (/^(?:grep|glob|find|search|ls|list|list_dir|find_by_name|grep_search|websearch|webfetch|search_web)$/.test(n)) {
-    return "search";
-  }
-  if (/^(?:edit|write|multiedit|patch|apply_patch|notebookedit|edit_file|write_file|write_to_file|replace_file_content)$/.test(n)) {
-    return "edit";
-  }
-  if (/^(?:bash|shell|exec|command|shell_command|run_command|terminal)$/.test(n)) return "command";
-  if (/^(?:agent|task|subagent|spawn_agent|invoke_subagent)$/.test(n)) return "agent";
-  return "other";
-}
-
 function plural(n: number, singular: string, pluralWord = `${singular}s`): string {
   return `${n} ${n === 1 ? singular : pluralWord}`;
 }
@@ -205,18 +240,18 @@ export function summarizeWorkGroup(
   const isSingleThought = entries.length === 1 && thoughts.length === 1;
   const updatePreview = extractThoughtPreview(updates.at(-1)?.text ?? "");
 
-  // Duration calculation from entry timestamps
+  // Duration calculation from finite entry timestamps (Ovis rows.ts guards against non-finite clocks)
   let firstAt: number | null = null;
   let lastAt: number | null = null;
   for (const entry of entries) {
-    if (entry.at !== null) {
+    if (entry.at !== null && Number.isFinite(entry.at)) {
       if (firstAt === null || entry.at < firstAt) firstAt = entry.at;
       if (lastAt === null || entry.at > lastAt) lastAt = entry.at;
     }
   }
   let durationSec: number | null = null;
   if (firstAt !== null) {
-    if (active) {
+    if (active && Number.isFinite(nowMs)) {
       durationSec = Math.max(0, Math.round((nowMs - firstAt) / 1_000));
     } else if (lastAt !== null && lastAt > firstAt) {
       durationSec = Math.max(1, Math.round((lastAt - firstAt) / 1_000));
@@ -286,25 +321,17 @@ export function summarizeWorkGroup(
     };
   }
 
-  const counts: Record<ToolCategory, number> = {
-    read: 0,
-    search: 0,
-    edit: 0,
-    command: 0,
-    agent: 0,
-    other: 0,
-  };
-  for (const tool of tools) {
-    counts[categorizeTool(tool.name)]++;
-  }
+  const did = didOf(tools);
+  const searchCount = did.searched + did.looked;
+  const otherCount = did.others.reduce((sum, [, count]) => sum + count, 0);
 
   const clauses: string[] = [];
-  if (counts.read > 0) clauses.push(`read ${plural(counts.read, "file")}`);
-  if (counts.search > 0) clauses.push(`searched ${plural(counts.search, "time")}`);
-  if (counts.edit > 0) clauses.push(`edited ${plural(counts.edit, "file")}`);
-  if (counts.command > 0) clauses.push(`ran ${plural(counts.command, "command")}`);
-  if (counts.agent > 0) clauses.push(`spawned ${plural(counts.agent, "subagent")}`);
-  if (counts.other > 0) clauses.push(plural(counts.other, "tool call"));
+  if (did.read > 0) clauses.push(`read ${plural(did.read, "file")}`);
+  if (searchCount > 0) clauses.push(`searched ${plural(searchCount, "time")}`);
+  if (did.edited > 0) clauses.push(`edited ${plural(did.edited, "file")}`);
+  if (did.ran > 0) clauses.push(`ran ${plural(did.ran, "command")}`);
+  if (did.helped > 0) clauses.push(`spawned ${plural(did.helped, "subagent")}`);
+  if (otherCount > 0) clauses.push(plural(otherCount, "tool call"));
 
   let workDesc: string;
   if (clauses.length === 0 || clauses.length > 3) {
@@ -338,7 +365,16 @@ export function windowTimelineBlocks(
   blocks: readonly TimelineBlock[],
   visibleCount = TIMELINE_WINDOW_SIZE,
 ): WindowedTimelineBlocks {
-  const count = Math.max(0, Math.floor(visibleCount));
+  if (blocks.length === 0) {
+    return { visible: [], hiddenCount: 0 };
+  }
+  let count: number;
+  if (!Number.isFinite(visibleCount)) {
+    count = visibleCount > 0 ? blocks.length : TIMELINE_WINDOW_SIZE;
+  } else {
+    // Always preserve at least the latest block so the latest turn is never dropped.
+    count = Math.max(1, Math.floor(visibleCount));
+  }
   if (blocks.length <= count) {
     return { visible: [...blocks], hiddenCount: 0 };
   }

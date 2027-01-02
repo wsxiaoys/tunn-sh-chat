@@ -97,9 +97,15 @@ import {
 } from "./routing.ts";
 import {
   applyTimelineResizeAnchor,
+  beginJumpToBottom,
   createTimelineScrollAnchorState,
   handleTimelineScroll,
+  pinTimelineToBottomPending,
+  type PrependScrollAnchorOutcome,
   resetOuterDocumentScroll,
+  snapTimelineToBottom,
+  stopScrollMomentum,
+  syncTimelineBottomOnContentChange,
   type TimelineScrollAnchorState,
   type ViewportScrollTarget,
 } from "./scroll-anchor.ts";
@@ -583,6 +589,10 @@ export function App() {
   });
 
   const anchorTimelineResize = useCallback((el: HTMLDivElement) => {
+    const prevHeight = scrollAnchorRef.current.lastClientHeight;
+    if (prevHeight !== null && el.clientHeight > 0 && prevHeight - el.clientHeight > 100) {
+      stopScrollMomentum(el);
+    }
     const outcome = applyTimelineResizeAnchor(el, scrollAnchorRef.current);
     if (outcome.resized) {
       setShowJump(outcome.showJump);
@@ -591,6 +601,13 @@ export function App() {
       }
     } else if (outcome.snapToBottom) {
       setShowJump(false);
+    }
+  }, []);
+
+  const handlePrependAnchored = useCallback((outcome: PrependScrollAnchorOutcome) => {
+    setShowJump(outcome.showJump);
+    if (outcome.nextStuck) {
+      setHasNewOutput(false);
     }
   }, []);
 
@@ -677,16 +694,52 @@ export function App() {
         scrollAnchorRef.current.lastScrollTop = null;
       };
     }
-    const ro = new ResizeObserver(() => {
-      anchorTimelineResize(el);
-      syncTimelineScrollbarGutter();
+    let observedChild: Element | null = el.firstElementChild;
+    const ro = new ResizeObserver((entries) => {
+      let containerChanged = false;
+      let contentChanged = false;
+      for (const entry of entries) {
+        if (entry.target === el) {
+          containerChanged = true;
+        } else {
+          contentChanged = true;
+        }
+      }
+      if (containerChanged) {
+        anchorTimelineResize(el);
+        syncTimelineScrollbarGutter();
+      }
+      if (contentChanged) {
+        const res = syncTimelineBottomOnContentChange(el, scrollAnchorRef.current);
+        setShowJump(res.showJump);
+        if (res.clearNewOutput) {
+          setHasNewOutput(false);
+        }
+      }
     });
     ro.observe(el);
+    if (observedChild) {
+      ro.observe(observedChild);
+    }
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            const nextChild = el.firstElementChild;
+            if (nextChild !== observedChild) {
+              if (observedChild) ro.unobserve(observedChild);
+              observedChild = nextChild;
+              if (observedChild) ro.observe(observedChild);
+            }
+          })
+        : null;
+    mo?.observe(el, { childList: true });
     return () => {
       window.removeEventListener("resize", onResize);
       ro.disconnect();
+      mo?.disconnect();
       scrollAnchorRef.current.lastClientHeight = null;
       scrollAnchorRef.current.lastScrollTop = null;
+      scrollAnchorRef.current.lastScrollHeight = null;
     };
   }, [anchorTimelineResize, syncTimelineScrollbarGutter]);
 
@@ -743,7 +796,6 @@ export function App() {
 
   // Reset stickiness, signature baseline, and snap scroll to bottom synchronously before paint on pane switch
   useLayoutEffect(() => {
-    scrollAnchorRef.current.stuck = true;
     timelineTouchRef.current = null;
     timelineMouseDownRef.current = null;
     suppressCompatClickRef.current = null;
@@ -754,12 +806,13 @@ export function App() {
     };
     const el = timelineRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
-      scrollAnchorRef.current.lastClientHeight = el.clientHeight > 0 ? el.clientHeight : null;
-      scrollAnchorRef.current.lastScrollTop = el.scrollTop;
+      snapTimelineToBottom(el, scrollAnchorRef.current);
+      if (el.clientHeight <= 0) {
+        scrollAnchorRef.current.lastClientHeight = null;
+      }
     } else {
+      pinTimelineToBottomPending(scrollAnchorRef.current);
       scrollAnchorRef.current.lastClientHeight = null;
-      scrollAnchorRef.current.lastScrollTop = null;
     }
   }, [route.paneId, chatCache]);
 
@@ -1100,6 +1153,7 @@ export function App() {
       const prev = lastSigRef.current;
       if (conversationChanged || freshEmpty) {
         scrollAnchorRef.current.stuck = true;
+        pinTimelineToBottomPending(scrollAnchorRef.current);
         setShowJump(false);
         setHasNewOutput(false);
       } else if (
@@ -1449,20 +1503,10 @@ export function App() {
     if (activeHelper) return;
     const el = timelineRef.current;
     if (!el) return;
-    const state = scrollAnchorRef.current;
-    if (
-      el.clientHeight > 0 &&
-      state.lastClientHeight !== null &&
-      el.clientHeight !== state.lastClientHeight
-    ) {
-      anchorTimelineResize(el);
-    }
-    if (state.stuck) {
-      el.scrollTop = el.scrollHeight;
-      state.lastScrollTop = el.scrollTop;
-      if (el.clientHeight > 0) {
-        state.lastClientHeight = el.clientHeight;
-      }
+    const res = syncTimelineBottomOnContentChange(el, scrollAnchorRef.current);
+    setShowJump(res.showJump);
+    if (res.clearNewOutput) {
+      setHasNewOutput(false);
     }
   }, [
     activeHelper,
@@ -1472,7 +1516,6 @@ export function App() {
     hasRefreshPill,
     streamingText,
     compacting,
-    anchorTimelineResize,
   ]);
 
   const handleScroll = () => {
@@ -1638,7 +1681,8 @@ export function App() {
   const jumpToBottom = () => {
     const el = timelineRef.current;
     if (!el) return;
-    scrollAnchorRef.current.stuck = true;
+    stopScrollMomentum(el);
+    beginJumpToBottom(el, scrollAnchorRef.current);
     setShowJump(false);
     setHasNewOutput(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -1749,14 +1793,13 @@ export function App() {
       pending,
     ]);
 
-    scrollAnchorRef.current.stuck = true;
+    pinTimelineToBottomPending(scrollAnchorRef.current);
     setShowJump(false);
     setHasNewOutput(false);
     requestAnimationFrame(() => {
       const el = timelineRef.current;
       if (el) {
-        el.scrollTop = el.scrollHeight;
-        scrollAnchorRef.current.lastScrollTop = el.scrollTop;
+        snapTimelineToBottom(el, scrollAnchorRef.current);
       }
     });
 
@@ -2674,6 +2717,8 @@ export function App() {
                 cwd={activePane?.cwd}
                 embed={route.embed}
                 scrollContainerRef={timelineRef}
+                scrollAnchorStateRef={scrollAnchorRef}
+                onPrependAnchored={handlePrependAnchored}
                 pendingMessages={timelinePending}
                 draftConflictPendingId={activeDraftConflict?.pendingId ?? null}
                 onRetryPending={handleRetryPending}
