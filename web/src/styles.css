@@ -3260,7 +3260,7 @@ a.entry-picture-frame:hover {
   flex-direction: column;
   padding: 0 calc(24px + var(--scrollbar-gutter, 0px)) 8px;
   background: var(--bg);
-  flex-shrink: 0;
+  flex: 0 1 auto;
 }
 
 .shell.embed .question-dock {
@@ -3270,9 +3270,10 @@ a.entry-picture-frame:hover {
 .question-card {
   min-width: 0;
   min-height: 0;
+  flex: 0 1 auto;
   max-width: var(--content-max-width);
   width: 100%;
-  max-height: min(calc(var(--app-height, 100dvh) * 0.65), calc(var(--app-height, 100dvh) - 120px));
+  max-height: 100%;
   margin: 0 auto;
   padding: 12px 14px;
   border-radius: var(--radius-md);
@@ -3302,7 +3303,7 @@ a.entry-picture-frame:hover {
   font-weight: 600;
   color: var(--strong);
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
